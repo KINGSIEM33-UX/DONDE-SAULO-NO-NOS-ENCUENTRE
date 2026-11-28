@@ -107,6 +107,14 @@ fun GroupFeedScreen(viewModel: MainViewModel) {
                     )
                     GroupFeedStatus.EMPTY -> FeedMessage("Todavía no hay publicaciones en este grupo.")
                     GroupFeedStatus.READY -> {
+                        if (state.hasNewerPosts) {
+                            Button(
+                                onClick = viewModel::retryGroupFeed,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("El feed ha cambiado · Actualizar")
+                            }
+                        }
                         if (visiblePosts.isEmpty()) {
                             FeedRetryMessage(
                                 message = "El feed se está sincronizando con el grupo activo.",
@@ -119,6 +127,24 @@ fun GroupFeedScreen(viewModel: MainViewModel) {
                             ) {
                                 items(visiblePosts, key = { it.id }) { post ->
                                     GroupPostCard(post = post, currentUid = currentUid, viewModel = viewModel)
+                                }
+                                state.loadMoreMessage?.let { message ->
+                                    item(key = "group-feed-load-error") { FeedMessage(message) }
+                                }
+                                if (state.hasMore && !state.hasNewerPosts) {
+                                    item(key = "group-feed-load-more") {
+                                        Button(
+                                            onClick = viewModel::loadMoreGroupPosts,
+                                            enabled = !state.isLoadingMore,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            if (state.isLoadingMore) {
+                                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                            } else {
+                                                Text("Cargar más publicaciones")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

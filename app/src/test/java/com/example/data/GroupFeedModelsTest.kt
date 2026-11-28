@@ -1,6 +1,7 @@
 package com.example.data
 
 import com.google.common.truth.Truth.assertThat
+import com.google.firebase.Timestamp
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -105,5 +106,45 @@ class GroupFeedModelsTest {
         assertThat(failed.actionMessage).isEqualTo("No se pudo publicar")
         assertThat(confirmed.publishSuccessGroupId).isEqualTo("group-1")
         assertThat(confirmed.publishSuccessToken).isEqualTo(1L)
+    }
+
+    @Test
+    fun feedState_tracksIncrementalLoadingWithoutDiscardingVisiblePosts() {
+        val visiblePost = GroupPost(id = "visible", text = "Conservar")
+        val ready = GroupFeedState(
+            status = GroupFeedStatus.READY,
+            posts = listOf(visiblePost),
+            hasMore = true
+        )
+        val loading = ready.copy(isLoadingMore = true)
+        val failed = loading.copy(
+            isLoadingMore = false,
+            loadMoreMessage = "No se pudo cargar más historial"
+        )
+        val changed = failed.copy(hasNewerPosts = true)
+
+        assertThat(loading.posts).containsExactly(visiblePost)
+        assertThat(failed.hasMore).isTrue()
+        assertThat(failed.loadMoreMessage).isNotNull()
+        assertThat(changed.hasNewerPosts).isTrue()
+        assertThat(changed.posts).containsExactly(visiblePost)
+    }
+
+    @Test
+    fun mergeGroupPostPages_deduplicatesAndUsesStableTimestampAndIdOrder() {
+        val latest = GroupPost(id = "latest", createdAt = Timestamp(200L, 0))
+        val tieZ = GroupPost(id = "tie-z", createdAt = Timestamp(100L, 5))
+        val tieA = GroupPost(id = "tie-a", createdAt = Timestamp(100L, 5))
+        val sharedRecent = GroupPost(id = "shared", text = "reciente", createdAt = Timestamp(100L, 0))
+        val sharedStale = sharedRecent.copy(text = "antiguo")
+        val oldest = GroupPost(id = "oldest", createdAt = Timestamp(99L, 999_999_999))
+
+        val merged = mergeGroupPostPages(
+            recentPosts = listOf(latest, tieA, sharedRecent),
+            olderPosts = listOf(tieZ, sharedStale, oldest)
+        )
+
+        assertThat(merged.map { it.id }).containsExactly("latest", "tie-z", "tie-a", "shared", "oldest").inOrder()
+        assertThat(merged.single { it.id == "shared" }.text).isEqualTo("reciente")
     }
 }

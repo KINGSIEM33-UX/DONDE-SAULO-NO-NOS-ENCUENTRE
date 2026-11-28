@@ -6,6 +6,10 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.QuerySnapshot
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -375,20 +379,19 @@ class SocialRepository(
         }
     }
 
-    fun observeGroupPosts(groupId: String): Flow<List<GroupPost>> {
-        require(groupId.isNotBlank()) { "El grupo activo es obligatorio" }
-        return observeGroup(groupId).flatMapLatest { group ->
-            val generationId = group?.generationId?.takeIf { it.isNotBlank() } ?: return@flatMapLatest emptyFlow()
-            db.collection(GROUP_POSTS_COLLECTION)
-                .whereEqualTo("groupId", groupId)
-                .whereEqualTo("groupGenerationId", generationId)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        GroupPost::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ).sortedByDescending { it.createdAt?.seconds ?: 0L }
-                }
+    fun observeGroupPosts(
+        groupId: String,
+        generationId: String,
+        pageSize: Int = GroupFeedPaging.PAGE_SIZE
+    ): Flow<GroupPostsPage> {
+        val cleanGroupId = groupId.trim()
+        require(cleanGroupId.isNotBlank()) { "El grupo activo es obligatorio" }
+        val cleanGenerationId = requireCurrentGroupGenerationId(cleanGroupId, generationId)
+        val userId = requireUserId()
+        return groupPostsQuery(cleanGroupId, cleanGenerationId, pageSize)
+            .snapshots(MetadataChanges.INCLUDE)
+            .map { snapshot ->
+                snapshot.toGroupPostsPage(userId, cleanGroupId, cleanGenerationId, pageSize)
             }
     }
 
@@ -431,6 +434,72 @@ class SocialRepository(
             handleFirestoreError(e, OperationType.DELETE, docRef.path)
             throw e
         }
+    }
+
+    suspend fun fetchOlderGroupPostsPage(
+        groupId: String,
+        generationId: String,
+        cursor: GroupPostCursor?,
+        pageSize: Int = GroupFeedPaging.PAGE_SIZE
+    ): Result<GroupPostsPage> {
+        return try {
+            val cleanGroupId = groupId.trim()
+            require(cleanGroupId.isNotBlank()) { "El grupo activo es obligatorio" }
+            val cleanGenerationId = requireCurrentGroupGenerationId(cleanGroupId, generationId)
+            val userId = requireUserId()
+            require(cursor == null || (
+                cursor.userId == userId &&
+                    cursor.groupId == cleanGroupId &&
+                    cursor.generationId == cleanGenerationId &&
+                    cursor.pageSize == pageSize
+                )
+            ) { "El cursor ya no corresponde a la sesión o al grupo activo" }
+
+            val query = groupPostsQuery(cleanGroupId, cleanGenerationId, pageSize)
+            val pageQuery = cursor?.let { query.startAfter(it.lastDocument) } ?: query
+            val snapshot = pageQuery.get(Source.SERVER).await()
+            check(!snapshot.metadata.hasPendingWrites() && !snapshot.metadata.isFromCache) {
+                "La página no tiene una frontera de servidor estable; vuelve a intentarlo"
+            }
+            Result.success(snapshot.toGroupPostsPage(userId, cleanGroupId, cleanGenerationId, pageSize))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun groupPostsQuery(groupId: String, generationId: String, pageSize: Int): Query {
+        require(pageSize in 1..GroupFeedPaging.PAGE_SIZE) { "El tamaño de página no es válido" }
+        return db.collection(GROUP_POSTS_COLLECTION)
+            .whereEqualTo("groupId", groupId)
+            .whereEqualTo("groupGenerationId", generationId)
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit((pageSize + 1).coerceAtMost(GroupFeedPaging.MAX_QUERY_SIZE).toLong())
+    }
+
+    private fun QuerySnapshot.toGroupPostsPage(
+        userId: String,
+        groupId: String,
+        generationId: String,
+        pageSize: Int
+    ): GroupPostsPage {
+        val visibleDocuments = documents.take(pageSize)
+        val hasStableServerBoundary = !metadata.hasPendingWrites() && !metadata.isFromCache
+        val posts = visibleDocuments.mapNotNull { document ->
+            document.toObject(
+                GroupPost::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )
+        }
+        val nextCursor = visibleDocuments.lastOrNull()?.takeIf { hasStableServerBoundary }?.let { lastDocument ->
+            GroupPostCursor(userId, groupId, generationId, pageSize, lastDocument)
+        }
+        return GroupPostsPage(
+            posts = posts,
+            nextCursor = nextCursor,
+            hasMore = hasStableServerBoundary && documents.size > pageSize
+        )
     }
 
     // --- 1. User Profile ---

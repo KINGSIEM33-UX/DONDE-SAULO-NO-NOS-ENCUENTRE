@@ -20,8 +20,10 @@ import com.example.data.GroupInvite
 import com.example.data.GroupInviteCrypto
 import com.example.data.GroupMember
 import com.example.data.GroupPost
+import com.example.data.GroupPostCursor
 import com.example.data.GroupRole
 import com.example.data.belongsToActiveGroup
+import com.example.data.mergeGroupPostPages
 import com.example.data.InviteRedemptionOutcome
 import com.example.data.NotificationHelper
 import com.example.data.Outing
@@ -53,8 +55,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -137,7 +141,13 @@ class MainViewModel(
     private var chatJob: Job? = null
     private var storiesJob: Job? = null
     private var groupFeedJob: Job? = null
+    private var groupFeedLoadMoreJob: Job? = null
     private var groupFeedObservedScope: String? = null
+    private var groupFeedRecentPosts: List<GroupPost> = emptyList()
+    private var groupFeedOlderPosts: List<GroupPost> = emptyList()
+    private var groupFeedRecentPageIds: List<String> = emptyList()
+    private var groupFeedOlderCursor: GroupPostCursor? = null
+    private var groupFeedHasStartedPagination = false
     private var groupOutingRsvpObservedScope: String? = null
     private var groupOutingRsvpCachedScope: String? = null
     private var observedGroupId: String? = null
@@ -754,6 +764,7 @@ class MainViewModel(
         invitesJob = null
         groupFeedJob = null
         groupFeedObservedScope = null
+        clearGroupFeedPagination()
         groupFeedState.value = GroupFeedState(status = GroupFeedStatus.SIGNED_OUT)
 
         activeSocialGroup.value = null
@@ -842,6 +853,7 @@ class MainViewModel(
         invitesJob = null
         groupFeedJob = null
         groupFeedObservedScope = null
+        clearGroupFeedPagination()
         groupFeedState.value = GroupFeedState(status = GroupFeedStatus.LOADING)
 
         activeSocialGroup.value = null
@@ -862,8 +874,12 @@ class MainViewModel(
         groupJob = viewModelScope.launch {
             repo.observeGroup(groupId)
                 .catch { e ->
-                    Log.w("MainViewModel", "Group observer error: ${e.message}")
+                    Log.w("MainViewModel", "Group observer error: ${e::class.simpleName ?: "Unknown"}")
                     if (isCurrentGroupFeedScope(uid, groupId)) {
+                        groupFeedJob?.cancel()
+                        groupFeedJob = null
+                        groupFeedObservedScope = null
+                        clearGroupFeedPagination()
                         groupFeedState.value = GroupFeedState(
                             status = GroupFeedStatus.ERROR,
                             message = "No se pudo verificar el acceso al feed del grupo."
@@ -906,6 +922,7 @@ class MainViewModel(
                         groupFeedJob?.cancel()
                         groupFeedJob = null
                         groupFeedObservedScope = null
+                        clearGroupFeedPagination()
                         groupFeedState.value = GroupFeedState(
                             status = GroupFeedStatus.ERROR,
                             message = "No tienes acceso al feed de este grupo."
@@ -919,8 +936,12 @@ class MainViewModel(
         membersJob = viewModelScope.launch {
             repo.observeGroupMembers(groupId)
                 .catch { e ->
-                    Log.w("MainViewModel", "Group members observer error: ${e.message}")
+                    Log.w("MainViewModel", "Group members observer error: ${e::class.simpleName ?: "Unknown"}")
                     if (isCurrentGroupFeedScope(uid, groupId)) {
+                        groupFeedJob?.cancel()
+                        groupFeedJob = null
+                        groupFeedObservedScope = null
+                        clearGroupFeedPagination()
                         val message = SocialSessionPolicy.formatLoadErrorMessage(
                             scopeLabel = "la membresía de este grupo",
                             throwable = e
@@ -1041,6 +1062,16 @@ class MainViewModel(
         }
     }
 
+    private fun clearGroupFeedPagination() {
+        groupFeedLoadMoreJob?.cancel()
+        groupFeedLoadMoreJob = null
+        groupFeedRecentPosts = emptyList()
+        groupFeedOlderPosts = emptyList()
+        groupFeedRecentPageIds = emptyList()
+        groupFeedOlderCursor = null
+        groupFeedHasStartedPagination = false
+    }
+
     private fun isCurrentGroupFeedScope(uid: String, groupId: String, generationId: String? = null): Boolean {
         return uid.isNotBlank() && groupId.isNotBlank() &&
             currentUserId.value == uid &&
@@ -1060,6 +1091,7 @@ class MainViewModel(
             groupFeedJob?.cancel()
             groupFeedJob = null
             groupFeedObservedScope = null
+            clearGroupFeedPagination()
             groupFeedState.value = GroupFeedState(
                 status = GroupFeedStatus.ERROR,
                 message = "No se pudo verificar la generación del grupo para abrir el feed."
@@ -1074,6 +1106,7 @@ class MainViewModel(
             groupFeedJob?.cancel()
             groupFeedJob = null
             groupFeedObservedScope = null
+            clearGroupFeedPagination()
             groupFeedState.value = GroupFeedState(
                 status = GroupFeedStatus.ERROR,
                 message = "Tu membresía todavía no está confirmada para este feed privado."
@@ -1091,31 +1124,51 @@ class MainViewModel(
             return
         }
         groupFeedJob?.cancel()
+        clearGroupFeedPagination()
         groupFeedObservedScope = scope
         groupFeedState.value = GroupFeedState(status = GroupFeedStatus.LOADING)
         groupFeedJob = viewModelScope.launch {
-            repo.observeGroupPosts(groupId)
+            flow { emitAll(repo.observeGroupPosts(groupId, generationId)) }
                 .catch { e ->
                     if (!isCurrentGroupFeedScope(uid, groupId, generationId)) return@catch
-                    Log.w("MainViewModel", "Group feed observer error: ${e.message}")
+                    Log.w("MainViewModel", "Group feed observer error: ${e::class.simpleName ?: "Unknown"}")
                     groupFeedObservedScope = null
+                    clearGroupFeedPagination()
                     groupFeedState.value = GroupFeedState(
                         status = GroupFeedStatus.ERROR,
                         message = "No se pudo cargar el feed privado del grupo. Comprueba tu acceso y vuelve a actualizar."
                     )
                 }
-                .collect { posts ->
+                .collect { page ->
                     val stillMember = activeGroupMembers.value.any {
                         it.userId == uid && it.groupId == groupId && it.groupGenerationId == generationId
                     }
                     if (!isCurrentGroupFeedScope(uid, groupId, generationId) || !stillMember) return@collect
-                    val currentGenerationPosts = posts.filter {
+                    val currentGenerationPosts = page.posts.filter {
                         it.belongsToGeneration(groupId, generationId)
                     }
+                    val currentPageIds = currentGenerationPosts.map { it.id }
+                    if (groupFeedHasStartedPagination &&
+                        groupFeedRecentPageIds.isNotEmpty() &&
+                        currentPageIds != groupFeedRecentPageIds
+                    ) {
+                        groupFeedState.value = groupFeedState.value.copy(hasNewerPosts = true)
+                        return@collect
+                    }
+                    groupFeedRecentPosts = currentGenerationPosts
+                    groupFeedRecentPageIds = currentPageIds
+                    if (!groupFeedHasStartedPagination) groupFeedOlderCursor = page.nextCursor
+                    val mergedPosts = mergeGroupPostPages(groupFeedRecentPosts, groupFeedOlderPosts)
+                    val hasMore = if (groupFeedHasStartedPagination) {
+                        groupFeedState.value.hasMore
+                    } else {
+                        page.hasMore
+                    }
                     groupFeedState.value = groupFeedState.value.copy(
-                        status = if (currentGenerationPosts.isEmpty()) GroupFeedStatus.EMPTY else GroupFeedStatus.READY,
-                        posts = currentGenerationPosts,
-                        message = null
+                        status = if (mergedPosts.isEmpty()) GroupFeedStatus.EMPTY else GroupFeedStatus.READY,
+                        posts = mergedPosts,
+                        message = null,
+                        hasMore = hasMore
                     )
                 }
         }
@@ -1309,6 +1362,7 @@ class MainViewModel(
         chatJob?.cancel()
         storiesJob?.cancel()
         groupFeedJob?.cancel()
+        groupFeedLoadMoreJob?.cancel()
         profileJob = null
         groupJob = null
         membersJob = null
@@ -1318,6 +1372,7 @@ class MainViewModel(
         storiesJob = null
         groupFeedJob = null
         groupFeedObservedScope = null
+        clearGroupFeedPagination()
         groupFeedState.value = GroupFeedState(status = GroupFeedStatus.SIGNED_OUT)
     }
 
@@ -1906,7 +1961,62 @@ class MainViewModel(
         groupFeedJob?.cancel()
         groupFeedJob = null
         groupFeedObservedScope = null
+        clearGroupFeedPagination()
         ensureGroupFeedObserver(uid, groupId)
+    }
+
+    fun loadMoreGroupPosts() {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val groupId = group.id
+        val generationId = group.generationId
+        val scope = "$uid::$groupId::$generationId"
+        val state = groupFeedState.value
+        val cursor = groupFeedOlderCursor ?: return
+        val repo = socialRepository ?: return
+        val isStillMember = activeGroupMembers.value.any {
+            it.userId == uid && it.groupId == groupId && it.groupGenerationId == generationId
+        }
+        if (!isCurrentGroupFeedScope(uid, groupId, generationId) ||
+            groupFeedObservedScope != scope || !isStillMember || !state.hasMore ||
+            state.isLoadingMore || state.hasNewerPosts
+        ) return
+
+        groupFeedHasStartedPagination = true
+        groupFeedState.value = state.copy(isLoadingMore = true, loadMoreMessage = null)
+        groupFeedLoadMoreJob = viewModelScope.launch {
+            val result = repo.fetchOlderGroupPostsPage(groupId, generationId, cursor)
+            if (groupFeedObservedScope != scope || groupFeedOlderCursor !== cursor ||
+                !isCurrentGroupFeedScope(uid, groupId, generationId)
+            ) return@launch
+            val stillMember = activeGroupMembers.value.any {
+                it.userId == uid && it.groupId == groupId && it.groupGenerationId == generationId
+            }
+            if (!stillMember) return@launch
+            if (groupFeedState.value.hasNewerPosts) {
+                groupFeedState.value = groupFeedState.value.copy(isLoadingMore = false)
+                groupFeedLoadMoreJob = null
+                return@launch
+            }
+            result.onSuccess { page ->
+                groupFeedOlderPosts = mergeGroupPostPages(groupFeedOlderPosts, page.posts)
+                groupFeedOlderCursor = page.nextCursor
+                val mergedPosts = mergeGroupPostPages(groupFeedRecentPosts, groupFeedOlderPosts)
+                groupFeedState.value = groupFeedState.value.copy(
+                    status = if (mergedPosts.isEmpty()) GroupFeedStatus.EMPTY else GroupFeedStatus.READY,
+                    posts = mergedPosts,
+                    hasMore = page.hasMore,
+                    isLoadingMore = false,
+                    loadMoreMessage = null
+                )
+            }.onFailure {
+                groupFeedState.value = groupFeedState.value.copy(
+                    isLoadingMore = false,
+                    loadMoreMessage = "No se pudo cargar más historial. Comprueba tu conexión y vuelve a intentarlo."
+                )
+            }
+            groupFeedLoadMoreJob = null
+        }
     }
 
     fun retryGroupOutingRsvps() {

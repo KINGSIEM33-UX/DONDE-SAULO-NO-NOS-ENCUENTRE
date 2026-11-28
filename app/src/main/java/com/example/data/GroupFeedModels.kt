@@ -2,6 +2,7 @@ package com.example.data
 
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
@@ -45,6 +46,36 @@ data class GroupPost(
     }
 }
 
+/** A transient pagination boundary that cannot be reused by another user or group generation. */
+class GroupPostCursor internal constructor(
+    internal val userId: String,
+    internal val groupId: String,
+    internal val generationId: String,
+    internal val pageSize: Int,
+    internal val lastDocument: DocumentSnapshot
+)
+
+data class GroupPostsPage(
+    val posts: List<GroupPost>,
+    val nextCursor: GroupPostCursor?,
+    val hasMore: Boolean
+)
+
+internal fun mergeGroupPostPages(
+    recentPosts: List<GroupPost>,
+    olderPosts: List<GroupPost>
+): List<GroupPost> {
+    val uniqueById = linkedMapOf<String, GroupPost>()
+    (recentPosts + olderPosts).forEach { post ->
+        if (post.id.isNotBlank()) uniqueById.putIfAbsent(post.id, post)
+    }
+    return uniqueById.values.sortedWith(
+        compareByDescending<GroupPost> { it.createdAt?.seconds ?: Long.MIN_VALUE }
+            .thenByDescending { it.createdAt?.nanoseconds ?: 0 }
+            .thenByDescending { it.id }
+    )
+}
+
 internal fun GroupMember.belongsToActiveGroup(userId: String, group: SocialGroup): Boolean =
     userId.isNotBlank() &&
         this.userId == userId &&
@@ -63,5 +94,14 @@ data class GroupFeedState(
     val deletingPostIds: Set<String> = emptySet(),
     val actionMessage: String? = null,
     val publishSuccessToken: Long = 0L,
-    val publishSuccessGroupId: String? = null
+    val publishSuccessGroupId: String? = null,
+    val hasMore: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val loadMoreMessage: String? = null,
+    val hasNewerPosts: Boolean = false
 )
+
+object GroupFeedPaging {
+    const val PAGE_SIZE = 20
+    const val MAX_QUERY_SIZE = PAGE_SIZE + 1
+}

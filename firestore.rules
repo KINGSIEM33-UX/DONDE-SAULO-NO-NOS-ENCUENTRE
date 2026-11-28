@@ -1048,9 +1048,9 @@ service cloud.firestore {
     }
 
     match /group_posts/{postId} {
-      // Queries must constrain groupId and groupGenerationId; membership is checked against
-      // the v2 member document. Firestore cannot prove a dynamic parent createdAt cutoff for
-      // list queries. The immutable registry-backed generation is the list authorization
+      // Queries must constrain groupId and groupGenerationId and use a limit of at most 21.
+      // Membership is checked against the v2 member document. Firestore cannot prove a dynamic
+      // parent createdAt cutoff for list queries. The immutable registry-backed generation is the list authorization
       // boundary; client creates still enforce createdAt >= group.createdAt, and legacy
       // migration must never stamp unverified historical posts with the active generation.
       allow get: if isSignedIn() &&
@@ -1058,6 +1058,7 @@ service cloud.firestore {
                     isCurrentGroupContent(existing()) &&
                     hasV2MemberDoc(existing().groupId, request.auth.uid);
       allow list: if isSignedIn() &&
+                     request.query.limit <= 21 &&
                      isCurrentGroupGeneration(resource.data.groupId, resource.data) &&
                      hasV2MemberDoc(resource.data.groupId, request.auth.uid);
 

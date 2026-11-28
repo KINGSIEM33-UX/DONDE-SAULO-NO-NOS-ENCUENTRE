@@ -1024,11 +1024,11 @@ test("ALTO-4: group delete is denied and stale members/invites cannot cross a sa
   );
 
   for (const collection of ["outings", "chat_messages", "stories", "group_posts"]) {
+    const scopedQuery = freshBobDb.collection(collection)
+      .where("groupId", "==", HIGH_ENTROPY_GROUP_ID)
+      .where("groupGenerationId", "==", currentGenerationId);
     const scoped = await assertSucceeds(
-      freshBobDb.collection(collection)
-        .where("groupId", "==", HIGH_ENTROPY_GROUP_ID)
-        .where("groupGenerationId", "==", currentGenerationId)
-        .get()
+      (collection === "group_posts" ? scopedQuery.limit(21) : scopedQuery).get()
     );
     assert.equal(scoped.size, 1, `${collection} should return only the current generation`);
     await assertFails(
@@ -1352,11 +1352,11 @@ test("Generationless descendants stay inaccessible after the same groupId is rec
   ));
 
   for (const collection of ["outings", "chat_messages", "stories", "group_posts"]) {
+    const freshDocsQuery = newMemberDb.collection(collection)
+      .where("groupId", "==", groupId)
+      .where("groupGenerationId", "==", generationId);
     const freshDocs = await assertSucceeds(
-      newMemberDb.collection(collection)
-        .where("groupId", "==", groupId)
-        .where("groupGenerationId", "==", generationId)
-        .get()
+      (collection === "group_posts" ? freshDocsQuery.limit(21) : freshDocsQuery).get()
     );
     assert.equal(freshDocs.size, 1, `${collection} must return only current-generation data`);
     await assertFails(newMemberDb.collection(collection).where("groupId", "==", groupId).get());
@@ -1629,9 +1629,23 @@ test("Private group feed: v2 member can create, query, read and delete own post"
     aliceDb.collection("group_posts")
       .where("groupId", "==", groupId)
       .where("groupGenerationId", "==", generationId)
+      .limit(21)
       .get()
   );
   assert.equal(groupPosts.size, 1);
+  await assertFails(
+    aliceDb.collection("group_posts")
+      .where("groupId", "==", groupId)
+      .where("groupGenerationId", "==", generationId)
+      .limit(22)
+      .get()
+  );
+  await assertFails(
+    aliceDb.collection("group_posts")
+      .where("groupId", "==", groupId)
+      .where("groupGenerationId", "==", generationId)
+      .get()
+  );
   await assertFails(aliceDb.collection("group_posts").where("groupId", "==", groupId).get());
   await assertFails(aliceDb.collection("group_posts").get());
   await assertFails(postRef.update({ text: "Editado", updatedAt: new Date() }));
@@ -1647,7 +1661,13 @@ test("Private group feed: non-member cannot read, query, create or delete posts"
   await assertSucceeds(postRef.set(validGroupPost(ALICE_UID, "Alice", groupId, new Date())));
 
   await assertFails(eveDb.collection("group_posts").doc("post_private_001").get());
-  await assertFails(eveDb.collection("group_posts").where("groupId", "==", groupId).get());
+  await assertFails(
+    eveDb.collection("group_posts")
+      .where("groupId", "==", groupId)
+      .where("groupGenerationId", "==", groupGenerationIds.get(groupId))
+      .limit(21)
+      .get()
+  );
   await assertFails(
     eveDb.collection("group_posts").doc("post_eve_001").set(
       validGroupPost(EVE_UID, "Eve", groupId, new Date())
@@ -1676,6 +1696,13 @@ test("Private group feed: legacy member arrays alone do not grant feed access or
     aliceDb.collection("group_posts").doc("legacy_post").set(
       validGroupPost(ALICE_UID, "Alice", groupId, new Date())
     )
+  );
+  await assertFails(
+    aliceDb.collection("group_posts")
+      .where("groupId", "==", groupId)
+      .where("groupGenerationId", "==", "0".repeat(32))
+      .limit(21)
+      .get()
   );
 
   const v2GroupId = "v2_grp_NAMECHECK7P4R6T8V3W5X7Y9Z2A4B6";
@@ -1711,6 +1738,7 @@ test("Private group feed: queries stay in-group and fence stale generations", as
     aliceDb.collection("group_posts")
       .where("groupId", "==", groupId)
       .where("groupGenerationId", "==", groupGenerationId)
+      .limit(21)
       .get()
   );
   assert.equal(ownPosts.size, 1);
@@ -1718,6 +1746,7 @@ test("Private group feed: queries stay in-group and fence stale generations", as
     aliceDb.collection("group_posts")
       .where("groupId", "==", otherGroupId)
       .where("groupGenerationId", "==", otherGroupGenerationId)
+      .limit(21)
       .get()
   );
   await assertFails(aliceDb.collection("group_posts").get());
@@ -1731,10 +1760,18 @@ test("Private group feed: queries stay in-group and fence stale generations", as
   });
   await assertFails(aliceDb.collection("group_posts").doc("post_stale_generation").get());
   await assertFails(aliceDb.collection("group_posts").doc("post_stale_generation").delete());
+  await assertFails(
+    aliceDb.collection("group_posts")
+      .where("groupId", "==", groupId)
+      .where("groupGenerationId", "==", "0".repeat(32))
+      .limit(21)
+      .get()
+  );
   const currentPosts = await assertSucceeds(
     aliceDb.collection("group_posts")
       .where("groupId", "==", groupId)
       .where("groupGenerationId", "==", groupGenerationId)
+      .limit(21)
       .get()
   );
   assert.equal(currentPosts.size, 1);

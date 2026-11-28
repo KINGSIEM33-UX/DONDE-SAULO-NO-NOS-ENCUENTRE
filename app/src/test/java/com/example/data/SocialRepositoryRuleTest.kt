@@ -5,6 +5,7 @@ import com.google.common.truth.Truth.assertThat
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertThrows
 import org.junit.Test
@@ -27,6 +28,119 @@ class SocialRepositoryRuleTest : FirestoreEmulatorTestBase() {
         assertThrows(IllegalStateException::class.java) {
             repository.requireCurrentGroupGenerationId("", validGeneration)
         }
+    }
+
+    @Test
+    fun groupFeedPages_useSnapshotCursorWithoutOmissionsOrDuplicatesWhenTimestampsTie() = runBlocking {
+        val uid = signInTestUser(ALICE_EMAIL)
+        val repository = SocialRepository(firestore)
+        val group = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.createGroupAtomic("Grupo feed", uid, "Alice").getOrThrow()
+        }
+        val groupCreatedAt = withTimeout(DEFAULT_TIMEOUT_MS) {
+            firestore.collection("groups").document(group.id).get().await()
+                .getTimestamp("createdAt") ?: error("Falta createdAt del grupo")
+        }
+        val expectedIds = (0 until 45).map { "post_${it.toString().padStart(3, '0')}" }
+        val batch = firestore.batch()
+        expectedIds.forEach { postId ->
+            val post = GroupPost(
+                id = postId,
+                authorId = uid,
+                authorName = "Alice",
+                groupId = group.id,
+                groupGenerationId = group.generationId,
+                text = "Publicación $postId",
+                createdAt = groupCreatedAt
+            )
+            batch.set(
+                firestore.collection("group_posts").document(postId),
+                post.toCreateMap(uid)
+            )
+        }
+        withTimeout(10_000L) { batch.commit().await() }
+
+        val first = withTimeout(10_000L) {
+            repository.observeGroupPosts(group.id, group.generationId).first {
+                it.hasMore && it.nextCursor != null
+            }
+        }
+        assertThat(first.posts).hasSize(GroupFeedPaging.PAGE_SIZE)
+        assertThat(first.hasMore).isTrue()
+        val second = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.fetchOlderGroupPostsPage(group.id, group.generationId, first.nextCursor).getOrThrow()
+        }
+        assertThat(second.posts).hasSize(GroupFeedPaging.PAGE_SIZE)
+        assertThat(second.hasMore).isTrue()
+        val third = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.fetchOlderGroupPostsPage(group.id, group.generationId, second.nextCursor).getOrThrow()
+        }
+        assertThat(third.posts).hasSize(5)
+        assertThat(third.hasMore).isFalse()
+
+        val merged = mergeGroupPostPages(first.posts, second.posts + third.posts)
+        assertThat(merged.map { it.id }).containsExactlyElementsIn(expectedIds.sortedDescending()).inOrder()
+        assertThat(merged.map { it.id }.toSet()).hasSize(expectedIds.size)
+    }
+
+    @Test
+    fun groupFeedQueries_rejectNonMembersAndStaleGenerations() = runBlocking {
+        val aliceUid = signInTestUser(ALICE_EMAIL)
+        val aliceRepository = SocialRepository(firestore)
+        val group = withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.createGroupAtomic("Feed privado", aliceUid, "Alice").getOrThrow()
+        }
+        val groupCreatedAt = withTimeout(DEFAULT_TIMEOUT_MS) {
+            firestore.collection("groups").document(group.id).get().await()
+                .getTimestamp("createdAt") ?: error("Falta createdAt del grupo")
+        }
+        val post = GroupPost(
+            authorId = aliceUid,
+            authorName = "Alice",
+            groupId = group.id,
+            groupGenerationId = group.generationId,
+            text = "Solo para miembros",
+            createdAt = groupCreatedAt
+        )
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+            firestore.collection("group_posts").document("private_post").set(post.toCreateMap(aliceUid)).await()
+        }
+        val alicePage = withTimeout(10_000L) {
+            aliceRepository.observeGroupPosts(group.id, group.generationId).first { it.nextCursor != null }
+        }
+        assertThat(alicePage.nextCursor).isNotNull()
+
+        signInTestUser(BOB_EMAIL)
+        val bobRepository = SocialRepository(firestore)
+        val crossUserCursorResult = withTimeout(DEFAULT_TIMEOUT_MS) {
+            bobRepository.fetchOlderGroupPostsPage(group.id, group.generationId, alicePage.nextCursor)
+        }
+        assertThat(crossUserCursorResult.isFailure).isTrue()
+        val nonMemberError = assertThrows(Exception::class.java) {
+            runBlocking {
+                withTimeout(10_000L) {
+                    bobRepository.observeGroupPosts(group.id, group.generationId).first()
+                }
+            }
+        }
+        assertThat(nonMemberError.unwrapFirestoreException()?.code)
+            .isEqualTo(FirebaseFirestoreException.Code.PERMISSION_DENIED)
+
+        signInTestUser(ALICE_EMAIL)
+        val staleGeneration = if (group.generationId == "0".repeat(32)) "1".repeat(32) else "0".repeat(32)
+        val staleCursorResult = withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.fetchOlderGroupPostsPage(group.id, staleGeneration, alicePage.nextCursor)
+        }
+        assertThat(staleCursorResult.isFailure).isTrue()
+        val staleGenerationError = assertThrows(Exception::class.java) {
+            runBlocking {
+                withTimeout(10_000L) {
+                    aliceRepository.observeGroupPosts(group.id, staleGeneration).first()
+                }
+            }
+        }
+        assertThat(staleGenerationError.unwrapFirestoreException()?.code)
+            .isEqualTo(FirebaseFirestoreException.Code.PERMISSION_DENIED)
     }
 
     @Test
