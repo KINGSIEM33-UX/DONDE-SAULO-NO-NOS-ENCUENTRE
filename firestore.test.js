@@ -1615,6 +1615,25 @@ function validGroupPost(authorId, authorName, groupId, ts, text = "Mensaje priva
   return post;
 }
 
+function validGroupPostReaction({
+  userId,
+  postId,
+  groupId,
+  generationId = groupGenerationIds.get(groupId),
+  ...overrides
+}) {
+  return {
+    userId,
+    postId,
+    groupId,
+    groupGenerationId: generationId,
+    type: "LIKE",
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
 test("Private group feed: v2 member can create, query, read and delete own post", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const groupId = "v2_grp_FEED7P4R6T8V3W5X7Y9Z2A4B6";
@@ -1674,6 +1693,112 @@ test("Private group feed: non-member cannot read, query, create or delete posts"
     )
   );
   await assertFails(eveDb.collection("group_posts").doc("post_private_001").delete());
+});
+
+test("Private group post likes: current members can access only their own reaction document", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const groupId = "v2_grp_LIKES7P4R6T8V3W5X7Y9Z2A4B6";
+  await assertSucceeds(createV2GroupAtomically(aliceDb, groupId, ALICE_UID, "Alice"));
+  const generationId = groupGenerationIds.get(groupId);
+  const groupStart = (await aliceDb.collection("groups").doc(groupId).get()).data().createdAt;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("groups").doc(groupId).collection("members").doc(BOB_UID).set({
+      userId: BOB_UID,
+      groupId,
+      groupGenerationId: generationId,
+      displayName: "Bob",
+      role: "MEMBER",
+      inviteToken: "",
+      joinedAt: groupStart,
+      updatedAt: groupStart,
+    });
+  });
+
+  const postId = "post_likes_001";
+  const postRef = aliceDb.collection("group_posts").doc(postId);
+  await assertSucceeds(postRef.set(validGroupPost(ALICE_UID, "Alice", groupId, new Date())));
+  const aliceReaction = postRef.collection("reactions").doc(ALICE_UID);
+  const bobReaction = bobDb.collection("group_posts").doc(postId).collection("reactions").doc(BOB_UID);
+
+  const missingOwnReaction = await assertSucceeds(aliceReaction.get());
+  assert.equal(missingOwnReaction.exists, false);
+  await assertSucceeds(aliceReaction.set(validGroupPostReaction({
+    userId: ALICE_UID,
+    postId,
+    groupId,
+  })));
+  assert.equal((await assertSucceeds(aliceReaction.get())).data().type, "LIKE");
+  await assertFails(aliceReaction.update({ type: "NONE", updatedAt: new Date() }));
+
+  await assertFails(bobDb.collection("group_posts").doc(postId).collection("reactions").doc(ALICE_UID).get());
+  await assertFails(bobDb.collection("group_posts").doc(postId).collection("reactions").doc(ALICE_UID).set(
+    validGroupPostReaction({ userId: BOB_UID, postId, groupId })
+  ));
+  await assertSucceeds(bobReaction.set(validGroupPostReaction({ userId: BOB_UID, postId, groupId })));
+  await assertFails(aliceDb.collection("group_posts").doc(postId).collection("reactions").doc(BOB_UID).get());
+  await assertFails(postRef.collection("reactions").get());
+  await assertFails(eveDb.collection("group_posts").doc(postId).collection("reactions").doc(EVE_UID).get());
+  await assertFails(eveDb.collection("group_posts").doc(postId).collection("reactions").doc(EVE_UID).set(
+    validGroupPostReaction({ userId: EVE_UID, postId, groupId })
+  ));
+
+  assert.equal((await assertSucceeds(postRef.get())).data().likesCount, undefined);
+  await assertFails(postRef.update({ likesCount: 1, updatedAt: new Date() }));
+  await assertSucceeds(aliceReaction.delete());
+  await assertSucceeds(bobReaction.delete());
+});
+
+test("Private group post likes: reject invalid payloads, missing posts, and stale generations", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const groupId = "v2_grp_LIKEFENCE7P4R6T8V3W5X7Y9Z";
+  await assertSucceeds(createV2GroupAtomically(aliceDb, groupId, ALICE_UID, "Alice"));
+  const generationId = groupGenerationIds.get(groupId);
+  const postId = "post_like_fence";
+  const postRef = aliceDb.collection("group_posts").doc(postId);
+  await assertSucceeds(postRef.set(validGroupPost(ALICE_UID, "Alice", groupId, new Date())));
+
+  const ownReactionRef = postRef.collection("reactions").doc(ALICE_UID);
+  const validPayload = validGroupPostReaction({ userId: ALICE_UID, postId, groupId });
+  await assertFails(ownReactionRef.set({ ...validPayload, groupGenerationId: "0".repeat(32) }));
+  await assertFails(ownReactionRef.set({ ...validPayload, unapproved: true }));
+  await assertFails(ownReactionRef.set({
+    ...validGroupPostReaction({ userId: ALICE_UID, postId, groupId }),
+    createdAt: new Date(),
+  }));
+  await assertFails(ownReactionRef.set(validGroupPostReaction({ userId: BOB_UID, postId, groupId })));
+  await assertFails(
+    aliceDb.collection("group_posts").doc("missing-post").collection("reactions").doc(ALICE_UID).get()
+  );
+  await assertFails(
+    aliceDb.collection("group_posts").doc("missing-post").collection("reactions").doc(ALICE_UID).set(
+      validGroupPostReaction({ userId: ALICE_UID, postId: "missing-post", groupId })
+    )
+  );
+
+  const groupStart = (await aliceDb.collection("groups").doc(groupId).get()).data().createdAt;
+  const staleGeneration = generationId === "0".repeat(32) ? "1".repeat(32) : "0".repeat(32);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("group_posts").doc("post_stale_like").set(
+      validGroupPost(
+        ALICE_UID,
+        "Alice",
+        groupId,
+        new Date(groupStart.toMillis() - 60_000),
+        "Publicación de generación anterior",
+        staleGeneration
+      )
+    );
+  });
+  const staleReaction = aliceDb.collection("group_posts").doc("post_stale_like").collection("reactions").doc(ALICE_UID);
+  await assertFails(staleReaction.get());
+  await assertFails(staleReaction.set(validGroupPostReaction({
+    userId: ALICE_UID,
+    postId: "post_stale_like",
+    groupId,
+    generationId,
+  })));
 });
 
 test("Private group feed: legacy member arrays alone do not grant feed access or allow name spoofing", async () => {

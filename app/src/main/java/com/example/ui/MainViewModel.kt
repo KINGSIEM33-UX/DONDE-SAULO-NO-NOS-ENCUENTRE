@@ -21,6 +21,8 @@ import com.example.data.GroupInviteCrypto
 import com.example.data.GroupMember
 import com.example.data.GroupPost
 import com.example.data.GroupPostCursor
+import com.example.data.GroupPostLikeState
+import com.example.data.GroupPostLikeStatus
 import com.example.data.GroupRole
 import com.example.data.belongsToActiveGroup
 import com.example.data.mergeGroupPostPages
@@ -48,6 +50,7 @@ import com.google.firebase.ai.ai
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +65,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.coroutineContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -142,6 +146,7 @@ class MainViewModel(
     private var storiesJob: Job? = null
     private var groupFeedJob: Job? = null
     private var groupFeedLoadMoreJob: Job? = null
+    private val groupPostLikeJobs = mutableMapOf<String, Job>()
     private var groupFeedObservedScope: String? = null
     private var groupFeedRecentPosts: List<GroupPost> = emptyList()
     private var groupFeedOlderPosts: List<GroupPost> = emptyList()
@@ -1065,6 +1070,11 @@ class MainViewModel(
     private fun clearGroupFeedPagination() {
         groupFeedLoadMoreJob?.cancel()
         groupFeedLoadMoreJob = null
+        groupPostLikeJobs.values.forEach { it.cancel() }
+        groupPostLikeJobs.clear()
+        if (groupFeedState.value.postLikeStates.isNotEmpty()) {
+            groupFeedState.value = groupFeedState.value.copy(postLikeStates = emptyMap())
+        }
         groupFeedRecentPosts = emptyList()
         groupFeedOlderPosts = emptyList()
         groupFeedRecentPageIds = emptyList()
@@ -1954,6 +1964,141 @@ class MainViewModel(
         return posts.filter { it.belongsToGeneration(group.id, generationId) }
     }
 
+    private fun isCurrentGroupPostLikeScope(
+        uid: String,
+        groupId: String,
+        generationId: String,
+        postId: String
+    ): Boolean {
+        val scope = "$uid::$groupId::$generationId"
+        if (!isCurrentGroupFeedScope(uid, groupId, generationId) || groupFeedObservedScope != scope) return false
+        val group = activeSocialGroup.value ?: return false
+        if (!activeGroupMembers.value.any { it.belongsToActiveGroup(uid, group) }) return false
+        return groupFeedState.value.posts.any {
+            it.id == postId && it.belongsToGeneration(groupId, generationId)
+        }
+    }
+
+    private fun updateGroupPostLikeState(postId: String, likeState: GroupPostLikeState) {
+        val current = groupFeedState.value
+        if (current.posts.none { it.id == postId }) return
+        groupFeedState.value = current.copy(
+            postLikeStates = current.postLikeStates + (postId to likeState)
+        )
+    }
+
+    fun loadGroupPostLike(postId: String) {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val generationId = group.generationId
+        if (postId in groupFeedState.value.deletingPostIds ||
+            !isCurrentGroupPostLikeScope(uid, group.id, generationId, postId)
+        ) return
+        val existing = groupFeedState.value.postLikeStates[postId]
+        if (existing != null && existing.status != GroupPostLikeStatus.ERROR) return
+        if (groupPostLikeJobs[postId]?.isActive == true) return
+        val repo = socialRepository ?: run {
+            updateGroupPostLikeState(
+                postId,
+                GroupPostLikeState(
+                    status = GroupPostLikeStatus.ERROR,
+                    message = "No se pudo comprobar tu reacción."
+                )
+            )
+            return
+        }
+
+        updateGroupPostLikeState(
+            postId,
+            GroupPostLikeState(
+                status = GroupPostLikeStatus.LOADING,
+                isLiked = existing?.isLiked ?: false
+            )
+        )
+        val likeJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repo.getOwnGroupPostLike(postId, group.id, generationId)
+                if (!isCurrentGroupPostLikeScope(uid, group.id, generationId, postId)) return@launch
+                result.onSuccess { isLiked ->
+                    updateGroupPostLikeState(
+                        postId,
+                        GroupPostLikeState(status = GroupPostLikeStatus.READY, isLiked = isLiked)
+                    )
+                }.onFailure { error ->
+                    Log.w("MainViewModel", "Group post like read error: ${error::class.simpleName ?: "Unknown"}")
+                    updateGroupPostLikeState(
+                        postId,
+                        GroupPostLikeState(
+                            status = GroupPostLikeStatus.ERROR,
+                            message = "No se pudo comprobar tu reacción. Toca para reintentar."
+                        )
+                    )
+                }
+            } finally {
+                if (groupPostLikeJobs[postId] === coroutineContext[Job]) groupPostLikeJobs.remove(postId)
+            }
+        }
+        groupPostLikeJobs[postId] = likeJob
+        likeJob.start()
+    }
+
+    fun toggleGroupPostLike(postId: String) {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val generationId = group.generationId
+        if (!isCurrentGroupPostLikeScope(uid, group.id, generationId, postId)) return
+        val previous = groupFeedState.value.postLikeStates[postId] ?: return
+        if (previous.status == GroupPostLikeStatus.ERROR) {
+            loadGroupPostLike(postId)
+            return
+        }
+        if (previous.status != GroupPostLikeStatus.READY || previous.isSaving) return
+        val repo = socialRepository ?: run {
+            updateGroupPostLikeState(
+                postId,
+                previous.copy(
+                    status = GroupPostLikeStatus.ERROR,
+                    message = "No se pudo guardar tu reacción."
+                )
+            )
+            return
+        }
+        val shouldLike = !previous.isLiked
+        updateGroupPostLikeState(postId, previous.copy(isSaving = true, message = null))
+
+        val likeJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repo.setOwnGroupPostLike(
+                    postId = postId,
+                    groupId = group.id,
+                    generationId = generationId,
+                    liked = shouldLike
+                )
+                if (!isCurrentGroupPostLikeScope(uid, group.id, generationId, postId)) return@launch
+                result.onSuccess {
+                    updateGroupPostLikeState(
+                        postId,
+                        GroupPostLikeState(status = GroupPostLikeStatus.READY, isLiked = shouldLike)
+                    )
+                }.onFailure { error ->
+                    Log.w("MainViewModel", "Group post like write error: ${error::class.simpleName ?: "Unknown"}")
+                    updateGroupPostLikeState(
+                        postId,
+                        GroupPostLikeState(
+                            status = GroupPostLikeStatus.ERROR,
+                            isLiked = previous.isLiked,
+                            message = "No se pudo guardar tu reacción. Toca para reintentar."
+                        )
+                    )
+                }
+            } finally {
+                if (groupPostLikeJobs[postId] === coroutineContext[Job]) groupPostLikeJobs.remove(postId)
+            }
+        }
+        groupPostLikeJobs[postId] = likeJob
+        likeJob.start()
+    }
+
     fun retryGroupFeed() {
         val uid = currentUserId.value ?: return
         val groupId = activeSocialGroup.value?.id ?: return
@@ -2102,11 +2247,14 @@ class MainViewModel(
         val post = groupFeedState.value.posts.firstOrNull { it.id == postId } ?: return
         val isV2Member = activeGroupMembers.value.any { it.belongsToActiveGroup(uid, group) }
         if (post.authorId != uid || post.groupId != group.id || !isV2Member ||
-            !isCurrentGroupFeedScope(uid, group.id) || postId in groupFeedState.value.deletingPostIds
+            !isCurrentGroupFeedScope(uid, group.id) || postId in groupFeedState.value.deletingPostIds ||
+            groupFeedState.value.postLikeStates[postId]?.isSaving == true
         ) return
         val repo = socialRepository ?: return
+        groupPostLikeJobs.remove(postId)?.cancel()
         groupFeedState.value = groupFeedState.value.copy(
             deletingPostIds = groupFeedState.value.deletingPostIds + postId,
+            postLikeStates = groupFeedState.value.postLikeStates - postId,
             actionMessage = null
         )
         viewModelScope.launch {
@@ -2114,6 +2262,7 @@ class MainViewModel(
                 if (isCurrentGroupFeedScope(uid, group.id)) {
                     groupFeedState.value = groupFeedState.value.copy(
                         deletingPostIds = groupFeedState.value.deletingPostIds - postId,
+                        postLikeStates = groupFeedState.value.postLikeStates - postId,
                         actionMessage = null
                     )
                 }
@@ -2123,6 +2272,7 @@ class MainViewModel(
                         deletingPostIds = groupFeedState.value.deletingPostIds - postId,
                         actionMessage = "No se pudo borrar la publicación: ${err.localizedMessage ?: "permiso denegado"}"
                     )
+                    loadGroupPostLike(postId)
                 }
             }
         }

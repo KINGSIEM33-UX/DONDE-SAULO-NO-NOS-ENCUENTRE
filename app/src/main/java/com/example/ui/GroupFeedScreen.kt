@@ -23,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -36,6 +37,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.GroupFeedStatus
 import com.example.data.GroupPost
+import com.example.data.GroupPostLikeState
+import com.example.data.GroupPostLikeStatus
 import java.text.DateFormat
 
 @Composable
@@ -126,7 +129,12 @@ fun GroupFeedScreen(viewModel: MainViewModel) {
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 items(visiblePosts, key = { it.id }) { post ->
-                                    GroupPostCard(post = post, currentUid = currentUid, viewModel = viewModel)
+                                    GroupPostCard(
+                                        post = post,
+                                        currentUid = currentUid,
+                                        likeState = state.postLikeStates[post.id],
+                                        viewModel = viewModel
+                                    )
                                 }
                                 state.loadMoreMessage?.let { message ->
                                     item(key = "group-feed-load-error") { FeedMessage(message) }
@@ -186,7 +194,15 @@ private fun FeedRetryMessage(message: String, onRetry: () -> Unit) {
 }
 
 @Composable
-private fun GroupPostCard(post: GroupPost, currentUid: String?, viewModel: MainViewModel) {
+private fun GroupPostCard(
+    post: GroupPost,
+    currentUid: String?,
+    likeState: GroupPostLikeState?,
+    viewModel: MainViewModel
+) {
+    LaunchedEffect(post.id, post.groupId, post.groupGenerationId) {
+        viewModel.loadGroupPostLike(post.id)
+    }
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -203,7 +219,10 @@ private fun GroupPostCard(post: GroupPost, currentUid: String?, viewModel: MainV
                 }
                 if (post.authorId == currentUid) {
                     val deleting = post.id in viewModel.groupFeedState.value.deletingPostIds
-                    IconButton(onClick = { viewModel.deleteGroupPost(post.id) }, enabled = !deleting) {
+                    IconButton(
+                        onClick = { viewModel.deleteGroupPost(post.id) },
+                        enabled = !deleting && likeState?.isSaving != true
+                    ) {
                         if (deleting) {
                             CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         } else {
@@ -213,6 +232,40 @@ private fun GroupPostCard(post: GroupPost, currentUid: String?, viewModel: MainV
                 }
             }
             Text(post.text, style = MaterialTheme.typography.bodyLarge)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    onClick = { viewModel.toggleGroupPostLike(post.id) },
+                    enabled = likeState?.let {
+                        it.status == GroupPostLikeStatus.ERROR ||
+                            (it.status == GroupPostLikeStatus.READY && !it.isSaving)
+                    } == true
+                ) {
+                    if (likeState == null ||
+                        likeState.status == GroupPostLikeStatus.LOADING ||
+                        likeState.isSaving
+                    ) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.size(8.dp))
+                    }
+                    Text(
+                        when {
+                            likeState?.status == GroupPostLikeStatus.ERROR -> "Reintentar"
+                            likeState?.isSaving == true -> "Guardando…"
+                            likeState != null &&
+                                likeState.status == GroupPostLikeStatus.READY && likeState.isLiked -> "Te gusta"
+                            likeState?.status == GroupPostLikeStatus.READY -> "Me gusta"
+                            else -> "Cargando…"
+                        }
+                    )
+                }
+                likeState?.message?.let { message ->
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
         }
     }
 }

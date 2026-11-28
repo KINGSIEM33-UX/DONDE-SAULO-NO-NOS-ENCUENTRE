@@ -2,13 +2,11 @@ package com.example.data
 
 import android.util.Log
 import com.google.firebase.Timestamp
-import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
-import org.json.JSONArray
-import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -32,38 +30,17 @@ private fun requireValidGroupGenerationId(value: String): String {
     return clean
 }
 
+@Suppress("UNUSED_PARAMETER")
 fun handleFirestoreError(exception: Exception, operationType: OperationType, path: String?): String {
-    val currentUser = try {
-        FirebaseAuth.getInstance().currentUser
-    } catch (_: Exception) {
-        null
+    val safeErrorType = exception.javaClass.simpleName.ifBlank { "Unknown" }
+    val firestoreCode = (exception as? FirebaseFirestoreException)?.code?.name
+    val summary = buildString {
+        append("operation=").append(operationType.value)
+        append(" errorType=").append(safeErrorType)
+        firestoreCode?.let { append(" firestoreCode=").append(it) }
     }
-
-    val providerInfoList = currentUser?.providerData?.map { provider ->
-        JSONObject().apply {
-            put("providerId", provider.providerId)
-            put("email", provider.email)
-        }
-    } ?: emptyList()
-
-    val authInfoJson = JSONObject().apply {
-        put("userId", currentUser?.uid)
-        put("email", currentUser?.email)
-        put("emailVerified", currentUser?.isEmailVerified)
-        put("tenantId", currentUser?.tenantId)
-        put("providerInfo", JSONArray(providerInfoList))
-    }
-
-    val errorInfoJson = JSONObject().apply {
-        put("error", exception.message ?: exception.toString())
-        put("operationType", operationType.value)
-        put("path", path)
-        put("authInfo", authInfoJson)
-    }
-
-    val jsonString = errorInfoJson.toString()
-    Log.e("FirestoreError", "Firestore Error: $jsonString")
-    return jsonString
+    Log.e("FirestoreError", summary)
+    return summary
 }
 
 enum class OutingStatus(val label: String, val shortBadge: String) {

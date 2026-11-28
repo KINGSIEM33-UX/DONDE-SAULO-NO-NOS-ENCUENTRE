@@ -1047,6 +1047,32 @@ service cloud.firestore {
              get(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid)).data.displayName == authorName;
     }
 
+    function isCurrentGroupPostForReaction(postId) {
+      let postPath = /databases/$(database)/documents/group_posts/$(postId);
+      return exists(postPath) &&
+             isCurrentGroupContent(get(postPath).data) &&
+             hasV2MemberDoc(get(postPath).data.groupId, request.auth.uid);
+    }
+
+    function isValidGroupPostReaction(data, postId, reactionUid) {
+      let postPath = /databases/$(database)/documents/group_posts/$(postId);
+      let post = get(postPath).data;
+      return exists(postPath) &&
+             data.keys().hasAll([
+               'userId', 'postId', 'groupId', 'groupGenerationId', 'type', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'userId', 'postId', 'groupId', 'groupGenerationId', 'type', 'createdAt', 'updatedAt'
+             ]) &&
+             data.userId is string && data.userId == reactionUid &&
+             data.postId is string && data.postId == postId &&
+             data.groupId is string && data.groupId == post.groupId &&
+             data.groupGenerationId is string && data.groupGenerationId == post.groupGenerationId &&
+             data.type == 'LIKE' &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     match /group_posts/{postId} {
       // Queries must constrain groupId and groupGenerationId and use a limit of at most 21.
       // Membership is checked against the v2 member document. Firestore cannot prove a dynamic
@@ -1075,6 +1101,28 @@ service cloud.firestore {
                        existing().authorId == request.auth.uid &&
                        isCurrentGroupContent(existing()) &&
                        hasV2MemberDoc(existing().groupId, request.auth.uid);
+
+      match /reactions/{reactionUid} {
+        // Each member can inspect only their own exact reaction document; there is no aggregate/list access.
+        allow get: if isSignedIn() &&
+                      isValidId(postId) &&
+                      reactionUid == request.auth.uid &&
+                      isCurrentGroupPostForReaction(postId);
+        allow list: if false;
+        allow create: if isSignedIn() &&
+                         isValidId(postId) &&
+                         reactionUid == request.auth.uid &&
+                         isCurrentGroupPostForReaction(postId) &&
+                         isValidGroupPostReaction(incoming(), postId, reactionUid) &&
+                         incoming().createdAt == request.time &&
+                         incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isSignedIn() &&
+                         isValidId(postId) &&
+                         reactionUid == request.auth.uid &&
+                         isCurrentGroupPostForReaction(postId) &&
+                         isValidGroupPostReaction(existing(), postId, reactionUid);
+      }
     }
 
     // 5. OutingStory Validation Blueprint

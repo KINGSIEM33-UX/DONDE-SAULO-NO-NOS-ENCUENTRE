@@ -144,6 +144,65 @@ class SocialRepositoryRuleTest : FirestoreEmulatorTestBase() {
     }
 
     @Test
+    fun ownGroupPostLike_isPrivateIdempotentAndBoundToTheCurrentGeneration() = runBlocking {
+        val aliceUid = signInTestUser(ALICE_EMAIL)
+        val aliceRepository = SocialRepository(firestore)
+        val group = withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.createGroupAtomic("Likes privados", aliceUid, "Alice").getOrThrow()
+        }
+        val postId = withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.createGroupPost(
+                GroupPost(
+                    authorId = aliceUid,
+                    authorName = "Alice",
+                    groupId = group.id,
+                    text = "Publicación para reaccionar"
+                ),
+                aliceUid
+            ).getOrThrow()
+        }
+
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.getOwnGroupPostLike(postId, group.id, group.generationId).getOrThrow()
+        }).isFalse()
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.setOwnGroupPostLike(postId, group.id, group.generationId, liked = true).getOrThrow()
+        }
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.setOwnGroupPostLike(postId, group.id, group.generationId, liked = true).getOrThrow()
+        }
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.getOwnGroupPostLike(postId, group.id, group.generationId).getOrThrow()
+        }).isTrue()
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.setOwnGroupPostLike(postId, group.id, group.generationId, liked = false).getOrThrow()
+        }
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.setOwnGroupPostLike(postId, group.id, group.generationId, liked = false).getOrThrow()
+        }
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.getOwnGroupPostLike(postId, group.id, group.generationId).getOrThrow()
+        }).isFalse()
+
+        val staleGeneration = if (group.generationId == "0".repeat(32)) "1".repeat(32) else "0".repeat(32)
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.getOwnGroupPostLike(postId, group.id, staleGeneration).isFailure
+        }).isTrue()
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            aliceRepository.getOwnGroupPostLike("missing-post", group.id, group.generationId).isFailure
+        }).isTrue()
+
+        signInTestUser(BOB_EMAIL)
+        val bobRepository = SocialRepository(firestore)
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            bobRepository.getOwnGroupPostLike(postId, group.id, group.generationId).isFailure
+        }).isTrue()
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            bobRepository.setOwnGroupPostLike(postId, group.id, group.generationId, liked = true).isFailure
+        }).isTrue()
+    }
+
+    @Test
     fun createOuting_validPayload_createsDocumentAndReturnsId() = runBlocking {
         val uid = signInTestUser(ALICE_EMAIL)
         val repository = SocialRepository(firestore)

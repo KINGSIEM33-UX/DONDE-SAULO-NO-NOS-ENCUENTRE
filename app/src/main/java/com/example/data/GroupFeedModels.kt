@@ -46,6 +46,67 @@ data class GroupPost(
     }
 }
 
+@IgnoreExtraProperties
+data class GroupPostReaction(
+    @DocumentId val userId: String = "",
+    val postId: String = "",
+    val groupId: String = "",
+    val groupGenerationId: String = "",
+    val type: String = LIKE,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun matchesOwnerAndPost(
+        expectedUserId: String,
+        expectedPostId: String,
+        expectedGroupId: String,
+        expectedGenerationId: String
+    ): Boolean = expectedUserId.isNotBlank() &&
+        expectedPostId.isNotBlank() &&
+        expectedGroupId.isNotBlank() &&
+        expectedGenerationId.matches(Regex("^[a-f0-9]{32}$")) &&
+        userId == expectedUserId &&
+        postId == expectedPostId &&
+        groupId == expectedGroupId &&
+        groupGenerationId == expectedGenerationId &&
+        type == LIKE
+
+    fun toCreateMap(
+        authenticatedUid: String,
+        postId: String,
+        groupId: String,
+        generationId: String
+    ): Map<String, Any> {
+        val uid = authenticatedUid.trim()
+        val cleanPostId = postId.trim()
+        val cleanGroupId = groupId.trim()
+        val cleanGenerationId = generationId.trim()
+        require(uid.isNotBlank()) { "El usuario autenticado es obligatorio" }
+        require(cleanPostId.isNotBlank() && cleanPostId.length <= 128 && '/' !in cleanPostId) {
+            "La publicación no es válida"
+        }
+        require(cleanGroupId.isNotBlank() && cleanGroupId.length <= 128 && '/' !in cleanGroupId) {
+            "El grupo activo es obligatorio"
+        }
+        require(cleanGenerationId.matches(Regex("^[a-f0-9]{32}$"))) {
+            "La generación actual del grupo no es válida"
+        }
+        return mapOf(
+            "userId" to uid,
+            "postId" to cleanPostId,
+            "groupId" to cleanGroupId,
+            "groupGenerationId" to cleanGenerationId,
+            "type" to LIKE,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+
+    companion object {
+        const val LIKE = "LIKE"
+    }
+}
+
 /** A transient pagination boundary that cannot be reused by another user or group generation. */
 class GroupPostCursor internal constructor(
     internal val userId: String,
@@ -86,6 +147,8 @@ internal fun GroupMember.belongsToActiveGroup(userId: String, group: SocialGroup
 
 enum class GroupFeedStatus { SIGNED_OUT, LOADING, READY, EMPTY, ERROR }
 
+enum class GroupPostLikeStatus { LOADING, READY, ERROR }
+
 data class GroupFeedState(
     val status: GroupFeedStatus = GroupFeedStatus.SIGNED_OUT,
     val posts: List<GroupPost> = emptyList(),
@@ -98,7 +161,15 @@ data class GroupFeedState(
     val hasMore: Boolean = false,
     val isLoadingMore: Boolean = false,
     val loadMoreMessage: String? = null,
-    val hasNewerPosts: Boolean = false
+    val hasNewerPosts: Boolean = false,
+    val postLikeStates: Map<String, GroupPostLikeState> = emptyMap()
+)
+
+data class GroupPostLikeState(
+    val status: GroupPostLikeStatus = GroupPostLikeStatus.LOADING,
+    val isLiked: Boolean = false,
+    val isSaving: Boolean = false,
+    val message: String? = null
 )
 
 object GroupFeedPaging {

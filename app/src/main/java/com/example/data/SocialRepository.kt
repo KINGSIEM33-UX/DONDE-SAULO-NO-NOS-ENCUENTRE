@@ -469,6 +469,112 @@ class SocialRepository(
         }
     }
 
+    suspend fun getOwnGroupPostLike(
+        postId: String,
+        groupId: String,
+        generationId: String
+    ): Result<Boolean> {
+        val cleanPostId = postId.trim()
+        val cleanGroupId = groupId.trim()
+        val cleanGenerationId = generationId.trim()
+        return try {
+            require(cleanPostId.isNotBlank() && cleanPostId.length <= 128 && '/' !in cleanPostId) {
+                "La publicación no es válida"
+            }
+            require(cleanGroupId.isNotBlank() && cleanGroupId.length <= 128 && '/' !in cleanGroupId) {
+                "El grupo activo no es válido"
+            }
+            requireCurrentGroupGenerationId(cleanGroupId, cleanGenerationId)
+            val uid = requireUserId()
+            val reactionSnapshot = db.collection(GROUP_POSTS_COLLECTION)
+                .document(cleanPostId)
+                .collection(GROUP_POST_REACTIONS_SUBCOLLECTION)
+                .document(uid)
+                .get(Source.SERVER)
+                .await()
+            if (!reactionSnapshot.exists()) {
+                Result.success(false)
+            } else {
+                val reaction = reactionSnapshot.toObject(
+                    GroupPostReaction::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ) ?: error("La reacción no es válida")
+                check(reaction.matchesOwnerAndPost(uid, cleanPostId, cleanGroupId, cleanGenerationId)) {
+                    "La reacción no corresponde a tu cuenta o al feed activo"
+                }
+                check(reaction.createdAt != null && reaction.updatedAt != null) {
+                    "La reacción no tiene marcas temporales válidas"
+                }
+                Result.success(true)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, null)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setOwnGroupPostLike(
+        postId: String,
+        groupId: String,
+        generationId: String,
+        liked: Boolean
+    ): Result<Unit> {
+        val cleanPostId = postId.trim()
+        val cleanGroupId = groupId.trim()
+        val cleanGenerationId = generationId.trim()
+        return try {
+            require(cleanPostId.isNotBlank() && cleanPostId.length <= 128 && '/' !in cleanPostId) {
+                "La publicación no es válida"
+            }
+            require(cleanGroupId.isNotBlank() && cleanGroupId.length <= 128 && '/' !in cleanGroupId) {
+                "El grupo activo no es válido"
+            }
+            requireCurrentGroupGenerationId(cleanGroupId, cleanGenerationId)
+            val uid = requireUserId()
+            val reactionRef = db.collection(GROUP_POSTS_COLLECTION)
+                .document(cleanPostId)
+                .collection(GROUP_POST_REACTIONS_SUBCOLLECTION)
+                .document(uid)
+            db.runTransaction { transaction ->
+                val reactionSnapshot = transaction.get(reactionRef)
+                if (liked) {
+                    if (!reactionSnapshot.exists()) {
+                        transaction.set(
+                            reactionRef,
+                            GroupPostReaction().toCreateMap(
+                                uid,
+                                cleanPostId,
+                                cleanGroupId,
+                                cleanGenerationId
+                            )
+                        )
+                    } else {
+                        val reaction = reactionSnapshot.toObject(GroupPostReaction::class.java)
+                            ?: error("La reacción no es válida")
+                        check(reaction.matchesOwnerAndPost(uid, cleanPostId, cleanGroupId, cleanGenerationId)) {
+                            "La reacción no corresponde a tu cuenta o al feed activo"
+                        }
+                    }
+                } else if (reactionSnapshot.exists()) {
+                    val reaction = reactionSnapshot.toObject(GroupPostReaction::class.java)
+                        ?: error("La reacción no es válida")
+                    check(reaction.matchesOwnerAndPost(uid, cleanPostId, cleanGroupId, cleanGenerationId)) {
+                        "La reacción no corresponde a tu cuenta o al feed activo"
+                    }
+                    transaction.delete(reactionRef)
+                }
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, null)
+            Result.failure(e)
+        }
+    }
+
     private fun groupPostsQuery(groupId: String, generationId: String, pageSize: Int): Query {
         require(pageSize in 1..GroupFeedPaging.PAGE_SIZE) { "El tamaño de página no es válido" }
         return db.collection(GROUP_POSTS_COLLECTION)
@@ -1023,5 +1129,6 @@ class SocialRepository(
         const val CHAT_COLLECTION = "chat_messages"
         const val STORIES_COLLECTION = "stories"
         const val GROUP_POSTS_COLLECTION = "group_posts"
+        const val GROUP_POST_REACTIONS_SUBCOLLECTION = "reactions"
     }
 }
