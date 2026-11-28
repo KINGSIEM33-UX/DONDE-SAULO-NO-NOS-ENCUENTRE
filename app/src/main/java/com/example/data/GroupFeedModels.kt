@@ -48,7 +48,8 @@ data class GroupPost(
 
 @IgnoreExtraProperties
 data class GroupPostReaction(
-    @DocumentId val userId: String = "",
+    @DocumentId val id: String = "",
+    val userId: String = "",
     val postId: String = "",
     val groupId: String = "",
     val groupGenerationId: String = "",
@@ -65,6 +66,7 @@ data class GroupPostReaction(
         expectedPostId.isNotBlank() &&
         expectedGroupId.isNotBlank() &&
         expectedGenerationId.matches(Regex("^[a-f0-9]{32}$")) &&
+        id == expectedUserId &&
         userId == expectedUserId &&
         postId == expectedPostId &&
         groupId == expectedGroupId &&
@@ -107,6 +109,80 @@ data class GroupPostReaction(
     }
 }
 
+@IgnoreExtraProperties
+data class GroupPostComment(
+    @DocumentId val id: String = "",
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
+    val postId: String = "",
+    val groupId: String = "",
+    val groupGenerationId: String = "",
+    val authorId: String = "",
+    val authorName: String = "",
+    val text: String = "",
+    val parentCommentId: String = "",
+    val isDeleted: Boolean = false,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun belongsToConversation(
+        expectedPostId: String,
+        expectedGroupId: String,
+        expectedGenerationId: String,
+        expectedParentCommentId: String
+    ): Boolean = id.isNotBlank() &&
+        schemaVersion == CURRENT_SCHEMA_VERSION &&
+        postId == expectedPostId &&
+        groupId == expectedGroupId &&
+        groupGenerationId == expectedGenerationId &&
+        parentCommentId == expectedParentCommentId
+
+    fun toCreateMap(
+        authenticatedUid: String,
+        authenticatedDisplayName: String,
+        expectedPostId: String,
+        expectedGroupId: String,
+        expectedGenerationId: String,
+        replyToCommentId: String,
+        commentText: String
+    ): Map<String, Any> {
+        val uid = authenticatedUid.trim()
+        val cleanAuthorName = authenticatedDisplayName.trim().take(80).ifBlank { "Miembro" }
+        val cleanPostId = expectedPostId.trim()
+        val cleanGroupId = expectedGroupId.trim()
+        val cleanGenerationId = expectedGenerationId.trim()
+        val cleanParentId = replyToCommentId.trim()
+        val cleanText = commentText.trim().take(GroupPostCommentsPaging.MAX_TEXT_LENGTH)
+        require(uid.isNotBlank() && uid.length <= 128) { "El usuario autenticado no es válido" }
+        require(cleanPostId.matches(SOCIAL_DOCUMENT_ID_REGEX)) { "La publicación no es válida" }
+        require(cleanGroupId.matches(SOCIAL_DOCUMENT_ID_REGEX)) { "El grupo activo no es válido" }
+        require(cleanGenerationId.matches(Regex("^[a-f0-9]{32}$"))) {
+            "La generación actual del grupo no es válida"
+        }
+        require(cleanParentId.isEmpty() || cleanParentId.matches(SOCIAL_DOCUMENT_ID_REGEX)) {
+            "El comentario al que respondes no es válido"
+        }
+        require(cleanText.isNotBlank()) { "El comentario no puede estar vacío" }
+        return mapOf(
+            "schemaVersion" to CURRENT_SCHEMA_VERSION,
+            "postId" to cleanPostId,
+            "groupId" to cleanGroupId,
+            "groupGenerationId" to cleanGenerationId,
+            "authorId" to uid,
+            "authorName" to cleanAuthorName,
+            "text" to cleanText,
+            "parentCommentId" to cleanParentId,
+            "isDeleted" to false,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1
+        private val SOCIAL_DOCUMENT_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]{1,128}$")
+    }
+}
+
 /** A transient pagination boundary that cannot be reused by another user or group generation. */
 class GroupPostCursor internal constructor(
     internal val userId: String,
@@ -119,6 +195,23 @@ class GroupPostCursor internal constructor(
 data class GroupPostsPage(
     val posts: List<GroupPost>,
     val nextCursor: GroupPostCursor?,
+    val hasMore: Boolean
+)
+
+/** A comment cursor is scoped to one authenticated conversation and its group generation. */
+class GroupPostCommentCursor internal constructor(
+    internal val userId: String,
+    internal val postId: String,
+    internal val groupId: String,
+    internal val generationId: String,
+    internal val parentCommentId: String,
+    internal val pageSize: Int,
+    internal val lastDocument: DocumentSnapshot
+)
+
+data class GroupPostCommentsPage(
+    val comments: List<GroupPostComment>,
+    val nextCursor: GroupPostCommentCursor?,
     val hasMore: Boolean
 )
 
@@ -137,6 +230,21 @@ internal fun mergeGroupPostPages(
     )
 }
 
+internal fun mergeGroupPostCommentPages(
+    recentComments: List<GroupPostComment>,
+    olderComments: List<GroupPostComment>
+): List<GroupPostComment> {
+    val uniqueById = linkedMapOf<String, GroupPostComment>()
+    (recentComments + olderComments).forEach { comment ->
+        if (comment.id.isNotBlank()) uniqueById.putIfAbsent(comment.id, comment)
+    }
+    return uniqueById.values.sortedWith(
+        compareByDescending<GroupPostComment> { it.createdAt?.seconds ?: Long.MIN_VALUE }
+            .thenByDescending { it.createdAt?.nanoseconds ?: 0 }
+            .thenByDescending { it.id }
+    )
+}
+
 internal fun GroupMember.belongsToActiveGroup(userId: String, group: SocialGroup): Boolean =
     userId.isNotBlank() &&
         this.userId == userId &&
@@ -148,6 +256,8 @@ internal fun GroupMember.belongsToActiveGroup(userId: String, group: SocialGroup
 enum class GroupFeedStatus { SIGNED_OUT, LOADING, READY, EMPTY, ERROR }
 
 enum class GroupPostLikeStatus { LOADING, READY, ERROR }
+
+enum class GroupPostCommentsStatus { LOADING, READY, ERROR }
 
 data class GroupFeedState(
     val status: GroupFeedStatus = GroupFeedStatus.SIGNED_OUT,
@@ -172,7 +282,30 @@ data class GroupPostLikeState(
     val message: String? = null
 )
 
+data class GroupPostCommentsState(
+    val status: GroupPostCommentsStatus = GroupPostCommentsStatus.LOADING,
+    val parentComment: GroupPostComment? = null,
+    val comments: List<GroupPostComment> = emptyList(),
+    val nextCursor: GroupPostCommentCursor? = null,
+    val hasMore: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val isPublishing: Boolean = false,
+    val deletingCommentIds: Set<String> = emptySet(),
+    val draft: String = "",
+    val editingCommentId: String? = null,
+    val editingDraft: String = "",
+    val isSavingEdit: Boolean = false,
+    val message: String? = null,
+    val publishSuccessToken: Long = 0L
+)
+
 object GroupFeedPaging {
     const val PAGE_SIZE = 20
     const val MAX_QUERY_SIZE = PAGE_SIZE + 1
+}
+
+object GroupPostCommentsPaging {
+    const val PAGE_SIZE = 20
+    const val MAX_QUERY_SIZE = PAGE_SIZE + 1
+    const val MAX_TEXT_LENGTH = 1000
 }

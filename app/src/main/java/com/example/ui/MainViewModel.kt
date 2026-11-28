@@ -19,12 +19,18 @@ import com.example.data.GroupFeedStatus
 import com.example.data.GroupInvite
 import com.example.data.GroupInviteCrypto
 import com.example.data.GroupMember
+import com.example.data.GroupPostComment
+import com.example.data.GroupPostCommentCursor
+import com.example.data.GroupPostCommentsPaging
+import com.example.data.GroupPostCommentsState
+import com.example.data.GroupPostCommentsStatus
 import com.example.data.GroupPost
 import com.example.data.GroupPostCursor
 import com.example.data.GroupPostLikeState
 import com.example.data.GroupPostLikeStatus
 import com.example.data.GroupRole
 import com.example.data.belongsToActiveGroup
+import com.example.data.mergeGroupPostCommentPages
 import com.example.data.mergeGroupPostPages
 import com.example.data.InviteRedemptionOutcome
 import com.example.data.NotificationHelper
@@ -129,6 +135,7 @@ class MainViewModel(
     val activeGroupInvites = MutableStateFlow<List<GroupInvite>>(emptyList())
     val groupOutingRsvpState = MutableStateFlow<CloudLoadState>(CloudLoadState.GuestDemo)
     val groupFeedState = MutableStateFlow(GroupFeedState())
+    val groupPostCommentsStates = MutableStateFlow<Map<String, GroupPostCommentsState>>(emptyMap())
     val currentGroupRole = MutableStateFlow<GroupRole?>(null)
     val inviteActionFeedback = MutableStateFlow<String?>(null)
     val isInviteActionBusy = MutableStateFlow(false)
@@ -147,6 +154,14 @@ class MainViewModel(
     private var groupFeedJob: Job? = null
     private var groupFeedLoadMoreJob: Job? = null
     private val groupPostLikeJobs = mutableMapOf<String, Job>()
+    private var groupPostCommentsObserverJob: Job? = null
+    private var groupPostCommentsLoadMoreJob: Job? = null
+    private val groupPostCommentsMutationJobs = mutableSetOf<Job>()
+    private var groupPostCommentsObservedScope: String? = null
+    private var groupPostCommentsOlderCursor: GroupPostCommentCursor? = null
+    private var groupPostCommentsRecent: List<GroupPostComment> = emptyList()
+    private var groupPostCommentsOlder: List<GroupPostComment> = emptyList()
+    private var groupPostCommentsHasStartedPagination = false
     private var groupFeedObservedScope: String? = null
     private var groupFeedRecentPosts: List<GroupPost> = emptyList()
     private var groupFeedOlderPosts: List<GroupPost> = emptyList()
@@ -1072,6 +1087,17 @@ class MainViewModel(
         groupFeedLoadMoreJob = null
         groupPostLikeJobs.values.forEach { it.cancel() }
         groupPostLikeJobs.clear()
+        groupPostCommentsObserverJob?.cancel()
+        groupPostCommentsObserverJob = null
+        groupPostCommentsLoadMoreJob?.cancel()
+        groupPostCommentsLoadMoreJob = null
+        cancelGroupPostCommentsMutationJobs()
+        groupPostCommentsObservedScope = null
+        groupPostCommentsOlderCursor = null
+        groupPostCommentsRecent = emptyList()
+        groupPostCommentsOlder = emptyList()
+        groupPostCommentsHasStartedPagination = false
+        groupPostCommentsStates.value = emptyMap()
         if (groupFeedState.value.postLikeStates.isNotEmpty()) {
             groupFeedState.value = groupFeedState.value.copy(postLikeStates = emptyMap())
         }
@@ -2097,6 +2123,436 @@ class MainViewModel(
         }
         groupPostLikeJobs[postId] = likeJob
         likeJob.start()
+    }
+
+    private fun isCurrentGroupPostCommentsScope(
+        uid: String,
+        groupId: String,
+        generationId: String,
+        postId: String,
+        parentCommentId: String
+    ): Boolean {
+        val state = groupPostCommentsStates.value[postId] ?: return false
+        val selectedParent = state.parentComment
+        val selectedParentId = selectedParent?.id.orEmpty()
+        val expectedScope = "$uid::$groupId::$generationId::$postId::$parentCommentId"
+        return postId !in groupFeedState.value.deletingPostIds &&
+            isCurrentGroupPostLikeScope(uid, groupId, generationId, postId) &&
+            groupPostCommentsObservedScope == expectedScope &&
+            selectedParentId == parentCommentId &&
+            (selectedParent == null || (
+                selectedParent.parentCommentId.isBlank() &&
+                    selectedParent.postId == postId &&
+                    selectedParent.groupId == groupId &&
+                    selectedParent.groupGenerationId == generationId
+                ))
+    }
+
+    private fun updateGroupPostCommentsState(
+        postId: String,
+        transform: (GroupPostCommentsState) -> GroupPostCommentsState
+    ) {
+        val current = groupPostCommentsStates.value[postId] ?: return
+        groupPostCommentsStates.value = groupPostCommentsStates.value + (postId to transform(current))
+    }
+
+    private fun stopGroupPostCommentsObserver(clearState: Boolean) {
+        groupPostCommentsObserverJob?.cancel()
+        groupPostCommentsObserverJob = null
+        groupPostCommentsLoadMoreJob?.cancel()
+        groupPostCommentsLoadMoreJob = null
+        cancelGroupPostCommentsMutationJobs()
+        groupPostCommentsObservedScope = null
+        groupPostCommentsOlderCursor = null
+        groupPostCommentsRecent = emptyList()
+        groupPostCommentsOlder = emptyList()
+        groupPostCommentsHasStartedPagination = false
+        if (clearState) groupPostCommentsStates.value = emptyMap()
+    }
+
+    private fun cancelGroupPostCommentsMutationJobs() {
+        groupPostCommentsMutationJobs.toList().forEach { it.cancel() }
+        groupPostCommentsMutationJobs.clear()
+    }
+
+    fun toggleGroupPostComments(postId: String) {
+        if (postId in groupPostCommentsStates.value) {
+            closeGroupPostComments(postId)
+            return
+        }
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val generationId = group.generationId
+        if (!isCurrentGroupPostLikeScope(uid, group.id, generationId, postId) ||
+            postId in groupFeedState.value.deletingPostIds
+        ) return
+        stopGroupPostCommentsObserver(clearState = true)
+        groupPostCommentsStates.value = mapOf(postId to GroupPostCommentsState())
+        startGroupPostCommentsObserver(uid, group.id, generationId, postId, parentComment = null)
+    }
+
+    fun closeGroupPostComments(postId: String) {
+        if (postId !in groupPostCommentsStates.value) return
+        stopGroupPostCommentsObserver(clearState = true)
+    }
+
+    fun openGroupPostCommentThread(postId: String, rootComment: GroupPostComment) {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val generationId = group.generationId
+        val currentState = groupPostCommentsStates.value[postId] ?: return
+        if (currentState.parentComment != null ||
+            !rootComment.parentCommentId.isBlank() ||
+            !rootComment.belongsToConversation(postId, group.id, generationId, "") ||
+            currentState.comments.none { it.id == rootComment.id } ||
+            !isCurrentGroupPostLikeScope(uid, group.id, generationId, postId)
+        ) return
+        startGroupPostCommentsObserver(uid, group.id, generationId, postId, rootComment)
+    }
+
+    fun returnToGroupPostComments(postId: String) {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val currentState = groupPostCommentsStates.value[postId] ?: return
+        if (currentState.parentComment == null ||
+            !isCurrentGroupPostLikeScope(uid, group.id, group.generationId, postId)
+        ) return
+        startGroupPostCommentsObserver(uid, group.id, group.generationId, postId, parentComment = null)
+    }
+
+    private fun startGroupPostCommentsObserver(
+        uid: String,
+        groupId: String,
+        generationId: String,
+        postId: String,
+        parentComment: GroupPostComment?
+    ) {
+        if (!isCurrentGroupPostLikeScope(uid, groupId, generationId, postId)) return
+        val parentCommentId = parentComment?.id.orEmpty()
+        val scope = "$uid::$groupId::$generationId::$postId::$parentCommentId"
+        groupPostCommentsObserverJob?.cancel()
+        groupPostCommentsLoadMoreJob?.cancel()
+        groupPostCommentsLoadMoreJob = null
+        cancelGroupPostCommentsMutationJobs()
+        groupPostCommentsObservedScope = scope
+        groupPostCommentsOlderCursor = null
+        groupPostCommentsRecent = emptyList()
+        groupPostCommentsOlder = emptyList()
+        groupPostCommentsHasStartedPagination = false
+        val priorState = groupPostCommentsStates.value[postId] ?: GroupPostCommentsState()
+        groupPostCommentsStates.value = mapOf(
+            postId to priorState.copy(
+                status = GroupPostCommentsStatus.LOADING,
+                parentComment = parentComment,
+                comments = emptyList(),
+                nextCursor = null,
+                hasMore = false,
+                isLoadingMore = false,
+                isPublishing = false,
+                deletingCommentIds = emptySet(),
+                draft = "",
+                editingCommentId = null,
+                editingDraft = "",
+                isSavingEdit = false,
+                message = null
+            )
+        )
+        val repo = socialRepository
+        if (repo == null) {
+            updateGroupPostCommentsState(postId) {
+                it.copy(status = GroupPostCommentsStatus.ERROR, message = "Firebase no está disponible para cargar los comentarios.")
+            }
+            return
+        }
+        val observerJob = viewModelScope.launch {
+            repo.observeGroupPostComments(postId, groupId, generationId, parentCommentId)
+                .catch { error ->
+                    if (!isCurrentGroupPostCommentsScope(uid, groupId, generationId, postId, parentCommentId)) return@catch
+                    Log.w("MainViewModel", "Group post comments observer error: ${error::class.simpleName ?: "Unknown"}")
+                    updateGroupPostCommentsState(postId) {
+                        it.copy(
+                            status = GroupPostCommentsStatus.ERROR,
+                            isLoadingMore = false,
+                            message = "No se pudieron cargar los comentarios. Comprueba tu acceso y vuelve a intentarlo."
+                        )
+                    }
+                }
+                .collect { page ->
+                    if (!isCurrentGroupPostCommentsScope(uid, groupId, generationId, postId, parentCommentId)) return@collect
+                    if (!groupPostCommentsHasStartedPagination) groupPostCommentsOlderCursor = page.nextCursor
+                    groupPostCommentsRecent = page.comments
+                    val current = groupPostCommentsStates.value[postId] ?: return@collect
+                    groupPostCommentsStates.value = mapOf(
+                        postId to current.copy(
+                            status = GroupPostCommentsStatus.READY,
+                            comments = mergeGroupPostCommentPages(groupPostCommentsRecent, groupPostCommentsOlder),
+                            nextCursor = groupPostCommentsOlderCursor,
+                            hasMore = if (groupPostCommentsHasStartedPagination) current.hasMore else page.hasMore,
+                            message = null
+                        )
+                    )
+                }
+        }
+        groupPostCommentsObserverJob = observerJob
+    }
+
+    fun retryGroupPostComments(postId: String) {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val currentState = groupPostCommentsStates.value[postId] ?: return
+        if (currentState.status != GroupPostCommentsStatus.ERROR ||
+            !isCurrentGroupPostLikeScope(uid, group.id, group.generationId, postId)
+        ) return
+        startGroupPostCommentsObserver(
+            uid,
+            group.id,
+            group.generationId,
+            postId,
+            currentState.parentComment
+        )
+    }
+
+    fun loadMoreGroupPostComments(postId: String) {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val generationId = group.generationId
+        val parentCommentId = groupPostCommentsStates.value[postId]?.parentComment?.id.orEmpty()
+        val state = groupPostCommentsStates.value[postId] ?: return
+        val cursor = groupPostCommentsOlderCursor ?: return
+        val repo = socialRepository ?: return
+        if (!isCurrentGroupPostCommentsScope(uid, group.id, generationId, postId, parentCommentId) ||
+            state.status != GroupPostCommentsStatus.READY || !state.hasMore || state.isLoadingMore
+        ) return
+        groupPostCommentsHasStartedPagination = true
+        groupPostCommentsStates.value = mapOf(postId to state.copy(isLoadingMore = true, message = null))
+        groupPostCommentsLoadMoreJob = viewModelScope.launch {
+            val result = repo.fetchOlderGroupPostCommentsPage(
+                postId,
+                group.id,
+                generationId,
+                parentCommentId,
+                cursor
+            )
+            if (!isCurrentGroupPostCommentsScope(uid, group.id, generationId, postId, parentCommentId) ||
+                groupPostCommentsOlderCursor !== cursor
+            ) return@launch
+            result.onSuccess { page ->
+                groupPostCommentsOlder = mergeGroupPostCommentPages(groupPostCommentsOlder, page.comments)
+                groupPostCommentsOlderCursor = page.nextCursor
+                updateGroupPostCommentsState(postId) {
+                    it.copy(
+                        comments = mergeGroupPostCommentPages(groupPostCommentsRecent, groupPostCommentsOlder),
+                        nextCursor = page.nextCursor,
+                        hasMore = page.hasMore,
+                        isLoadingMore = false,
+                        message = null
+                    )
+                }
+            }.onFailure { error ->
+                Log.w("MainViewModel", "Group post comments pagination error: ${error::class.simpleName ?: "Unknown"}")
+                updateGroupPostCommentsState(postId) {
+                    it.copy(
+                        isLoadingMore = false,
+                        message = "No se pudieron cargar más comentarios. Vuelve a intentarlo."
+                    )
+                }
+            }
+            groupPostCommentsLoadMoreJob = null
+        }
+    }
+
+    fun updateGroupPostCommentDraft(postId: String, draft: String) {
+        val state = groupPostCommentsStates.value[postId] ?: return
+        if (state.status != GroupPostCommentsStatus.READY || state.isPublishing) return
+        updateGroupPostCommentsState(postId) {
+            it.copy(draft = draft.take(GroupPostCommentsPaging.MAX_TEXT_LENGTH), message = null)
+        }
+    }
+
+    fun publishGroupPostComment(postId: String) {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val generationId = group.generationId
+        val state = groupPostCommentsStates.value[postId] ?: return
+        val parentComment = state.parentComment
+        val parentCommentId = parentComment?.id.orEmpty()
+        val text = state.draft.trim().take(GroupPostCommentsPaging.MAX_TEXT_LENGTH)
+        val membership = activeGroupMembers.value.firstOrNull { it.belongsToActiveGroup(uid, group) }
+        val repo = socialRepository
+        if (text.isBlank() || state.isPublishing || membership == null || repo == null ||
+            parentComment?.isDeleted == true ||
+            !isCurrentGroupPostCommentsScope(uid, group.id, generationId, postId, parentCommentId)
+        ) return
+        val authorName = membership.displayName.trim().take(80).ifBlank { "Miembro" }
+        updateGroupPostCommentsState(postId) { it.copy(isPublishing = true, message = null) }
+        val mutationJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val result = repo.createGroupPostComment(
+                postId = postId,
+                groupId = group.id,
+                generationId = generationId,
+                authorName = authorName,
+                text = text,
+                parentCommentId = parentCommentId,
+                userId = uid
+            )
+            if (!isCurrentGroupPostCommentsScope(uid, group.id, generationId, postId, parentCommentId)) return@launch
+            result.onSuccess {
+                if (!isCurrentGroupPostCommentsScope(uid, group.id, generationId, postId, parentCommentId)) return@onSuccess
+                updateGroupPostCommentsState(postId) {
+                    it.copy(
+                        draft = "",
+                        isPublishing = false,
+                        message = null,
+                        publishSuccessToken = it.publishSuccessToken + 1L
+                    )
+                }
+            }.onFailure { error ->
+                if (!isCurrentGroupPostCommentsScope(uid, group.id, generationId, postId, parentCommentId)) return@onFailure
+                Log.w("MainViewModel", "Group post comment write error: ${error::class.simpleName ?: "Unknown"}")
+                updateGroupPostCommentsState(postId) {
+                    it.copy(
+                        isPublishing = false,
+                        message = "No se pudo publicar el comentario. Comprueba tu conexión y acceso."
+                    )
+                }
+            }
+        }
+        groupPostCommentsMutationJobs += mutationJob
+        mutationJob.invokeOnCompletion { groupPostCommentsMutationJobs.remove(mutationJob) }
+        mutationJob.start()
+    }
+
+    private fun findGroupPostComment(state: GroupPostCommentsState, commentId: String): GroupPostComment? =
+        state.comments.firstOrNull { it.id == commentId } ?: state.parentComment?.takeIf { it.id == commentId }
+
+    fun beginEditGroupPostComment(postId: String, commentId: String) {
+        val uid = currentUserId.value ?: return
+        val state = groupPostCommentsStates.value[postId] ?: return
+        val comment = findGroupPostComment(state, commentId) ?: return
+        if (comment.authorId != uid || comment.isDeleted || state.isSavingEdit) return
+        updateGroupPostCommentsState(postId) {
+            it.copy(editingCommentId = commentId, editingDraft = comment.text, message = null)
+        }
+    }
+
+    fun updateGroupPostCommentEditDraft(postId: String, draft: String) {
+        val state = groupPostCommentsStates.value[postId] ?: return
+        if (state.editingCommentId == null || state.isSavingEdit) return
+        updateGroupPostCommentsState(postId) {
+            it.copy(editingDraft = draft.take(GroupPostCommentsPaging.MAX_TEXT_LENGTH))
+        }
+    }
+
+    fun cancelEditGroupPostComment(postId: String) {
+        val state = groupPostCommentsStates.value[postId] ?: return
+        if (state.isSavingEdit) return
+        updateGroupPostCommentsState(postId) {
+            it.copy(editingCommentId = null, editingDraft = "", message = null)
+        }
+    }
+
+    fun saveEditGroupPostComment(postId: String, commentId: String) {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val state = groupPostCommentsStates.value[postId] ?: return
+        val comment = findGroupPostComment(state, commentId) ?: return
+        val parentCommentId = state.parentComment?.id.orEmpty()
+        val text = state.editingDraft.trim().take(GroupPostCommentsPaging.MAX_TEXT_LENGTH)
+        val repo = socialRepository ?: return
+        if (state.editingCommentId != commentId || state.isSavingEdit || text.isBlank() ||
+            comment.authorId != uid || comment.isDeleted ||
+            !isCurrentGroupPostCommentsScope(uid, group.id, group.generationId, postId, parentCommentId)
+        ) return
+        updateGroupPostCommentsState(postId) { it.copy(isSavingEdit = true, message = null) }
+        val mutationJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val result = repo.editGroupPostComment(
+                postId = postId,
+                groupId = group.id,
+                generationId = group.generationId,
+                commentId = commentId,
+                parentCommentId = comment.parentCommentId,
+                text = text,
+                userId = uid
+            )
+            if (!isCurrentGroupPostCommentsScope(uid, group.id, group.generationId, postId, parentCommentId)) return@launch
+            result.onSuccess {
+                if (!isCurrentGroupPostCommentsScope(uid, group.id, group.generationId, postId, parentCommentId)) return@onSuccess
+                updateGroupPostCommentsState(postId) { current ->
+                    val edited = comment.copy(text = text)
+                    current.copy(
+                        comments = current.comments.map { if (it.id == commentId) edited else it },
+                        parentComment = current.parentComment?.let { if (it.id == commentId) edited else it },
+                        editingCommentId = null,
+                        editingDraft = "",
+                        isSavingEdit = false,
+                        message = null
+                    )
+                }
+            }.onFailure { error ->
+                if (!isCurrentGroupPostCommentsScope(uid, group.id, group.generationId, postId, parentCommentId)) return@onFailure
+                Log.w("MainViewModel", "Group post comment edit error: ${error::class.simpleName ?: "Unknown"}")
+                updateGroupPostCommentsState(postId) {
+                    it.copy(isSavingEdit = false, message = "No se pudo editar el comentario. Vuelve a intentarlo.")
+                }
+            }
+        }
+        groupPostCommentsMutationJobs += mutationJob
+        mutationJob.invokeOnCompletion { groupPostCommentsMutationJobs.remove(mutationJob) }
+        mutationJob.start()
+    }
+
+    fun softDeleteGroupPostComment(postId: String, commentId: String) {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        val generationId = group.generationId
+        val state = groupPostCommentsStates.value[postId] ?: return
+        val comment = findGroupPostComment(state, commentId) ?: return
+        val parentCommentId = state.parentComment?.id.orEmpty()
+        val repo = socialRepository ?: return
+        if (comment.authorId != uid || comment.isDeleted || state.isSavingEdit ||
+            commentId in state.deletingCommentIds ||
+            !isCurrentGroupPostCommentsScope(uid, group.id, generationId, postId, parentCommentId)
+        ) return
+        updateGroupPostCommentsState(postId) {
+            it.copy(deletingCommentIds = it.deletingCommentIds + commentId, message = null)
+        }
+        val mutationJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val result = repo.softDeleteGroupPostComment(
+                postId = postId,
+                groupId = group.id,
+                generationId = generationId,
+                commentId = commentId,
+                parentCommentId = comment.parentCommentId,
+                userId = uid
+            )
+            if (!isCurrentGroupPostCommentsScope(uid, group.id, generationId, postId, parentCommentId)) return@launch
+            result.onSuccess {
+                if (!isCurrentGroupPostCommentsScope(uid, group.id, generationId, postId, parentCommentId)) return@onSuccess
+                updateGroupPostCommentsState(postId) { current ->
+                    val deleted = comment.copy(text = "", isDeleted = true)
+                    current.copy(
+                        comments = current.comments.map { if (it.id == commentId) deleted else it },
+                        parentComment = current.parentComment?.let { if (it.id == commentId) deleted else it },
+                        deletingCommentIds = current.deletingCommentIds - commentId,
+                        editingCommentId = current.editingCommentId.takeUnless { it == commentId },
+                        editingDraft = if (current.editingCommentId == commentId) "" else current.editingDraft,
+                        message = null
+                    )
+                }
+            }.onFailure { error ->
+                if (!isCurrentGroupPostCommentsScope(uid, group.id, generationId, postId, parentCommentId)) return@onFailure
+                Log.w("MainViewModel", "Group post comment delete error: ${error::class.simpleName ?: "Unknown"}")
+                updateGroupPostCommentsState(postId) {
+                    it.copy(
+                        deletingCommentIds = it.deletingCommentIds - commentId,
+                        message = "No se pudo eliminar el comentario. Comprueba tu acceso y vuelve a intentarlo."
+                    )
+                }
+            }
+        }
+        groupPostCommentsMutationJobs += mutationJob
+        mutationJob.invokeOnCompletion { groupPostCommentsMutationJobs.remove(mutationJob) }
+        mutationJob.start()
     }
 
     fun retryGroupFeed() {

@@ -44,6 +44,7 @@ class GroupPostReactionTest {
     @Test
     fun matchesOwnerPostAndGenerationWithoutAllowingCrossScopeReuse() {
         val reaction = GroupPostReaction(
+            id = "member-uid",
             userId = "member-uid",
             postId = "post-1",
             groupId = "group-1",
@@ -51,6 +52,9 @@ class GroupPostReactionTest {
         )
 
         assertThat(reaction.matchesOwnerAndPost("member-uid", "post-1", "group-1", "a".repeat(32))).isTrue()
+        assertThat(reaction.copy(id = "other-uid").matchesOwnerAndPost(
+            "member-uid", "post-1", "group-1", "a".repeat(32)
+        )).isFalse()
         assertThat(reaction.matchesOwnerAndPost("other-uid", "post-1", "group-1", "a".repeat(32))).isFalse()
         assertThat(reaction.matchesOwnerAndPost("member-uid", "other-post", "group-1", "a".repeat(32))).isFalse()
         assertThat(reaction.matchesOwnerAndPost("member-uid", "post-1", "group-1", "b".repeat(32))).isFalse()

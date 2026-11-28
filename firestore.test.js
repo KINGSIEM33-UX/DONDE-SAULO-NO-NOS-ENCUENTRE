@@ -1634,6 +1634,33 @@ function validGroupPostReaction({
   };
 }
 
+function validGroupPostComment({
+  postId,
+  groupId,
+  generationId = groupGenerationIds.get(groupId),
+  authorId,
+  authorName,
+  parentCommentId = "",
+  text = "Comentario privado",
+  isDeleted = false,
+  ...overrides
+}) {
+  return {
+    schemaVersion: 1,
+    postId,
+    groupId,
+    groupGenerationId: generationId,
+    authorId,
+    authorName,
+    text: isDeleted ? "" : text,
+    parentCommentId,
+    isDeleted,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
 test("Private group feed: v2 member can create, query, read and delete own post", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const groupId = "v2_grp_FEED7P4R6T8V3W5X7Y9Z2A4B6";
@@ -1799,6 +1826,307 @@ test("Private group post likes: reject invalid payloads, missing posts, and stal
     groupId,
     generationId,
   })));
+});
+
+test("Private group post comments: current members can read bounded pages and reply only once", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const groupId = "v2_grp_COMMENTS7P4R6T8V3W5X7Y9Z";
+  const generationId = await createV2GroupAtomically(aliceDb, groupId, ALICE_UID, "Alice");
+  const groupStart = (await aliceDb.collection("groups").doc(groupId).get()).data().createdAt;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("groups").doc(groupId).collection("members").doc(BOB_UID).set({
+      userId: BOB_UID,
+      groupId,
+      groupGenerationId: generationId,
+      displayName: "Bob",
+      role: "MEMBER",
+      inviteToken: "",
+      joinedAt: groupStart,
+      updatedAt: groupStart,
+    });
+  });
+
+  const postId = "post_comments_private";
+  const postRef = aliceDb.collection("group_posts").doc(postId);
+  await assertSucceeds(postRef.set(validGroupPost(ALICE_UID, "Alice", groupId, new Date())));
+  const commentsRef = postRef.collection("comments");
+  const rootId = "comment_root_001";
+  const rootRef = commentsRef.doc(rootId);
+  await assertSucceeds(rootRef.set(validGroupPostComment({
+    postId, groupId, authorId: ALICE_UID, authorName: "Alice",
+  })));
+  assert.equal((await assertSucceeds(bobDb.collection("group_posts").doc(postId).collection("comments").doc(rootId).get())).data().text,
+    "Comentario privado");
+
+  const rootQuery = commentsRef
+    .where("schemaVersion", "==", 1)
+    .where("postId", "==", postId)
+    .where("groupId", "==", groupId)
+    .where("groupGenerationId", "==", generationId)
+    .where("parentCommentId", "==", "");
+  const rootPage = await assertSucceeds(rootQuery.limit(21).get());
+  assert.equal(rootPage.size, 1);
+  await assertFails(rootQuery.limit(22).get());
+  await assertFails(rootQuery.get());
+  await assertFails(commentsRef.limit(21).get());
+  await assertFails(aliceDb.collectionGroup("comments").get());
+
+  const replyId = "comment_bob_reply_001";
+  const bobCommentsRef = bobDb.collection("group_posts").doc(postId).collection("comments");
+  const replyCollectionRef = bobCommentsRef.doc(rootId).collection("replies");
+  const replyRef = replyCollectionRef.doc(replyId);
+  await assertSucceeds(replyRef.set(validGroupPostComment({
+    postId,
+    groupId,
+    authorId: BOB_UID,
+    authorName: "Bob",
+    parentCommentId: rootId,
+    text: "Respuesta válida",
+  })));
+  assert.equal((await assertSucceeds(replyRef.get())).data().text, "Respuesta válida");
+  const replyPage = await assertSucceeds(
+    replyCollectionRef
+      .where("postId", "==", postId)
+      .where("groupId", "==", groupId)
+      .where("groupGenerationId", "==", generationId)
+      .where("parentCommentId", "==", rootId)
+      .where("schemaVersion", "==", 1)
+      .limit(21)
+      .get()
+  );
+  assert.equal(replyPage.size, 1);
+  await assertFails(replyCollectionRef.limit(21).get());
+  await assertFails(bobDb.collectionGroup("replies").get());
+  await assertFails(replyRef.collection("replies").doc("comment_nested_reply").set(validGroupPostComment({
+    postId,
+    groupId,
+    authorId: BOB_UID,
+    authorName: "Bob",
+    parentCommentId: replyId,
+    text: "No se permite responder a una respuesta",
+  })));
+
+  await assertFails(eveDb.collection("group_posts").doc(postId).collection("comments").doc(rootId).get());
+  await assertFails(eveDb.collection("group_posts").doc(postId).collection("comments")
+    .doc(rootId).collection("replies").doc(replyId).get());
+  await assertFails(eveDb.collection("group_posts").doc(postId).collection("comments").doc("eve_comment").set(
+    validGroupPostComment({ postId, groupId, authorId: EVE_UID, authorName: "Eve" })
+  ));
+});
+
+test("Private group post comment pages reject wrong-group and stale-generation roots", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const groupId = "v2_grp_COMMENTLISTBIND7P4R6T8V3W5X7Y9Z";
+  const generationId = await createV2GroupAtomically(aliceDb, groupId, ALICE_UID, "Alice");
+  const postId = "post_comment_list_binding";
+  const commentsRef = aliceDb.collection("group_posts").doc(postId).collection("comments");
+  await assertSucceeds(
+    aliceDb.collection("group_posts").doc(postId).set(validGroupPost(ALICE_UID, "Alice", groupId, new Date()))
+  );
+  await assertSucceeds(commentsRef.doc("valid_root").set(validGroupPostComment({
+    postId, groupId, authorId: ALICE_UID, authorName: "Alice",
+  })));
+
+  const otherGroupId = "v2_grp_OTHERCOMMENT7P4R6T8V3W5X7Y9Z";
+  const staleGenerationId = generationId === "0".repeat(32) ? "1".repeat(32) : "0".repeat(32);
+  const importedAt = new Date();
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminComments = ctx.firestore().collection("group_posts").doc(postId).collection("comments");
+    await adminComments.doc("imported_wrong_group").set(validGroupPostComment({
+      postId,
+      groupId: otherGroupId,
+      generationId,
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      createdAt: importedAt,
+      updatedAt: importedAt,
+    }));
+    await adminComments.doc("imported_stale_generation").set(validGroupPostComment({
+      postId,
+      groupId,
+      generationId: staleGenerationId,
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      createdAt: importedAt,
+      updatedAt: importedAt,
+    }));
+  });
+
+  // The schema/post/thread filters alone cannot safely list imported v1 documents.
+  await assertFails(commentsRef
+    .where("schemaVersion", "==", 1)
+    .where("postId", "==", postId)
+    .where("parentCommentId", "==", "")
+    .limit(21)
+    .get());
+
+  // Current scope filters both prove authorization and keep malformed imported records out of pages.
+  const currentPage = await assertSucceeds(commentsRef
+    .where("schemaVersion", "==", 1)
+    .where("postId", "==", postId)
+    .where("groupId", "==", groupId)
+    .where("groupGenerationId", "==", generationId)
+    .where("parentCommentId", "==", "")
+    .limit(21)
+    .get());
+  assert.deepEqual(currentPage.docs.map((document) => document.id), ["valid_root"]);
+});
+
+test("Private group post comments: validate payloads, bind generations, and allow only author edits/soft deletion", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const groupId = "v2_grp_COMMENTFENCE7P4R6T8V3W5X7Y9Z";
+  const generationId = await createV2GroupAtomically(aliceDb, groupId, ALICE_UID, "Alice");
+  const groupStart = (await aliceDb.collection("groups").doc(groupId).get()).data().createdAt;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("groups").doc(groupId).collection("members").doc(BOB_UID).set({
+      userId: BOB_UID,
+      groupId,
+      groupGenerationId: generationId,
+      displayName: "Bob",
+      role: "MEMBER",
+      inviteToken: "",
+      joinedAt: groupStart,
+      updatedAt: groupStart,
+    });
+  });
+
+  const postId = "post_comment_fence";
+  const postRef = aliceDb.collection("group_posts").doc(postId);
+  await assertSucceeds(postRef.set(validGroupPost(ALICE_UID, "Alice", groupId, new Date())));
+  const commentsRef = postRef.collection("comments");
+  const basePayload = validGroupPostComment({
+    postId, groupId, authorId: ALICE_UID, authorName: "Alice",
+  });
+  await assertFails(commentsRef.doc("comment_extra_field").set({ ...basePayload, isAdmin: true }));
+  await assertFails(commentsRef.doc("comment_wrong_author").set({ ...basePayload, authorId: BOB_UID }));
+  await assertFails(commentsRef.doc("comment_name_spoof").set({ ...basePayload, authorName: "Bob" }));
+  await assertFails(commentsRef.doc("comment_wrong_post").set({ ...basePayload, postId: "other_post" }));
+  await assertFails(commentsRef.doc("comment_wrong_generation").set({
+    ...basePayload,
+    groupGenerationId: generationId === "0".repeat(32) ? "1".repeat(32) : "0".repeat(32),
+  }));
+  await assertFails(commentsRef.doc("comment_bad_parent").set({ ...basePayload, parentCommentId: "bad/path" }));
+  await assertFails(commentsRef.doc("comment_oversize").set({ ...basePayload, text: "x".repeat(1001) }));
+  await assertFails(commentsRef.doc("comment_client_time").set({
+    ...basePayload,
+    createdAt: new Date(),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(
+    aliceDb.collection("group_posts").doc("missing_comment_post").collection("comments").doc("orphan_comment").get()
+  );
+  await assertFails(
+    aliceDb.collection("group_posts").doc("missing_comment_post").collection("comments").doc("orphan_comment").set(
+      validGroupPostComment({ postId: "missing_comment_post", groupId, authorId: ALICE_UID, authorName: "Alice" })
+    )
+  );
+
+  const rootRef = commentsRef.doc("comment_edit_delete");
+  await assertSucceeds(rootRef.set(basePayload));
+  const malformedRootRef = commentsRef.doc("comment_malformed_read");
+  const malformedReplyRef = rootRef.collection("replies").doc("reply_malformed_read");
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminComments = ctx.firestore().collection("group_posts").doc(postId).collection("comments");
+    await adminComments.doc("comment_malformed_read").set({ ...basePayload, authorName: "", schemaVersion: 0 });
+    await adminComments.doc("comment_edit_delete").collection("replies").doc("reply_malformed_read").set({
+      ...basePayload,
+      authorName: "",
+      schemaVersion: 0,
+      parentCommentId: "comment_edit_delete",
+    });
+  });
+  await assertFails(malformedRootRef.get());
+  await assertFails(commentsRef
+    .where("postId", "==", postId)
+    .where("groupId", "==", groupId)
+    .where("groupGenerationId", "==", generationId)
+    .where("parentCommentId", "==", "")
+    .limit(21)
+    .get());
+  const safeRootPage = await assertSucceeds(commentsRef
+    .where("schemaVersion", "==", 1)
+    .where("postId", "==", postId)
+    .where("groupId", "==", groupId)
+    .where("groupGenerationId", "==", generationId)
+    .where("parentCommentId", "==", "")
+    .limit(21)
+    .get());
+  assert.deepEqual(safeRootPage.docs.map((document) => document.id), ["comment_edit_delete"]);
+  await assertFails(malformedReplyRef.get());
+  const safeReplyPage = await assertSucceeds(rootRef.collection("replies")
+    .where("schemaVersion", "==", 1)
+    .where("postId", "==", postId)
+    .where("groupId", "==", groupId)
+    .where("groupGenerationId", "==", generationId)
+    .where("parentCommentId", "==", rootRef.id)
+    .limit(21)
+    .get());
+  assert.equal(safeReplyPage.size, 0);
+  await assertFails(rootRef.delete());
+  await assertFails(bobDb.collection("group_posts").doc(postId).collection("comments").doc("comment_edit_delete")
+    .update({ text: "Bob no puede editar", updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertSucceeds(rootRef.update({ text: "Comentario editado", updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  assert.equal((await assertSucceeds(rootRef.get())).data().text, "Comentario editado");
+  await assertFails(rootRef.update({ authorId: BOB_UID, updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertFails(rootRef.update({ parentCommentId: "other_root", updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertSucceeds(rootRef.update({
+    text: "",
+    isDeleted: true,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  const deletedRoot = (await assertSucceeds(rootRef.get())).data();
+  assert.equal(deletedRoot.isDeleted, true);
+  assert.equal(deletedRoot.text, "");
+  await assertFails(rootRef.update({
+    text: "Restaurado",
+    isDeleted: false,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(commentsRef.doc("comment_edit_delete").collection("replies").doc("reply_to_deleted").set(validGroupPostComment({
+    postId,
+    groupId,
+    authorId: BOB_UID,
+    authorName: "Bob",
+    parentCommentId: "comment_edit_delete",
+  })));
+
+  const staleGeneration = generationId === "0".repeat(32) ? "1".repeat(32) : "0".repeat(32);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const stalePostId = "post_stale_comment_generation";
+    const stalePostRef = db.collection("group_posts").doc(stalePostId);
+    const oldTimestamp = new Date(groupStart.toMillis() - 60_000);
+    await stalePostRef.set(validGroupPost(ALICE_UID, "Alice", groupId, oldTimestamp, "Antigua", staleGeneration));
+    await stalePostRef.collection("comments").doc("stale_comment").set({
+      schemaVersion: 1,
+      postId: stalePostId,
+      groupId,
+      groupGenerationId: staleGeneration,
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      text: "Comentario antiguo",
+      parentCommentId: "",
+      isDeleted: false,
+      createdAt: oldTimestamp,
+      updatedAt: oldTimestamp,
+    });
+  });
+  await assertFails(
+    aliceDb.collection("group_posts").doc("post_stale_comment_generation").collection("comments").doc("stale_comment").get()
+  );
+  await assertFails(
+    aliceDb.collection("group_posts").doc("post_stale_comment_generation").collection("comments")
+      .where("schemaVersion", "==", 1)
+      .where("postId", "==", "post_stale_comment_generation")
+      .where("groupId", "==", groupId)
+      .where("groupGenerationId", "==", staleGeneration)
+      .where("parentCommentId", "==", "")
+      .limit(21)
+      .get()
+  );
 });
 
 test("Private group feed: legacy member arrays alone do not grant feed access or allow name spoofing", async () => {

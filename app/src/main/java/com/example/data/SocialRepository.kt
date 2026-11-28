@@ -3,6 +3,7 @@ package com.example.data
 import android.content.Context
 import com.example.R
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.CollectionReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -485,6 +486,9 @@ class SocialRepository(
                 "El grupo activo no es válido"
             }
             requireCurrentGroupGenerationId(cleanGroupId, cleanGenerationId)
+            check(resolveGroupGenerationId(cleanGroupId) == cleanGenerationId) {
+                "La publicación ya no pertenece a la generación activa del grupo"
+            }
             val uid = requireUserId()
             val reactionSnapshot = db.collection(GROUP_POSTS_COLLECTION)
                 .document(cleanPostId)
@@ -532,6 +536,9 @@ class SocialRepository(
                 "El grupo activo no es válido"
             }
             requireCurrentGroupGenerationId(cleanGroupId, cleanGenerationId)
+            check(resolveGroupGenerationId(cleanGroupId) == cleanGenerationId) {
+                "La publicación ya no pertenece a la generación activa del grupo"
+            }
             val uid = requireUserId()
             val reactionRef = db.collection(GROUP_POSTS_COLLECTION)
                 .document(cleanPostId)
@@ -575,6 +582,212 @@ class SocialRepository(
         }
     }
 
+    fun observeGroupPostComments(
+        postId: String,
+        groupId: String,
+        generationId: String,
+        parentCommentId: String = "",
+        pageSize: Int = GroupPostCommentsPaging.PAGE_SIZE
+    ): Flow<GroupPostCommentsPage> {
+        val cleanPostId = requireValidSocialDocumentId(postId, "La publicación no es válida")
+        val cleanGroupId = requireValidSocialDocumentId(groupId, "El grupo activo no es válido")
+        val cleanGenerationId = requireCurrentGroupGenerationId(cleanGroupId, generationId)
+        val cleanParentId = requireValidSocialParentId(parentCommentId)
+        val userId = requireUserId()
+        return groupPostCommentsQuery(
+            cleanPostId,
+            cleanGroupId,
+            cleanGenerationId,
+            cleanParentId,
+            pageSize
+        ).snapshots(MetadataChanges.INCLUDE).map { snapshot ->
+            snapshot.toGroupPostCommentsPage(
+                userId,
+                cleanPostId,
+                cleanGroupId,
+                cleanGenerationId,
+                cleanParentId,
+                pageSize
+            )
+        }
+    }
+
+    suspend fun createGroupPostComment(
+        postId: String,
+        groupId: String,
+        generationId: String,
+        authorName: String,
+        text: String,
+        parentCommentId: String = "",
+        userId: String = requireUserId()
+    ): Result<String> = runCatching {
+        val cleanPostId = requireValidSocialDocumentId(postId, "La publicación no es válida")
+        val cleanGroupId = requireValidSocialDocumentId(groupId, "El grupo activo no es válido")
+        val cleanGenerationId = requireCurrentGroupGenerationId(cleanGroupId, generationId)
+        val cleanParentId = requireValidSocialParentId(parentCommentId)
+        check(userId.isNotBlank() && userId == requireUserId()) {
+            "La cuenta autenticada cambió; vuelve a intentarlo"
+        }
+        val commentId = "comment_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        val commentRef = groupPostCommentCollection(cleanPostId, cleanParentId).document(commentId)
+        try {
+            commentRef.set(
+                GroupPostComment().toCreateMap(
+                    authenticatedUid = userId,
+                    authenticatedDisplayName = authorName,
+                    expectedPostId = cleanPostId,
+                    expectedGroupId = cleanGroupId,
+                    expectedGenerationId = cleanGenerationId,
+                    replyToCommentId = cleanParentId,
+                    commentText = text
+                )
+            ).await()
+            commentId
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, commentRef.path)
+            throw e
+        }
+    }
+
+    suspend fun fetchOlderGroupPostCommentsPage(
+        postId: String,
+        groupId: String,
+        generationId: String,
+        parentCommentId: String,
+        cursor: GroupPostCommentCursor?,
+        pageSize: Int = GroupPostCommentsPaging.PAGE_SIZE
+    ): Result<GroupPostCommentsPage> {
+        return try {
+            val cleanPostId = requireValidSocialDocumentId(postId, "La publicación no es válida")
+            val cleanGroupId = requireValidSocialDocumentId(groupId, "El grupo activo no es válido")
+            val cleanGenerationId = requireCurrentGroupGenerationId(cleanGroupId, generationId)
+            val cleanParentId = requireValidSocialParentId(parentCommentId)
+            val userId = requireUserId()
+            require(cursor == null || (
+                cursor.userId == userId &&
+                    cursor.postId == cleanPostId &&
+                    cursor.groupId == cleanGroupId &&
+                    cursor.generationId == cleanGenerationId &&
+                    cursor.parentCommentId == cleanParentId &&
+                    cursor.pageSize == pageSize
+                )
+            ) { "El cursor ya no corresponde a la sesión o conversación activa" }
+
+            val query = groupPostCommentsQuery(
+                cleanPostId,
+                cleanGroupId,
+                cleanGenerationId,
+                cleanParentId,
+                pageSize
+            )
+            val pageQuery = cursor?.let { query.startAfter(it.lastDocument) } ?: query
+            val snapshot = pageQuery.get(Source.SERVER).await()
+            check(!snapshot.metadata.hasPendingWrites() && !snapshot.metadata.isFromCache) {
+                "La página no tiene una frontera de servidor estable; vuelve a intentarlo"
+            }
+            Result.success(
+                snapshot.toGroupPostCommentsPage(
+                    userId,
+                    cleanPostId,
+                    cleanGroupId,
+                    cleanGenerationId,
+                    cleanParentId,
+                    pageSize
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun softDeleteGroupPostComment(
+        postId: String,
+        groupId: String,
+        generationId: String,
+        commentId: String,
+        parentCommentId: String,
+        userId: String = requireUserId()
+    ): Result<Unit> = runCatching {
+        val cleanPostId = requireValidSocialDocumentId(postId, "La publicación no es válida")
+        val cleanGroupId = requireValidSocialDocumentId(groupId, "El grupo activo no es válido")
+        val cleanGenerationId = requireCurrentGroupGenerationId(cleanGroupId, generationId)
+        val cleanCommentId = requireValidSocialDocumentId(commentId, "El comentario no es válido")
+        val cleanParentId = requireValidSocialParentId(parentCommentId)
+        check(userId.isNotBlank() && userId == requireUserId()) {
+            "La cuenta autenticada cambió; vuelve a intentarlo"
+        }
+        val commentRef = groupPostCommentCollection(cleanPostId, cleanParentId).document(cleanCommentId)
+        try {
+            db.runTransaction { transaction ->
+                val snapshot = transaction.get(commentRef)
+                if (!snapshot.exists()) return@runTransaction Unit
+                val comment = snapshot.toObject(GroupPostComment::class.java)
+                    ?: error("El comentario no es válido")
+                check(comment.authorId == userId &&
+                    comment.id == cleanCommentId &&
+                    comment.postId == cleanPostId &&
+                    comment.groupId == cleanGroupId &&
+                    comment.groupGenerationId == cleanGenerationId &&
+                    comment.parentCommentId == cleanParentId &&
+                    !comment.isDeleted
+                ) { "Solo puedes borrar tu propio comentario activo" }
+                transaction.update(
+                    commentRef,
+                    mapOf(
+                        "text" to "",
+                        "isDeleted" to true,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                Unit
+            }.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, commentRef.path)
+            throw e
+        }
+    }
+
+    suspend fun editGroupPostComment(
+        postId: String,
+        groupId: String,
+        generationId: String,
+        commentId: String,
+        parentCommentId: String,
+        text: String,
+        userId: String = requireUserId()
+    ): Result<Unit> = runCatching {
+        val cleanPostId = requireValidSocialDocumentId(postId, "La publicación no es válida")
+        val cleanGroupId = requireValidSocialDocumentId(groupId, "El grupo activo no es válido")
+        requireCurrentGroupGenerationId(cleanGroupId, generationId)
+        val cleanCommentId = requireValidSocialDocumentId(commentId, "El comentario no es válido")
+        val cleanParentId = requireValidSocialParentId(parentCommentId)
+        val cleanText = text.trim().take(GroupPostCommentsPaging.MAX_TEXT_LENGTH)
+        require(cleanText.isNotBlank()) { "El comentario no puede estar vacío" }
+        check(userId.isNotBlank() && userId == requireUserId()) {
+            "La cuenta autenticada cambió; vuelve a intentarlo"
+        }
+        val commentRef = groupPostCommentCollection(cleanPostId, cleanParentId).document(cleanCommentId)
+        try {
+            commentRef.update(
+                mapOf(
+                    "text" to cleanText,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, commentRef.path)
+            throw e
+        }
+    }
+
     private fun groupPostsQuery(groupId: String, generationId: String, pageSize: Int): Query {
         require(pageSize in 1..GroupFeedPaging.PAGE_SIZE) { "El tamaño de página no es válido" }
         return db.collection(GROUP_POSTS_COLLECTION)
@@ -582,6 +795,33 @@ class SocialRepository(
             .whereEqualTo("groupGenerationId", generationId)
             .orderBy("createdAt", Query.Direction.DESCENDING)
             .limit((pageSize + 1).coerceAtMost(GroupFeedPaging.MAX_QUERY_SIZE).toLong())
+    }
+
+    private fun groupPostCommentsQuery(
+        postId: String,
+        groupId: String,
+        generationId: String,
+        parentCommentId: String,
+        pageSize: Int
+    ): Query {
+        require(pageSize in 1..GroupPostCommentsPaging.PAGE_SIZE) { "El tamaño de página no es válido" }
+        return groupPostCommentCollection(postId, parentCommentId)
+            .whereEqualTo("schemaVersion", GroupPostComment.CURRENT_SCHEMA_VERSION)
+            .whereEqualTo("postId", postId)
+            .whereEqualTo("groupId", groupId)
+            .whereEqualTo("groupGenerationId", generationId)
+            .whereEqualTo("parentCommentId", parentCommentId)
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit((pageSize + 1).coerceAtMost(GroupPostCommentsPaging.MAX_QUERY_SIZE).toLong())
+    }
+
+    private fun groupPostCommentCollection(postId: String, parentCommentId: String): CollectionReference {
+        val comments = db.collection(GROUP_POSTS_COLLECTION)
+            .document(postId)
+            .collection(GROUP_POST_COMMENTS_SUBCOLLECTION)
+        return if (parentCommentId.isBlank()) comments else {
+            comments.document(parentCommentId).collection(GROUP_POST_COMMENT_REPLIES_SUBCOLLECTION)
+        }
     }
 
     private fun QuerySnapshot.toGroupPostsPage(
@@ -603,6 +843,44 @@ class SocialRepository(
         }
         return GroupPostsPage(
             posts = posts,
+            nextCursor = nextCursor,
+            hasMore = hasStableServerBoundary && documents.size > pageSize
+        )
+    }
+
+    private fun QuerySnapshot.toGroupPostCommentsPage(
+        userId: String,
+        postId: String,
+        groupId: String,
+        generationId: String,
+        parentCommentId: String,
+        pageSize: Int
+    ): GroupPostCommentsPage {
+        val visibleDocuments = documents.take(pageSize)
+        val hasStableServerBoundary = !metadata.hasPendingWrites() && !metadata.isFromCache
+        val comments = visibleDocuments.mapNotNull { document ->
+            document.toObject(
+                GroupPostComment::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )?.takeIf {
+                it.belongsToConversation(postId, groupId, generationId, parentCommentId)
+            }
+        }
+        val nextCursor = visibleDocuments.lastOrNull()
+            ?.takeIf { hasStableServerBoundary }
+            ?.let { lastDocument ->
+                GroupPostCommentCursor(
+                    userId,
+                    postId,
+                    groupId,
+                    generationId,
+                    parentCommentId,
+                    pageSize,
+                    lastDocument
+                )
+            }
+        return GroupPostCommentsPage(
+            comments = comments,
             nextCursor = nextCursor,
             hasMore = hasStableServerBoundary && documents.size > pageSize
         )
@@ -1100,7 +1378,7 @@ class SocialRepository(
         val cleanGroupId = groupId.trim()
         if (cleanGroupId.isBlank() || cleanGroupId.startsWith("personal_")) return ""
         val snapshot = try {
-            db.collection(GROUPS_COLLECTION).document(cleanGroupId).get().await()
+            db.collection(GROUPS_COLLECTION).document(cleanGroupId).get(Source.SERVER).await()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1118,6 +1396,20 @@ class SocialRepository(
         return cleanGenerationId
     }
 
+    private fun requireValidSocialDocumentId(value: String, message: String): String {
+        val cleanValue = value.trim()
+        require(cleanValue.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$"))) { message }
+        return cleanValue
+    }
+
+    private fun requireValidSocialParentId(value: String): String {
+        val cleanValue = value.trim()
+        require(cleanValue.isEmpty() || cleanValue.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$"))) {
+            "El comentario al que respondes no es válido"
+        }
+        return cleanValue
+    }
+
     companion object {
         const val GROUPS_COLLECTION = "groups"
         const val GROUP_ID_REGISTRY_COLLECTION = "groups_id_registry"
@@ -1130,5 +1422,7 @@ class SocialRepository(
         const val STORIES_COLLECTION = "stories"
         const val GROUP_POSTS_COLLECTION = "group_posts"
         const val GROUP_POST_REACTIONS_SUBCOLLECTION = "reactions"
+        const val GROUP_POST_COMMENTS_SUBCOLLECTION = "comments"
+        const val GROUP_POST_COMMENT_REPLIES_SUBCOLLECTION = "replies"
     }
 }

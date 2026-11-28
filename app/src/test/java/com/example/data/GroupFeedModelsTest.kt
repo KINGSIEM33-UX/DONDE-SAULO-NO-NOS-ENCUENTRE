@@ -147,4 +147,69 @@ class GroupFeedModelsTest {
         assertThat(merged.map { it.id }).containsExactly("latest", "tie-z", "tie-a", "shared", "oldest").inOrder()
         assertThat(merged.single { it.id == "shared" }.text).isEqualTo("reciente")
     }
+
+    @Test
+    fun groupPostCommentCreateMap_bindsAuthenticatedAuthorAndConversation() {
+        val root = GroupPostComment().toCreateMap(
+            authenticatedUid = "real-user",
+            authenticatedDisplayName = "  Ana  ",
+            expectedPostId = "post_1",
+            expectedGroupId = "group_1",
+            expectedGenerationId = "a".repeat(32),
+            replyToCommentId = "",
+            commentText = "  Buen plan  "
+        )
+        val reply = GroupPostComment().toCreateMap(
+            authenticatedUid = "real-user",
+            authenticatedDisplayName = "Ana",
+            expectedPostId = "post_1",
+            expectedGroupId = "group_1",
+            expectedGenerationId = "a".repeat(32),
+            replyToCommentId = "comment_root",
+            commentText = "  Allí estaré  "
+        )
+
+        assertThat(root["authorId"]).isEqualTo("real-user")
+        assertThat(root["schemaVersion"]).isEqualTo(GroupPostComment.CURRENT_SCHEMA_VERSION)
+        assertThat(root["authorName"]).isEqualTo("Ana")
+        assertThat(root["text"]).isEqualTo("Buen plan")
+        assertThat(root["parentCommentId"]).isEqualTo("")
+        assertThat(root["isDeleted"]).isEqualTo(false)
+        assertThat(root).containsKey("createdAt")
+        assertThat(root).containsKey("updatedAt")
+        assertThat(reply["schemaVersion"]).isEqualTo(GroupPostComment.CURRENT_SCHEMA_VERSION)
+        assertThat(reply["parentCommentId"]).isEqualTo("comment_root")
+    }
+
+    @Test
+    fun groupPostCommentCreateMap_rejectsInvalidScopeParentAndText() {
+        fun map(postId: String = "post_1", groupId: String = "group_1", generationId: String = "a".repeat(32), parentId: String = "", text: String = "comentario") =
+            GroupPostComment().toCreateMap("uid", "Ana", postId, groupId, generationId, parentId, text)
+
+        assertThrows(IllegalArgumentException::class.java) { map(postId = "../other") }
+        assertThrows(IllegalArgumentException::class.java) { map(groupId = "") }
+        assertThrows(IllegalArgumentException::class.java) { map(generationId = "z".repeat(32)) }
+        assertThrows(IllegalArgumentException::class.java) { map(parentId = "comment/child") }
+        assertThrows(IllegalArgumentException::class.java) { map(text = "  ") }
+    }
+
+    @Test
+    fun mergeGroupPostCommentPages_deduplicatesAndKeepsNewestTimestampAndIdFirst() {
+        val latest = GroupPostComment(id = "latest", createdAt = Timestamp(200L, 0))
+        val tieZ = GroupPostComment(id = "tie-z", createdAt = Timestamp(100L, 5))
+        val tieA = GroupPostComment(id = "tie-a", createdAt = Timestamp(100L, 5))
+        val sharedRecent = GroupPostComment(id = "shared", text = "reciente", createdAt = Timestamp(100L, 0))
+        val sharedStale = sharedRecent.copy(text = "antiguo")
+        val oldest = GroupPostComment(id = "oldest", createdAt = Timestamp(99L, 999_999_999))
+
+        val merged = mergeGroupPostCommentPages(
+            recentComments = listOf(latest, tieA, sharedRecent),
+            olderComments = listOf(tieZ, sharedStale, oldest)
+        )
+
+        assertThat(merged.map { it.id }).containsExactly("latest", "tie-z", "tie-a", "shared", "oldest").inOrder()
+        assertThat(merged.single { it.id == "shared" }.text).isEqualTo("reciente")
+        assertThat(GroupPostCommentsPaging.MAX_QUERY_SIZE).isEqualTo(21)
+        assertThat(GroupPostCommentsPaging.PAGE_SIZE).isEqualTo(20)
+    }
 }

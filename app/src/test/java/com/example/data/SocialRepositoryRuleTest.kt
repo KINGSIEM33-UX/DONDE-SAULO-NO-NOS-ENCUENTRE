@@ -203,6 +203,237 @@ class SocialRepositoryRuleTest : FirestoreEmulatorTestBase() {
     }
 
     @Test
+    fun groupPostComments_createRepliesEditAndSoftDeleteWithinTheActiveMemberScope() = runBlocking {
+        val aliceUid = signInTestUser(ALICE_EMAIL)
+        val repository = SocialRepository(firestore)
+        val group = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.createGroupAtomic("Comentarios privados", aliceUid, "Alice").getOrThrow()
+        }
+        val postId = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.createGroupPost(
+                GroupPost(
+                    authorId = aliceUid,
+                    authorName = "Alice",
+                    groupId = group.id,
+                    text = "Publicación con comentarios"
+                ),
+                aliceUid
+            ).getOrThrow()
+        }
+
+        val rootId = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.createGroupPostComment(
+                postId = postId,
+                groupId = group.id,
+                generationId = group.generationId,
+                authorName = "Alice",
+                text = "  Nos vemos allí  ",
+                userId = aliceUid
+            ).getOrThrow()
+        }
+        val replyId = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.createGroupPostComment(
+                postId = postId,
+                groupId = group.id,
+                generationId = group.generationId,
+                authorName = "Alice",
+                text = "Perfecto",
+                parentCommentId = rootId,
+                userId = aliceUid
+            ).getOrThrow()
+        }
+        val commentsRef = firestore.collection(SocialRepository.GROUP_POSTS_COLLECTION)
+            .document(postId)
+            .collection(SocialRepository.GROUP_POST_COMMENTS_SUBCOLLECTION)
+        val root = withTimeout(DEFAULT_TIMEOUT_MS) {
+            commentsRef.document(rootId).get().await().toObject(GroupPostComment::class.java)
+        }
+        assertThat(root?.schemaVersion).isEqualTo(GroupPostComment.CURRENT_SCHEMA_VERSION)
+        assertThat(root?.text).isEqualTo("Nos vemos allí")
+        assertThat(root?.parentCommentId).isEmpty()
+        val reply = withTimeout(DEFAULT_TIMEOUT_MS) {
+            commentsRef.document(rootId)
+                .collection(SocialRepository.GROUP_POST_COMMENT_REPLIES_SUBCOLLECTION)
+                .document(replyId).get().await().toObject(GroupPostComment::class.java)
+        }
+        assertThat(reply?.schemaVersion).isEqualTo(GroupPostComment.CURRENT_SCHEMA_VERSION)
+        assertThat(reply?.parentCommentId).isEqualTo(rootId)
+
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.editGroupPostComment(
+                postId,
+                group.id,
+                group.generationId,
+                rootId,
+                "",
+                "Cambio de hora",
+                aliceUid
+            ).getOrThrow()
+        }
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            commentsRef.document(rootId).get().await().getString("text")
+        }).isEqualTo("Cambio de hora")
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.softDeleteGroupPostComment(
+                postId, group.id, group.generationId, rootId, "", aliceUid
+            ).getOrThrow()
+        }
+        val deleted = withTimeout(DEFAULT_TIMEOUT_MS) {
+            commentsRef.document(rootId).get().await()
+        }
+        assertThat(deleted.getBoolean("isDeleted")).isTrue()
+        assertThat(deleted.getString("text")).isEmpty()
+        val nestedReplyRef = commentsRef.document(rootId)
+            .collection(SocialRepository.GROUP_POST_COMMENT_REPLIES_SUBCOLLECTION)
+            .document(replyId)
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.editGroupPostComment(
+                postId = postId,
+                groupId = group.id,
+                generationId = group.generationId,
+                commentId = replyId,
+                parentCommentId = rootId,
+                text = "Respuesta editada",
+                userId = aliceUid
+            ).getOrThrow()
+        }
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            nestedReplyRef.get().await().getString("text")
+        }).isEqualTo("Respuesta editada")
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.softDeleteGroupPostComment(
+                postId = postId,
+                groupId = group.id,
+                generationId = group.generationId,
+                commentId = replyId,
+                parentCommentId = rootId,
+                userId = aliceUid
+            ).getOrThrow()
+        }
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            nestedReplyRef.get().await().getBoolean("isDeleted")
+        }).isTrue()
+
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.createGroupPostComment(
+                postId,
+                group.id,
+                group.generationId,
+                "Alice",
+                "Respuesta inválida",
+                parentCommentId = "missing_root",
+                userId = aliceUid
+            ).isFailure
+        }).isTrue()
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.createGroupPostComment(
+                postId,
+                group.id,
+                group.generationId,
+                "Alice",
+                "   ",
+                userId = aliceUid
+            ).isFailure
+        }).isTrue()
+
+        signInTestUser(BOB_EMAIL)
+        val bobRepository = SocialRepository(firestore)
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            bobRepository.createGroupPostComment(
+                postId,
+                group.id,
+                group.generationId,
+                "Bob",
+                "No soy miembro",
+                userId = auth.currentUser?.uid.orEmpty()
+            ).isFailure
+        }).isTrue()
+    }
+
+    @Test
+    fun groupPostComments_pagesTiesWithoutDuplicatesAndRejectsCrossUserCursorReuse() = runBlocking {
+        val aliceUid = signInTestUser(ALICE_EMAIL)
+        val repository = SocialRepository(firestore)
+        val group = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.createGroupAtomic("Paginación comentarios", aliceUid, "Alice").getOrThrow()
+        }
+        val postId = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.createGroupPost(
+                GroupPost(
+                    authorId = aliceUid,
+                    authorName = "Alice",
+                    groupId = group.id,
+                    text = "Publicación larga"
+                ),
+                aliceUid
+            ).getOrThrow()
+        }
+        val expectedIds = (0 until 45).map { "comment_${it.toString().padStart(3, '0')}" }
+        val commentsRef = firestore.collection(SocialRepository.GROUP_POSTS_COLLECTION)
+            .document(postId)
+            .collection(SocialRepository.GROUP_POST_COMMENTS_SUBCOLLECTION)
+        val batch = firestore.batch()
+        expectedIds.forEach { commentId ->
+            batch.set(
+                commentsRef.document(commentId),
+                GroupPostComment().toCreateMap(
+                    authenticatedUid = aliceUid,
+                    authenticatedDisplayName = "Alice",
+                    expectedPostId = postId,
+                    expectedGroupId = group.id,
+                    expectedGenerationId = group.generationId,
+                    replyToCommentId = "",
+                    commentText = "Comentario $commentId"
+                )
+            )
+        }
+        withTimeout(DEFAULT_TIMEOUT_MS) { batch.commit().await() }
+
+        val first = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.observeGroupPostComments(postId, group.id, group.generationId).first {
+                it.hasMore && it.nextCursor != null
+            }
+        }
+        assertThat(first.comments).hasSize(GroupPostCommentsPaging.PAGE_SIZE)
+        val second = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.fetchOlderGroupPostCommentsPage(
+                postId,
+                group.id,
+                group.generationId,
+                "",
+                first.nextCursor
+            ).getOrThrow()
+        }
+        assertThat(second.comments).hasSize(GroupPostCommentsPaging.PAGE_SIZE)
+        val third = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.fetchOlderGroupPostCommentsPage(
+                postId,
+                group.id,
+                group.generationId,
+                "",
+                second.nextCursor
+            ).getOrThrow()
+        }
+        assertThat(third.comments).hasSize(5)
+        assertThat(third.hasMore).isFalse()
+        val merged = mergeGroupPostCommentPages(first.comments, second.comments + third.comments)
+        assertThat(merged.map { it.id }).containsExactlyElementsIn(expectedIds.sortedDescending()).inOrder()
+        assertThat(merged.map { it.id }.toSet()).hasSize(expectedIds.size)
+
+        signInTestUser(BOB_EMAIL)
+        val bobRepository = SocialRepository(firestore)
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            bobRepository.fetchOlderGroupPostCommentsPage(
+                postId,
+                group.id,
+                group.generationId,
+                "",
+                first.nextCursor
+            ).isFailure
+        }).isTrue()
+    }
+
+    @Test
     fun createOuting_validPayload_createsDocumentAndReturnsId() = runBlocking {
         val uid = signInTestUser(ALICE_EMAIL)
         val repository = SocialRepository(firestore)

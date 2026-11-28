@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,6 +14,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DynamicFeed
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -36,6 +38,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.GroupFeedStatus
+import com.example.data.GroupPostComment
+import com.example.data.GroupPostCommentsState
+import com.example.data.GroupPostCommentsStatus
 import com.example.data.GroupPost
 import com.example.data.GroupPostLikeState
 import com.example.data.GroupPostLikeStatus
@@ -46,6 +51,7 @@ fun GroupFeedScreen(viewModel: MainViewModel) {
     val state by viewModel.groupFeedState.collectAsStateWithLifecycle()
     val activeGroup by viewModel.activeSocialGroup.collectAsStateWithLifecycle()
     val currentUid by viewModel.currentUserId.collectAsStateWithLifecycle()
+    val commentStates by viewModel.groupPostCommentsStates.collectAsStateWithLifecycle()
     val visiblePosts = viewModel.visibleGroupFeedPosts(state.posts)
     var draft by remember(activeGroup?.id) { mutableStateOf("") }
 
@@ -133,6 +139,7 @@ fun GroupFeedScreen(viewModel: MainViewModel) {
                                         post = post,
                                         currentUid = currentUid,
                                         likeState = state.postLikeStates[post.id],
+                                        commentsState = commentStates[post.id],
                                         viewModel = viewModel
                                     )
                                 }
@@ -198,6 +205,7 @@ private fun GroupPostCard(
     post: GroupPost,
     currentUid: String?,
     likeState: GroupPostLikeState?,
+    commentsState: GroupPostCommentsState?,
     viewModel: MainViewModel
 ) {
     LaunchedEffect(post.id, post.groupId, post.groupGenerationId) {
@@ -264,6 +272,246 @@ private fun GroupPostCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.error
                     )
+                }
+            }
+            TextButton(
+                onClick = { viewModel.toggleGroupPostComments(post.id) },
+                enabled = post.id !in viewModel.groupFeedState.value.deletingPostIds
+            ) {
+                Text(if (commentsState == null) "Comentarios" else "Cerrar comentarios")
+            }
+            commentsState?.let { commentState ->
+                GroupPostCommentsPanel(
+                    postId = post.id,
+                    currentUid = currentUid,
+                    state = commentState,
+                    viewModel = viewModel
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupPostCommentsPanel(
+    postId: String,
+    currentUid: String?,
+    state: GroupPostCommentsState,
+    viewModel: MainViewModel
+) {
+    var commentToDelete by remember(postId) { mutableStateOf<GroupPostComment?>(null) }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (state.parentComment == null) {
+            Text("Comentarios", fontWeight = FontWeight.SemiBold)
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { viewModel.returnToGroupPostComments(postId) }) {
+                    Text("← Comentarios")
+                }
+                Text("Respuestas", fontWeight = FontWeight.SemiBold)
+            }
+            GroupPostCommentRow(
+                postId = postId,
+                comment = state.parentComment,
+                currentUid = currentUid,
+                state = state,
+                viewModel = viewModel,
+                onDeleteRequested = { commentToDelete = it },
+                showThreadButton = false
+            )
+        }
+
+        when (state.status) {
+            GroupPostCommentsStatus.LOADING -> CircularProgressIndicator(
+                modifier = Modifier.align(Alignment.CenterHorizontally).size(20.dp),
+                strokeWidth = 2.dp
+            )
+            GroupPostCommentsStatus.ERROR -> {
+                Text(
+                    state.message ?: "No se pudieron cargar los comentarios.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                TextButton(onClick = { viewModel.retryGroupPostComments(postId) }) {
+                    Text("Reintentar")
+                }
+            }
+            GroupPostCommentsStatus.READY -> {
+                if (state.comments.isEmpty()) {
+                    Text(
+                        if (state.parentComment == null) "Todavía no hay comentarios." else "Todavía no hay respuestas.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        state.comments.forEach { comment ->
+                            GroupPostCommentRow(
+                                postId = postId,
+                                comment = comment,
+                                currentUid = currentUid,
+                                state = state,
+                                viewModel = viewModel,
+                                onDeleteRequested = { commentToDelete = it },
+                                showThreadButton = state.parentComment == null
+                            )
+                        }
+                    }
+                }
+                if (state.hasMore) {
+                    TextButton(
+                        onClick = { viewModel.loadMoreGroupPostComments(postId) },
+                        enabled = !state.isLoadingMore
+                    ) {
+                        if (state.isLoadingMore) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.size(8.dp))
+                        }
+                        Text(if (state.isLoadingMore) "Cargando…" else "Cargar más")
+                    }
+                }
+            }
+        }
+
+        state.message?.takeIf { state.status != GroupPostCommentsStatus.ERROR }?.let { message ->
+            Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+
+        if (state.status == GroupPostCommentsStatus.READY) {
+            if (state.parentComment?.isDeleted == true) {
+                Text(
+                    "No se pueden añadir respuestas a un comentario eliminado.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                OutlinedTextField(
+                    value = state.draft,
+                    onValueChange = { viewModel.updateGroupPostCommentDraft(postId, it) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(if (state.parentComment == null) "Escribe un comentario" else "Escribe una respuesta") },
+                    minLines = 1,
+                    maxLines = 4,
+                    enabled = !state.isPublishing
+                )
+                TextButton(
+                    onClick = { viewModel.publishGroupPostComment(postId) },
+                    enabled = state.draft.isNotBlank() && !state.isPublishing,
+                    modifier = Modifier.align(Alignment.End)
+                ) {
+                    if (state.isPublishing) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.size(8.dp))
+                    }
+                    Text(if (state.isPublishing) "Publicando…" else "Enviar")
+                }
+            }
+        }
+    }
+
+    commentToDelete?.let { comment ->
+        AlertDialog(
+            onDismissRequest = { commentToDelete = null },
+            title = { Text("¿Eliminar comentario?") },
+            text = { Text("Se ocultará el texto y se conservarán las respuestas del hilo.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        commentToDelete = null
+                        viewModel.softDeleteGroupPostComment(postId, comment.id)
+                    }
+                ) { Text("Eliminar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { commentToDelete = null }) { Text("Cancelar") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun GroupPostCommentRow(
+    postId: String,
+    comment: GroupPostComment,
+    currentUid: String?,
+    state: GroupPostCommentsState,
+    viewModel: MainViewModel,
+    onDeleteRequested: (GroupPostComment) -> Unit,
+    showThreadButton: Boolean
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(comment.authorName, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            comment.createdAt?.toDate()?.let { createdAt ->
+                Text(
+                    DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(createdAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        if (state.editingCommentId == comment.id) {
+            OutlinedTextField(
+                value = state.editingDraft,
+                onValueChange = { viewModel.updateGroupPostCommentEditDraft(postId, it) },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Editar comentario") },
+                minLines = 1,
+                maxLines = 4,
+                enabled = !state.isSavingEdit
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = { viewModel.saveEditGroupPostComment(postId, comment.id) },
+                    enabled = state.editingDraft.isNotBlank() && !state.isSavingEdit
+                ) {
+                    if (state.isSavingEdit) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.size(8.dp))
+                    }
+                    Text("Guardar")
+                }
+                TextButton(
+                    onClick = { viewModel.cancelEditGroupPostComment(postId) },
+                    enabled = !state.isSavingEdit
+                ) { Text("Cancelar") }
+            }
+        } else {
+            Text(
+                if (comment.isDeleted) "Comentario eliminado" else comment.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (comment.isDeleted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (showThreadButton) {
+                    TextButton(onClick = { viewModel.openGroupPostCommentThread(postId, comment) }) {
+                        Text(if (comment.isDeleted) "Ver respuestas" else "Responder")
+                    }
+                }
+                if (comment.authorId == currentUid && !comment.isDeleted) {
+                    TextButton(onClick = { viewModel.beginEditGroupPostComment(postId, comment.id) }) {
+                        Text("Editar")
+                    }
+                    TextButton(
+                        onClick = { onDeleteRequested(comment) },
+                        enabled = comment.id !in state.deletingCommentIds
+                    ) {
+                        if (comment.id in state.deletingCommentIds) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.size(6.dp))
+                        }
+                        Text("Eliminar")
+                    }
                 }
             }
         }

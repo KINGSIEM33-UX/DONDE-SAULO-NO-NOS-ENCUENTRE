@@ -1073,6 +1073,136 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidGroupPostCommentFields(data, postId) {
+      return data.keys().hasAll([
+               'schemaVersion', 'postId', 'groupId', 'groupGenerationId', 'authorId', 'authorName',
+               'text', 'parentCommentId', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'schemaVersion', 'postId', 'groupId', 'groupGenerationId', 'authorId', 'authorName',
+               'text', 'parentCommentId', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             isValidId(postId) &&
+             data.postId is string && data.postId == postId &&
+             isValidId(data.groupId) &&
+             data.groupGenerationId is string && data.groupGenerationId.matches('^[a-f0-9]{32}$') &&
+             data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128 &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
+             data.parentCommentId is string &&
+             (data.parentCommentId == '' || isValidId(data.parentCommentId)) &&
+             data.isDeleted is bool && data.text is string &&
+             ((data.isDeleted && data.text == '') ||
+              (!data.isDeleted && data.text.size() >= 1 && data.text.size() <= 1000)) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidGroupPostCommentData(data, postId, commentId) {
+      return isValidId(commentId) && isValidGroupPostCommentFields(data, postId);
+    }
+
+    function isCurrentGroupPostForComment(postId) {
+      let postPath = /databases/$(database)/documents/group_posts/$(postId);
+      return exists(postPath) &&
+             isCurrentGroupContent(get(postPath).data) &&
+             hasV2MemberDoc(get(postPath).data.groupId, request.auth.uid);
+    }
+
+    function isGroupPostCommentBoundToCurrentPost(data, postId) {
+      let postPath = /databases/$(database)/documents/group_posts/$(postId);
+      let post = get(postPath).data;
+      return data.postId == postId &&
+             data.groupId == post.groupId &&
+             data.groupGenerationId == post.groupGenerationId;
+    }
+
+    function isCurrentGroupPostCommentScope(data, postId, requireAuthorName) {
+      let postPath = /databases/$(database)/documents/group_posts/$(postId);
+      let post = get(postPath).data;
+      return isCurrentGroupPostForComment(postId) &&
+             data.postId == postId &&
+             data.groupId == post.groupId &&
+             data.groupGenerationId == post.groupGenerationId &&
+             (!requireAuthorName || isCurrentGroupPostAuthorName(post.groupId, data.authorName));
+    }
+
+    function isValidGroupPostCommentParent(data, postId) {
+      return data.parentCommentId == '' || isValidExistingGroupPostCommentParent(data, postId);
+    }
+
+    function isValidExistingGroupPostCommentParent(data, postId) {
+      let parentPath = /databases/$(database)/documents/group_posts/$(postId)/comments/$(data.parentCommentId);
+      let parent = get(parentPath).data;
+      return isValidId(data.parentCommentId) &&
+             exists(parentPath) &&
+             parent.schemaVersion == 1 &&
+             parent.postId == postId &&
+             parent.groupId == data.groupId &&
+             parent.groupGenerationId == data.groupGenerationId &&
+             parent.parentCommentId == '' &&
+             parent.isDeleted == false;
+    }
+
+    function isValidStoredGroupPostCommentRoot(parentCommentId, postId) {
+      let parentPath = /databases/$(database)/documents/group_posts/$(postId)/comments/$(parentCommentId);
+      let parent = get(parentPath).data;
+      return isValidId(parentCommentId) &&
+             exists(parentPath) &&
+             parent.schemaVersion == 1 &&
+             parent.postId == postId &&
+             parent.parentCommentId == '' &&
+             isGroupPostCommentBoundToCurrentPost(parent, postId);
+    }
+
+    function isValidStoredGroupPostCommentParent(parentCommentId, postId, data) {
+      let parentPath = /databases/$(database)/documents/group_posts/$(postId)/comments/$(parentCommentId);
+      let parent = get(parentPath).data;
+      return isValidId(parentCommentId) &&
+             exists(parentPath) &&
+             parent.schemaVersion == 1 &&
+             parent.postId == postId &&
+             parent.parentCommentId == '' &&
+             isGroupPostCommentBoundToCurrentPost(parent, postId) &&
+             parent.groupId == data.groupId &&
+             parent.groupGenerationId == data.groupGenerationId;
+    }
+
+    function isValidGroupPostCommentCreate(data, postId, commentId) {
+      return isValidGroupPostCommentData(data, postId, commentId) &&
+             data.authorId == request.auth.uid &&
+             data.isDeleted == false &&
+             isCurrentGroupPostCommentScope(data, postId, true) &&
+             isValidGroupPostCommentParent(data, postId) &&
+             data.createdAt == request.time &&
+             data.updatedAt == request.time;
+    }
+
+    function isValidGroupPostCommentUpdate(data, oldData, postId, commentId) {
+      let changed = data.diff(oldData).affectedKeys();
+      return isValidGroupPostCommentData(data, postId, commentId) &&
+             oldData.postId is string && oldData.postId == postId &&
+             oldData.groupId is string && isValidId(oldData.groupId) &&
+             oldData.groupGenerationId is string && oldData.groupGenerationId.matches('^[a-f0-9]{32}$') &&
+             isCurrentGroupPostCommentScope(oldData, postId, false) &&
+             oldData.schemaVersion == 1 &&
+             data.schemaVersion == oldData.schemaVersion &&
+             oldData.authorId == request.auth.uid &&
+             data.authorId == oldData.authorId &&
+             data.authorName == oldData.authorName &&
+             data.postId == oldData.postId &&
+             data.groupId == oldData.groupId &&
+             data.groupGenerationId == oldData.groupGenerationId &&
+             data.parentCommentId == oldData.parentCommentId &&
+             oldData.createdAt is timestamp &&
+             data.createdAt == oldData.createdAt &&
+             oldData.isDeleted == false &&
+             data.updatedAt == request.time &&
+             ((data.isDeleted == false && changed.hasOnly(['text', 'updatedAt'])) ||
+              (data.isDeleted == true && data.text == '' &&
+               changed.hasOnly(['text', 'isDeleted', 'updatedAt'])));
+    }
+
     match /group_posts/{postId} {
       // Queries must constrain groupId and groupGenerationId and use a limit of at most 21.
       // Membership is checked against the v2 member document. Firestore cannot prove a dynamic
@@ -1122,6 +1252,67 @@ service cloud.firestore {
                          reactionUid == request.auth.uid &&
                          isCurrentGroupPostForReaction(postId) &&
                          isValidGroupPostReaction(existing(), postId, reactionUid);
+      }
+
+      match /comments/{commentId} {
+        // Root comments have their own collection; replies are nested beneath their root so rules
+        // can enforce one-thread-at-a-time reads instead of trusting a client-supplied query filter.
+        // Collection queries cannot prove the full keys()/type/length checks used for direct reads.
+        // Only schemaVersion 1 can be written by a client, and create/update enforce the complete
+        // shape. The query must constrain this marker; direct gets still revalidate every field.
+        allow get: if isSignedIn() &&
+                      isValidId(postId) && isValidId(commentId) &&
+                      isCurrentGroupPostForComment(postId) &&
+                      isValidGroupPostCommentData(existing(), postId, commentId) &&
+                      existing().parentCommentId == '' &&
+                      isGroupPostCommentBoundToCurrentPost(existing(), postId);
+        allow list: if isSignedIn() &&
+                       request.query.limit <= 21 &&
+                       isValidId(postId) &&
+                       isCurrentGroupPostForComment(postId) &&
+                       resource.data.schemaVersion == 1 &&
+                       resource.data.postId == postId &&
+                       resource.data.parentCommentId == '' &&
+                       isGroupPostCommentBoundToCurrentPost(resource.data, postId);
+        allow create: if isSignedIn() &&
+                         isValidId(postId) && isValidId(commentId) &&
+                         incoming().parentCommentId == '' &&
+                         isValidGroupPostCommentCreate(incoming(), postId, commentId);
+        allow update: if isSignedIn() &&
+                         isValidId(postId) && isValidId(commentId) &&
+                         existing().parentCommentId == '' &&
+                         incoming().parentCommentId == '' &&
+                         isValidGroupPostCommentUpdate(incoming(), existing(), postId, commentId);
+        allow delete: if false;
+
+        match /replies/{replyId} {
+          allow get: if isSignedIn() &&
+                        isValidId(postId) && isValidId(commentId) && isValidId(replyId) &&
+                        isCurrentGroupPostForComment(postId) &&
+                        isValidGroupPostCommentData(existing(), postId, replyId) &&
+                        existing().parentCommentId == commentId &&
+                        isGroupPostCommentBoundToCurrentPost(existing(), postId) &&
+                        isValidStoredGroupPostCommentParent(commentId, postId, existing());
+          allow list: if isSignedIn() &&
+                         request.query.limit <= 21 &&
+                         isValidId(postId) && isValidId(commentId) &&
+                         isCurrentGroupPostForComment(postId) &&
+                         resource.data.schemaVersion == 1 &&
+                         resource.data.postId == postId &&
+                         resource.data.parentCommentId == commentId &&
+                         isValidStoredGroupPostCommentRoot(commentId, postId);
+          allow create: if isSignedIn() &&
+                           isValidId(postId) && isValidId(commentId) && isValidId(replyId) &&
+                           incoming().parentCommentId == commentId &&
+                           isValidGroupPostCommentCreate(incoming(), postId, replyId);
+          allow update: if isSignedIn() &&
+                           isValidId(postId) && isValidId(commentId) && isValidId(replyId) &&
+                           existing().parentCommentId == commentId &&
+                           incoming().parentCommentId == commentId &&
+                           isValidStoredGroupPostCommentParent(commentId, postId, incoming()) &&
+                           isValidGroupPostCommentUpdate(incoming(), existing(), postId, replyId);
+          allow delete: if false;
+        }
       }
     }
 
