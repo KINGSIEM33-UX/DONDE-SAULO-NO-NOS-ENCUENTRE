@@ -41,6 +41,7 @@ import com.example.data.OutingStory
 import com.example.data.FollowingEntry
 import com.example.data.PublicFeedState
 import com.example.data.PublicFeedStatus
+import com.example.data.PublicPostEditState
 import com.example.data.SavedPostsPaging
 import com.example.data.SavedPostsState
 import com.example.data.SavedPostsStatus
@@ -179,6 +180,7 @@ class MainViewModel(
     val isUpdatingPublicProfile = MutableStateFlow(false)
     val followingEntries = MutableStateFlow<List<FollowingEntry>>(emptyList())
     val publicFeedState = MutableStateFlow(PublicFeedState())
+    val publicPostEditState = MutableStateFlow(PublicPostEditState())
     val publicPostLikeStates = MutableStateFlow<Map<String, PublicPostLikeState>>(emptyMap())
     val publicPostSaveStates = MutableStateFlow<Map<String, PublicPostSaveState>>(emptyMap())
     val savedPostsState = MutableStateFlow(SavedPostsState())
@@ -229,6 +231,7 @@ class MainViewModel(
     private var publicPostCommentsOlder: List<PublicPostComment> = emptyList()
     private var publicPostCommentsHasStartedPagination = false
     private var publicContentReportSessionGeneration = 0L
+    private var publicPostEditSessionGeneration = 0L
     private var publicFeedObservedAuthors: List<String>? = null
     private val groupPostLikeJobs = mutableMapOf<String, Job>()
     private var groupPostCommentsObserverJob: Job? = null
@@ -1469,6 +1472,7 @@ class MainViewModel(
 
     private fun stopCloudObservers() {
         stopPublicPostComments(clearState = true)
+        clearPublicPostEditState()
         clearPublicContentReportState()
         clearPublicPostLikeStates()
         clearPublicPostSaveStates()
@@ -1843,6 +1847,135 @@ class MainViewModel(
         }
     }
 
+    fun beginEditPublicPost(post: PublicPost) {
+        val uid = currentUserId.value ?: return
+        if (socialSyncState.value.origin != DataOrigin.CLOUD_REAL || publicPostEditState.value.isSaving) return
+        val activePost = activePublicPost(post.id) ?: return
+        if (activePost.authorId != uid || !activePost.isValidPublicPost()) return
+        val generation = ++publicPostEditSessionGeneration
+        publicPostEditState.value = PublicPostEditState(
+            postId = activePost.id,
+            originalText = activePost.text,
+            draft = activePost.text,
+            sessionGeneration = generation
+        )
+    }
+
+    fun updatePublicPostEditDraft(text: String) {
+        val state = publicPostEditState.value
+        if (!state.isOpen || state.isSaving) return
+        if (text.length > PublicPost.MAX_TEXT_LENGTH) {
+            publicPostEditState.value = state.copy(
+                message = "El texto no puede superar ${PublicPost.MAX_TEXT_LENGTH} caracteres."
+            )
+            return
+        }
+        publicPostEditState.value = state.copy(draft = text, message = null)
+    }
+
+    fun cancelPublicPostEdit() {
+        if (publicPostEditState.value.isSaving) return
+        clearPublicPostEditState()
+    }
+
+    fun savePublicPostEdit() {
+        val state = publicPostEditState.value
+        val postId = state.postId ?: return
+        val uid = currentUserId.value ?: return
+        val repo = socialRepository ?: return
+        if (state.isSaving) return
+        if (!isCurrentPublicPostEditScope(uid, postId, state.sessionGeneration)) {
+            clearPublicPostEditStateIfCurrent(postId, state.sessionGeneration)
+            return
+        }
+        val cleanText = state.draft.trim()
+        if (cleanText.isBlank() || cleanText.length > PublicPost.MAX_TEXT_LENGTH) {
+            publicPostEditState.value = state.copy(
+                message = "Escribe un texto de 1 a ${PublicPost.MAX_TEXT_LENGTH} caracteres."
+            )
+            return
+        }
+        publicPostEditState.value = state.copy(isSaving = true, message = null)
+        launchPublicSocialAction(uid, onUnexpectedFailure = {
+            if (isCurrentPublicPostEditScope(uid, postId, state.sessionGeneration)) {
+                publicPostEditState.value = publicPostEditState.value.copy(
+                    isSaving = false,
+                    message = "No se pudo editar la publicación. Comprueba la conexión e inténtalo de nuevo."
+                )
+            } else {
+                clearPublicPostEditStateIfCurrent(postId, state.sessionGeneration)
+            }
+        }) {
+            val result = repo.editPublicPost(postId, cleanText, uid)
+            if (!isCurrentPublicPostEditScope(uid, postId, state.sessionGeneration)) {
+                clearPublicPostEditStateIfCurrent(postId, state.sessionGeneration)
+                return@launchPublicSocialAction
+            }
+            result.fold(
+                onSuccess = { updatedPost ->
+                    if (updatedPost.id != postId || updatedPost.authorId != uid || !updatedPost.isValidPublicPost()) {
+                        publicPostEditState.value = publicPostEditState.value.copy(
+                            isSaving = false,
+                            message = "No se pudo confirmar la publicación editada. Vuelve a intentarlo."
+                        )
+                    } else {
+                        publicFeedState.value = publicFeedState.value.copy(
+                            posts = publicFeedState.value.posts.map { if (it.id == postId) updatedPost else it }
+                        )
+                        savedPostsState.value = savedPostsState.value.copy(
+                            items = savedPostsState.value.items.map { item ->
+                                if (item.postId == postId && item.post != null) item.copy(post = updatedPost) else item
+                            }
+                        )
+                        clearPublicPostEditStateIfCurrent(postId, state.sessionGeneration)
+                    }
+                },
+                onFailure = {
+                    if (isCurrentPublicPostEditScope(uid, postId, state.sessionGeneration)) {
+                        publicPostEditState.value = publicPostEditState.value.copy(
+                            isSaving = false,
+                            message = "No se pudo editar la publicación. Comprueba la conexión e inténtalo de nuevo."
+                        )
+                    } else {
+                        clearPublicPostEditStateIfCurrent(postId, state.sessionGeneration)
+                    }
+                }
+            )
+        }
+    }
+
+    private fun isCurrentPublicPostEditScope(uid: String, postId: String, sessionGeneration: Long): Boolean {
+        val state = publicPostEditState.value
+        val post = activePublicPost(postId) ?: return false
+        return currentUserId.value == uid &&
+            socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            state.postId == postId && state.sessionGeneration == sessionGeneration &&
+            publicPostEditSessionGeneration == sessionGeneration &&
+            post.authorId == uid && post.isValidPublicPost() &&
+            postId !in publicFeedState.value.deletingPostIds
+    }
+
+    private fun clearPublicPostEditStateIfCurrent(postId: String, sessionGeneration: Long) {
+        val state = publicPostEditState.value
+        if (state.postId == postId && state.sessionGeneration == sessionGeneration) clearPublicPostEditState()
+    }
+
+    private fun clearPublicPostEditState() {
+        publicPostEditSessionGeneration++
+        publicPostEditState.value = PublicPostEditState()
+    }
+
+    private fun invalidateUnavailablePublicPostEdit() {
+        val state = publicPostEditState.value
+        val postId = state.postId ?: return
+        if (!isCurrentPublicPostEditScope(
+                currentUserId.value ?: "",
+                postId,
+                state.sessionGeneration
+            )
+        ) clearPublicPostEditStateIfCurrent(postId, state.sessionGeneration)
+    }
+
     fun deletePublicPost(postId: String) {
         val uid = currentUserId.value
         val repo = socialRepository
@@ -1855,6 +1988,7 @@ class MainViewModel(
             deletingPostIds = publicFeedState.value.deletingPostIds + postId,
             actionMessage = null
         )
+        invalidateUnavailablePublicPostEdit()
         launchPublicSocialAction(uid, onUnexpectedFailure = {
             publicFeedState.value = publicFeedState.value.copy(
                 deletingPostIds = publicFeedState.value.deletingPostIds - postId,
@@ -2333,6 +2467,7 @@ class MainViewModel(
         if (target != null && (uid == null || !isReportablePublicContentTarget(target, uid))) {
             clearPublicContentReportState()
         }
+        invalidateUnavailablePublicPostEdit()
     }
     private fun invalidateUnavailablePublicContentReport() {
         val target = publicContentReportState.value.target ?: return

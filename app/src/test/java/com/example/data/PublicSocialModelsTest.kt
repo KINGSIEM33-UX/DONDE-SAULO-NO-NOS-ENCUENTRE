@@ -195,6 +195,22 @@ class PublicSocialModelsTest {
     }
 
     @Test
+    fun publicPostEditPayloadChangesOnlyTextAndServerTimestamp() {
+        val payload = PublicPost().toEditUpdateMap("  Texto corregido  ")
+
+        assertThat(payload.keys).containsExactly("text", "updatedAt")
+        assertThat(payload["text"]).isEqualTo("Texto corregido")
+        assertThat(payload["updatedAt"]).isInstanceOf(com.google.firebase.firestore.FieldValue::class.java)
+        assertThat(isValidPublicPostId(validPostId)).isTrue()
+        assertThat(isValidPublicPostId("group_post_private")).isFalse()
+        assertThat(isValidPublicPostId("public_post_${"A".repeat(32)}")).isFalse()
+        assertThrows(IllegalArgumentException::class.java) { PublicPost().toEditUpdateMap(" \n ") }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicPost().toEditUpdateMap("x".repeat(PublicPost.MAX_TEXT_LENGTH + 1))
+        }
+    }
+
+    @Test
     fun publicPostValidatorRejectsGroupFieldsAndInvalidVisibility() {
         val base = PublicPost(
             id = validPostId,

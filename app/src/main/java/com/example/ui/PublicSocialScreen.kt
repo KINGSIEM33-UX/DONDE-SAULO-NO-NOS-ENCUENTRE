@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DynamicFeed
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -66,6 +67,7 @@ import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentsPaging
 import com.example.data.PublicPostCommentsState
 import com.example.data.PublicPostCommentsStatus
+import com.example.data.PublicPostEditState
 import com.example.data.SavedPostsStatus
 import com.example.data.PublicProfile
 import java.text.DateFormat
@@ -108,6 +110,7 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
     val savedPosts by viewModel.savedPostsState.collectAsStateWithLifecycle()
     val postCommentStates by viewModel.publicPostCommentsStates.collectAsStateWithLifecycle()
     val contentReport by viewModel.publicContentReportState.collectAsStateWithLifecycle()
+    val postEdit by viewModel.publicPostEditState.collectAsStateWithLifecycle()
     val search by viewModel.publicProfileSearchState.collectAsStateWithLifecycle()
     val profileMessage by viewModel.publicProfileActionMessage.collectAsStateWithLifecycle()
     val activeUid = uid
@@ -201,7 +204,8 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                 },
                 postCommentStates = postCommentStates,
                 canComment = activeUid?.let { ownProfile?.belongsTo(it) } == true,
-                commentActionsForPost = { postId -> publicPostCommentActions(viewModel, postId) }
+                commentActionsForPost = { postId -> publicPostCommentActions(viewModel, postId) },
+                onEdit = { viewModel.beginEditPublicPost(it) }
             )
         } else if (mode == PublicSocialMode.DISCOVER) {
             DiscoverProfiles(
@@ -280,6 +284,7 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                             onLoadLike = { viewModel.loadPublicPostLike(post.id) },
                             onToggleLike = { viewModel.togglePublicPostLike(post.id) },
                             onDelete = { viewModel.deletePublicPost(post.id) },
+                            onEdit = { viewModel.beginEditPublicPost(post) },
                             onReportPost = {
                                 viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
                             },
@@ -296,6 +301,12 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
         onReasonSelected = viewModel::selectPublicContentReportReason,
         onDismiss = viewModel::dismissPublicContentReport,
         onSubmit = viewModel::submitPublicContentReport
+    )
+    PublicPostEditDialog(
+        state = postEdit,
+        onDraftChanged = viewModel::updatePublicPostEditDraft,
+        onDismiss = viewModel::cancelPublicPostEdit,
+        onSave = viewModel::savePublicPostEdit
     )
 }
 
@@ -388,6 +399,7 @@ internal fun PublicPostCard(
     onLoadLike: () -> Unit,
     onToggleLike: () -> Unit,
     onDelete: () -> Unit,
+    onEdit: () -> Unit = {},
     onReportPost: (() -> Unit)? = null,
     commentsState: PublicPostCommentsState? = null,
     currentUid: String? = null,
@@ -412,9 +424,18 @@ internal fun PublicPostCard(
                     Text("Pública", modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
                 }
                 if (isOwnPost) {
-                    IconButton(onClick = onDelete, enabled = !isDeleting) {
-                        if (isDeleting) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        else Icon(Icons.Default.Delete, contentDescription = "Borrar publicación pública")
+                    Row {
+                        IconButton(
+                            onClick = onEdit,
+                            enabled = !isDeleting,
+                            modifier = Modifier.testTag("edit_public_post_${post.id}")
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = "Editar publicación pública")
+                        }
+                        IconButton(onClick = onDelete, enabled = !isDeleting) {
+                            if (isDeleting) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            else Icon(Icons.Default.Delete, contentDescription = "Borrar publicación pública")
+                        }
                     }
                 }
             }
@@ -791,6 +812,64 @@ internal fun PublicContentReportDialog(
 }
 
 @Composable
+internal fun PublicPostEditDialog(
+    state: PublicPostEditState,
+    onDraftChanged: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: () -> Unit
+) {
+    if (!state.isOpen) return
+    AlertDialog(
+        modifier = Modifier.testTag("public_post_edit_dialog"),
+        onDismissRequest = { if (!state.isSaving) onDismiss() },
+        title = { Text("Editar publicación pública") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = state.draft,
+                    onValueChange = { if (it.length <= PublicPost.MAX_TEXT_LENGTH) onDraftChanged(it) },
+                    modifier = Modifier.fillMaxWidth().testTag("edit_public_post_field"),
+                    enabled = !state.isSaving,
+                    minLines = 3,
+                    maxLines = 8,
+                    label = { Text("Texto de la publicación") },
+                    supportingText = { Text("${state.draft.length}/${PublicPost.MAX_TEXT_LENGTH} caracteres") },
+                    isError = state.message != null,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default)
+                )
+                Text(
+                    "La publicación seguirá siendo pública y conservará su fecha y posición originales.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                state.message?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onSave,
+                enabled = state.draft.isNotBlank() && !state.isSaving,
+                modifier = Modifier.testTag("save_public_post_edit")
+            ) {
+                if (state.isSaving) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.size(8.dp))
+                }
+                Text(if (state.isSaving) "Guardando…" else "Guardar")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !state.isSaving, modifier = Modifier.testTag("cancel_public_post_edit")) {
+                Text("Cancelar")
+            }
+        }
+    )
+}
+
+@Composable
 internal fun ColumnScope.SavedPostsList(
     state: com.example.data.SavedPostsState,
     postLikeStates: Map<String, PublicPostLikeState>,
@@ -809,7 +888,8 @@ internal fun ColumnScope.SavedPostsList(
     onReportPost: (String) -> Unit,
     postCommentStates: Map<String, PublicPostCommentsState> = emptyMap(),
     canComment: Boolean = false,
-    commentActionsForPost: (String) -> PublicPostCommentActions? = { null }
+    commentActionsForPost: (String) -> PublicPostCommentActions? = { null },
+    onEdit: (PublicPost) -> Unit = {}
 ) {
     when (state.status) {
         SavedPostsStatus.LOADING -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
@@ -844,6 +924,7 @@ internal fun ColumnScope.SavedPostsList(
                         onLoadLike = { onLoadLike(post.id) },
                         onToggleLike = { onToggleLike(post.id) },
                         onDelete = { onDelete(post.id) },
+                        onEdit = { onEdit(post) },
                         onReportPost = { onReportPost(post.id) },
                         commentsState = postCommentStates[post.id],
                         canComment = canComment,

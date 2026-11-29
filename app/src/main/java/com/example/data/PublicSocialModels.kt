@@ -172,6 +172,17 @@ data class PublicPost(
         )
     }
 
+    fun toEditUpdateMap(content: String): Map<String, Any> {
+        val cleanText = content.trim()
+        require(cleanText.isNotBlank() && cleanText.length <= MAX_TEXT_LENGTH) {
+            "La publicación debe tener entre 1 y $MAX_TEXT_LENGTH caracteres"
+        }
+        return mapOf(
+            "text" to cleanText,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+
     companion object {
         const val CURRENT_SCHEMA_VERSION = 1L
         const val PUBLIC_VISIBILITY = "PUBLIC"
@@ -438,6 +449,17 @@ data class PublicFeedState(
     val publishSuccessToken: Long = 0L
 )
 
+data class PublicPostEditState(
+    val postId: String? = null,
+    val originalText: String = "",
+    val draft: String = "",
+    val isSaving: Boolean = false,
+    val message: String? = null,
+    val sessionGeneration: Long = 0L
+) {
+    val isOpen: Boolean get() = postId != null
+}
+
 data class PublicProfileSearchState(
     val query: String = "",
     val profiles: List<PublicProfile> = emptyList(),
@@ -449,7 +471,7 @@ data class PublicProfileSearchState(
 private fun isValidSocialId(value: String): Boolean =
     value.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$"))
 
-private fun isValidPublicPostId(value: String): Boolean =
+internal fun isValidPublicPostId(value: String): Boolean =
     value.matches(Regex("^public_post_[a-f0-9]{32}$"))
 
 private fun isValidPublicHandle(value: String): Boolean =

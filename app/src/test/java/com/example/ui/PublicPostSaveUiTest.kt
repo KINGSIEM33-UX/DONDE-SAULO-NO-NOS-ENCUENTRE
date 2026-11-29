@@ -4,17 +4,22 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import com.example.data.PublicPost
 import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentsState
 import com.example.data.PublicPostCommentsStatus
+import com.example.data.PublicPostEditState
 import com.example.data.SavedPostItem
 import com.example.data.SavedPostsState
 import com.example.data.SavedPostsStatus
@@ -149,6 +154,7 @@ class PublicPostSaveUiTest {
 
         composeTestRule.onNodeWithTag("report_public_post_${post.id}").performClick()
         composeTestRule.runOnIdle { assertThat(reportedPostId.get()).isEqualTo(post.id) }
+        composeTestRule.onAllNodesWithTag("edit_public_post_${post.id}").assertCountEquals(0)
         composeTestRule.onNodeWithTag("public_post_comments_toggle_${post.id}").performScrollTo().assertIsDisplayed().performClick()
         composeTestRule.onNodeWithTag("report_public_comment_${comment.id}").performScrollTo().assertIsDisplayed().performClick()
         composeTestRule.runOnIdle { assertThat(reportedCommentId.get()).isEqualTo(comment.id) }
@@ -157,6 +163,7 @@ class PublicPostSaveUiTest {
     @Test
     fun savedOwnPostDeleteButtonCallsProvidedAction() {
         val deletedPostId = AtomicReference<String?>(null)
+        val editedPostId = AtomicReference<String?>(null)
         val post = PublicPost(
             id = "public_post_${"b".repeat(32)}",
             authorId = "owner_123",
@@ -185,13 +192,46 @@ class PublicPostSaveUiTest {
                         onLoadSave = {},
                         onToggleSave = {},
                         onDelete = { deletedPostId.set(it) },
-                        onReportPost = {}
+                        onReportPost = {},
+                        onEdit = { editedPostId.set(it.id) }
                     )
                 }
             }
         }
 
+        composeTestRule.onNodeWithTag("edit_public_post_${post.id}").performClick()
+        assertThat(editedPostId.get()).isEqualTo(post.id)
         composeTestRule.onNodeWithContentDescription("Borrar publicación pública").performClick()
         assertThat(deletedPostId.get()).isEqualTo(post.id)
+    }
+
+    @Test
+    fun editDialogUpdatesDraftAndDisablesActionsWhileSaving() {
+        val state = mutableStateOf(
+            PublicPostEditState(postId = "public_post_${"d".repeat(32)}", originalText = "Original", draft = "Original")
+        )
+        val saves = AtomicInteger(0)
+        val dismisses = AtomicInteger(0)
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicPostEditDialog(
+                    state = state.value,
+                    onDraftChanged = { state.value = state.value.copy(draft = it, message = null) },
+                    onDismiss = { dismisses.incrementAndGet() },
+                    onSave = { saves.incrementAndGet() }
+                )
+            }
+        }
+        composeTestRule.onNodeWithTag("edit_public_post_field").performTextReplacement("Texto corregido")
+        composeTestRule.runOnIdle { assertThat(state.value.draft).isEqualTo("Texto corregido") }
+        composeTestRule.onNodeWithTag("save_public_post_edit").performClick()
+        assertThat(saves.get()).isEqualTo(1)
+
+        composeTestRule.runOnIdle { state.value = state.value.copy(isSaving = true) }
+        composeTestRule.onNodeWithTag("save_public_post_edit").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("cancel_public_post_edit").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("cancel_public_post_edit").performClick()
+        assertThat(dismisses.get()).isEqualTo(0)
     }
 }

@@ -1846,6 +1846,44 @@ class SocialRepository(
         }
     }
 
+    suspend fun editPublicPost(postId: String, text: String, userId: String = requireUserId()): Result<PublicPost> {
+        return try {
+            val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+            val cleanPostId = postId.trim()
+            require(isValidPublicPostId(cleanPostId)) { "La publicación no es válida" }
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val cleanText = text.trim()
+            require(cleanText.isNotBlank() && cleanText.length <= PublicPost.MAX_TEXT_LENGTH) {
+                "La publicación debe tener entre 1 y ${PublicPost.MAX_TEXT_LENGTH} caracteres"
+            }
+            val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
+            // Tombstones are intentionally unreadable; the post update rule checks their existence atomically.
+            db.runTransaction { tx ->
+                val snapshot = tx.get(postRef)
+                val existing = snapshot.toObject(
+                    PublicPost::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ) ?: error("La publicación ya no está disponible")
+                check(existing.authorId == cleanUserId && existing.isValidPublicPost()) {
+                    "Solo puedes editar tus propias publicaciones públicas disponibles"
+                }
+                tx.update(postRef, existing.toEditUpdateMap(cleanText))
+            }.await()
+            val updatedSnapshot = postRef.get(Source.SERVER).await()
+            val updatedPost = updatedSnapshot.toObject(
+                PublicPost::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )?.takeIf { it.isValidPublicPost() && it.authorId == cleanUserId }
+                ?: error("No se pudo confirmar la publicación editada")
+            Result.success(updatedPost)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "$PUBLIC_POSTS_COLLECTION/$postId")
+            Result.failure(e)
+        }
+    }
+
     suspend fun deletePublicPost(postId: String, userId: String = requireUserId()): Result<Unit> {
         return try {
             val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")

@@ -793,10 +793,28 @@ service cloud.firestore {
              isValidId(data.authorId) &&
              data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
              isSafePublicAvatarUrl(data.authorAvatarUrl) &&
-             data.text is string && data.text.size() >= 1 && data.text.size() <= 2000 &&
+             data.text is string && data.text.matches('(?s).*\\S.*') &&
+             data.text.size() >= 1 && data.text.size() <= 2000 &&
              data.visibility == 'PUBLIC' &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
-             data.updatedAt is timestamp && data.updatedAt <= request.time;
+             data.updatedAt is timestamp;
+    }
+
+    function isValidPublicPostEdit(data, oldData, postId) {
+      return isValidPublicPost(oldData, postId) &&
+             isValidPublicPost(data, postId) &&
+             isValidPublicPostId(postId) &&
+             isSignedIn() &&
+             oldData.authorId == request.auth.uid &&
+             data.authorId == oldData.authorId &&
+             data.authorName == oldData.authorName &&
+             data.authorAvatarUrl == oldData.authorAvatarUrl &&
+             data.visibility == oldData.visibility &&
+             data.schemaVersion == oldData.schemaVersion &&
+             data.createdAt == oldData.createdAt &&
+             data.updatedAt == request.time &&
+             data.diff(oldData).affectedKeys().hasOnly(['text', 'updatedAt']) &&
+             !exists(/databases/$(database)/documents/public_post_tombstones/$(postId));
     }
 
     function isValidPublicPostLike(data, postId, uid) {
@@ -1165,7 +1183,8 @@ service cloud.firestore {
                        incoming().authorId == request.auth.uid &&
                        publicPostAuthorSnapshotMatches(incoming()) &&
                        incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if false;
+      allow update: if isSignedIn() && isValidPublicPostId(postId) &&
+                       isValidPublicPostEdit(incoming(), existing(), postId);
       allow delete: if isSignedIn() && isValidPublicPost(existing(), postId) &&
                        existing().authorId == request.auth.uid &&
                        existsAfter(/databases/$(database)/documents/public_post_tombstones/$(postId)) &&

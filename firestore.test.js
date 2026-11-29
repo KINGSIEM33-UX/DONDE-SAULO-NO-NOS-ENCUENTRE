@@ -2728,6 +2728,98 @@ test("Public text posts use an independent public collection with strict author 
   );
 });
 
+test("Public post edits are author-only, text-only, bounded, server-timestamped and preserve feed identity", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  const postRef = aliceDb.collection("public_posts").doc(PUBLIC_POST_ID);
+  const feedIndexRef = aliceDb.collection("public_feed_indexes").doc(ALICE_UID);
+
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).set(validPrivateUserProfilePayload(ALICE_UID, "Alice")));
+  const profileBatch = aliceDb.batch();
+  profileBatch.set(aliceDb.collection("public_profiles").doc(ALICE_UID), validPublicProfilePayload(ALICE_UID, "Alice"));
+  profileBatch.set(aliceDb.collection("public_profile_handles").doc("alice"), validPublicProfileHandlePayload(ALICE_UID, "Alice"));
+  await assertSucceeds(profileBatch.commit());
+  await assertSucceeds(postRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+  await assertSucceeds(feedIndexRef.set(validPublicFeedIndexPayload(ALICE_UID, [PUBLIC_POST_ID])));
+
+  const before = await assertSucceeds(postRef.get());
+  const beforeIndex = await assertSucceeds(bobDb.collection("public_feed_indexes").doc(ALICE_UID).get());
+  await assertSucceeds(postRef.update({
+    text: "  Texto corregido por su autora  ",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  const after = await assertSucceeds(bobDb.collection("public_posts").doc(PUBLIC_POST_ID).get());
+  assert.equal(after.get("text"), "  Texto corregido por su autora  ");
+  for (const field of ["schemaVersion", "authorId", "authorName", "authorAvatarUrl", "visibility", "createdAt"]) {
+    assert.deepEqual(after.get(field), before.get(field));
+  }
+  assert.ok(after.get("updatedAt").toMillis() >= before.get("updatedAt").toMillis());
+  const afterIndex = await assertSucceeds(bobDb.collection("public_feed_indexes").doc(ALICE_UID).get());
+  assert.deepEqual(afterIndex.get("postIds"), beforeIndex.get("postIds"));
+  assert.equal(afterIndex.get("updatedAt").toMillis(), beforeIndex.get("updatedAt").toMillis());
+
+  const validEdit = { text: "No soy la autora", updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
+  await assertFails(bobDb.collection("public_posts").doc(PUBLIC_POST_ID).update(validEdit));
+  await assertFails(eveDb.collection("public_posts").doc(PUBLIC_POST_ID).update(validEdit));
+  await assertFails(anonymousDb.collection("public_posts").doc(PUBLIC_POST_ID).update(validEdit));
+  const immutableChanges = {
+    authorId: BOB_UID,
+    authorName: "Falsificado",
+    authorAvatarUrl: "https://cdn.example/avatar.jpg",
+    visibility: "PRIVATE",
+    schemaVersion: 2,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+  };
+  for (const [field, value] of Object.entries(immutableChanges)) {
+    await assertFails(postRef.update({
+      text: `Intento de alterar ${field}`,
+      updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+      [field]: value,
+    }));
+  }
+  await assertFails(postRef.update({ text: "   ", updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertFails(postRef.update({ text: "\n \t", updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertFails(postRef.update({ text: "x".repeat(2001), updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertSucceeds(postRef.update({ text: "x".repeat(2000), updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertFails(postRef.update({ text: "Forged time", updatedAt: new Date(0) }));
+  await assertFails(postRef.update({
+    text: "Extra private data",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    groupId: "private_group",
+  }));
+  await assertFails(postRef.update({
+    authorName: firebase.firestore.FieldValue.delete(),
+    text: "Missing required field",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(aliceDb.collection("public_posts").doc("not-a-public-post-id").update(validEdit));
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("public_posts").doc(MALFORMED_PUBLIC_POST_ID).set(
+      validPublicPostPayload(ALICE_UID, "Alice", { extraPrivateField: "cannot be repaired by clients" })
+    );
+  });
+  await assertFails(aliceDb.collection("public_posts").doc(MALFORMED_PUBLIC_POST_ID).update({
+    text: "Attempted repair",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+
+  const deletedPostId = "public_post_" + "9".repeat(32);
+  const deletedPostRef = aliceDb.collection("public_posts").doc(deletedPostId);
+  const tombstoneRef = aliceDb.collection("public_post_tombstones").doc(deletedPostId);
+  await assertSucceeds(deletedPostRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+  const deleteBatch = aliceDb.batch();
+  deleteBatch.delete(deletedPostRef);
+  deleteBatch.set(tombstoneRef, validPublicPostTombstonePayload(deletedPostId));
+  await assertSucceeds(deleteBatch.commit());
+  await assertFails(deletedPostRef.update({ text: "Resurrected", updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertFails(deletedPostRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+  await assertFails(aliceDb.collection("public_posts").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
+});
+
 test("Public post likes are exact, owner-only markers bound to a valid live parent", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
