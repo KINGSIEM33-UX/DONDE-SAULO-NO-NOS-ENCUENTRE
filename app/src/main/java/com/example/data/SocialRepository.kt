@@ -1819,7 +1819,11 @@ class SocialRepository(
         }
         return combine(indexFlows) { indexes ->
             val sortedIndexes = indexes.filterNotNull()
-                .sortedByDescending { it.updatedAt?.toDate()?.time ?: Long.MIN_VALUE }
+                .sortedWith(
+                    compareByDescending<PublicFeedIndex> { it.updatedAt?.seconds ?: Long.MIN_VALUE }
+                        .thenByDescending { it.updatedAt?.nanoseconds ?: -1 }
+                        .thenBy { it.authorId }
+                )
             buildList {
                 repeat(PublicFeedIndex.MAX_POST_IDS) { postOffset ->
                     sortedIndexes.forEach { index -> index.postIds.getOrNull(postOffset)?.let(::add) }
@@ -1840,12 +1844,12 @@ class SocialRepository(
                             val post = snapshot.toObject(
                                 PublicPost::class.java,
                                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                            )?.takeIf(PublicPost::isValidPublicPost)
+                            )?.takeIf { it.isValidPublicPost() && it.createdAt != null }
                                 ?: error("Una publicación del feed público no es válida")
                             if (post.authorId in authors) posts += post
                         }
                     }
-                    emit(posts.sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MIN_VALUE }.take(pageSize * PUBLIC_FEED_MAX_BATCHES))
+                    emit(posts.sortedWith(publicPostNewestFirstComparator).take(pageSize * PUBLIC_FEED_MAX_BATCHES))
                 }
             }
         }
@@ -2460,9 +2464,9 @@ class SocialRepository(
         const val PRIVATE_SAVED_PUBLIC_POSTS_SUBCOLLECTION = "public_posts"
         const val PUBLIC_FEED_INDEXES_COLLECTION = "public_feed_indexes"
         const val PUBLIC_PROFILE_SEARCH_LIMIT = 20
-        const val PUBLIC_FEED_PAGE_SIZE = 20
-        const val PUBLIC_FEED_MAX_BATCHES = 3
-        const val PUBLIC_FEED_MAX_POST_IDS = PublicFeedIndex.MAX_POST_IDS
+        const val PUBLIC_FEED_PAGE_SIZE = PublicFollowingFeedPaging.PAGE_SIZE
+        const val PUBLIC_FEED_MAX_BATCHES = PublicFollowingFeedPaging.MAX_SNAPSHOT_POSTS / PublicFollowingFeedPaging.PAGE_SIZE
+        const val PUBLIC_FEED_MAX_POST_IDS = PublicFollowingFeedPaging.MAX_SNAPSHOT_POSTS
         const val PUBLIC_POST_COMMENTS_SUBCOLLECTION = "public_comments"
         const val PUBLIC_POST_COMMENT_REPLIES_SUBCOLLECTION = "public_replies"
 

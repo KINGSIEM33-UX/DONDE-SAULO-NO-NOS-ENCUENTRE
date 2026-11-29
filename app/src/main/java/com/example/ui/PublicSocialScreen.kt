@@ -104,6 +104,30 @@ private fun publicPostCommentActions(viewModel: MainViewModel, postId: String): 
     )
 
 @Composable
+internal fun NewerPublicFollowingPostsButton(hasNewerPosts: Boolean, onRefresh: () -> Unit) {
+    if (hasNewerPosts) {
+        OutlinedButton(
+            onClick = onRefresh,
+            modifier = Modifier.fillMaxWidth().testTag("public_following_refresh_newer")
+        ) {
+            Text("Hay publicaciones nuevas. Actualizar")
+        }
+    }
+}
+
+@Composable
+internal fun LoadMorePublicFollowingPostsButton(hasMore: Boolean, onLoadMore: () -> Unit) {
+    if (hasMore) {
+        OutlinedButton(
+            onClick = onLoadMore,
+            modifier = Modifier.fillMaxWidth().testTag("public_following_load_more")
+        ) {
+            Text("Mostrar 20 más")
+        }
+    }
+}
+
+@Composable
 fun PublicSocialScreen(viewModel: MainViewModel) {
     val uid by viewModel.currentUserId.collectAsStateWithLifecycle()
     val ownProfile by viewModel.publicProfile.collectAsStateWithLifecycle()
@@ -360,6 +384,12 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
             }
 
             feed.actionMessage?.let { SocialInfoCard(it) }
+            if (mode == PublicSocialMode.FOLLOWING) {
+                NewerPublicFollowingPostsButton(
+                    hasNewerPosts = feed.hasNewerPosts,
+                    onRefresh = viewModel::refreshPublicFollowingFeed
+                )
+            }
             when (feed.status) {
                 PublicFeedStatus.SIGNED_OUT -> SocialInfoCard("Inicia sesión para cargar el feed público.")
                 PublicFeedStatus.LOADING -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
@@ -368,33 +398,49 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                     onRetry = viewModel::retryPublicSocial
                 )
                 PublicFeedStatus.EMPTY -> SocialInfoCard("Aún no hay publicaciones públicas tuyas ni de las cuentas que sigues.")
-                PublicFeedStatus.READY -> LazyColumn(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    items(feed.posts, key = { it.id }) { post ->
-                        PublicPostCard(
-                            post = post,
-                            isOwnPost = post.authorId == activeUid,
-                            isDeleting = post.id in feed.deletingPostIds,
-                            likeState = postLikeStates[post.id],
-                            saveState = postSaveStates[post.id],
-                            onLoadSave = { viewModel.loadPublicPostSaved(post.id) },
-                            onToggleSave = { viewModel.togglePublicPostSaved(post.id) },
-                            commentsState = postCommentStates[post.id],
-                            currentUid = activeUid,
-                            canComment = activeUid?.let { ownProfile?.belongsTo(it) } == true,
-                            accountKey = activeUid,
-                            onLoadLike = { viewModel.loadPublicPostLike(post.id) },
-                            onToggleLike = { viewModel.togglePublicPostLike(post.id) },
-                            onDelete = { viewModel.deletePublicPost(post.id) },
-                            onEdit = { viewModel.beginEditPublicPost(post) },
-                            onReportPost = {
-                                viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
-                            },
-                            commentActions = publicPostCommentActions(viewModel, post.id),
-                            onOpenProfile = { selectedProfileUserId = it }
-                        )
+                PublicFeedStatus.READY -> {
+                    feed.message?.let { SocialInfoCard(it) }
+                    Text(
+                        "Se cargan hasta 60 publicaciones recientes de tus cuentas seguidas; no es un historial completo. Muestra 20 más cuando quieras.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(feed.posts, key = { it.id }) { post ->
+                            PublicPostCard(
+                                post = post,
+                                isOwnPost = post.authorId == activeUid,
+                                isDeleting = post.id in feed.deletingPostIds,
+                                likeState = postLikeStates[post.id],
+                                saveState = postSaveStates[post.id],
+                                onLoadSave = { viewModel.loadPublicPostSaved(post.id) },
+                                onToggleSave = { viewModel.togglePublicPostSaved(post.id) },
+                                commentsState = postCommentStates[post.id],
+                                currentUid = activeUid,
+                                canComment = activeUid?.let { ownProfile?.belongsTo(it) } == true,
+                                accountKey = activeUid,
+                                onLoadLike = { viewModel.loadPublicPostLike(post.id) },
+                                onToggleLike = { viewModel.togglePublicPostLike(post.id) },
+                                onDelete = { viewModel.deletePublicPost(post.id) },
+                                onEdit = { viewModel.beginEditPublicPost(post) },
+                                onReportPost = {
+                                    viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
+                                },
+                                commentActions = publicPostCommentActions(viewModel, post.id),
+                                onOpenProfile = { selectedProfileUserId = it }
+                            )
+                        }
+                        if (feed.hasMore) {
+                            item("public_following_load_more") {
+                                LoadMorePublicFollowingPostsButton(
+                                    hasMore = true,
+                                    onLoadMore = viewModel::loadMorePublicFollowingPosts
+                                )
+                            }
+                        }
                     }
                 }
             }

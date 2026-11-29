@@ -446,8 +446,20 @@ data class PublicFeedState(
     val isPublishing: Boolean = false,
     val deletingPostIds: Set<String> = emptySet(),
     val actionMessage: String? = null,
-    val publishSuccessToken: Long = 0L
+    val publishSuccessToken: Long = 0L,
+    val hasMore: Boolean = false,
+    val hasNewerPosts: Boolean = false
 )
+
+object PublicFollowingFeedPaging {
+    const val PAGE_SIZE = 20
+    const val MAX_SNAPSHOT_POSTS = PublicFeedIndex.MAX_POST_IDS
+}
+
+internal val publicPostNewestFirstComparator: Comparator<PublicPost> =
+    compareByDescending<PublicPost> { it.createdAt?.seconds ?: Long.MIN_VALUE }
+        .thenByDescending { it.createdAt?.nanoseconds ?: -1 }
+        .thenByDescending { it.id }
 
 data class PublicPostEditState(
     val postId: String? = null,

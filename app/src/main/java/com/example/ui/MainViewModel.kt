@@ -41,6 +41,7 @@ import com.example.data.OutingStory
 import com.example.data.FollowingEntry
 import com.example.data.PublicFeedState
 import com.example.data.PublicFeedStatus
+import com.example.data.PublicFollowingFeedPaging
 import com.example.data.PublicPostEditState
 import com.example.data.SavedPostsPaging
 import com.example.data.SavedPostsState
@@ -61,6 +62,7 @@ import com.example.data.PublicProfileDetailState
 import com.example.data.PublicProfileDetailStatus
 import com.example.data.PublicProfileSearchState
 import com.example.data.mergePublicPostCommentPages
+import com.example.data.publicPostNewestFirstComparator
 import com.example.data.RecentChapter
 import com.example.data.Repository
 import com.example.data.RsvpChoice
@@ -238,6 +240,13 @@ class MainViewModel(
     private var publicContentReportSessionGeneration = 0L
     private var publicPostEditSessionGeneration = 0L
     private var publicFeedObservedAuthors: List<String>? = null
+    private var publicFeedObserverGeneration = 0L
+    private var publicFeedCandidateSnapshot: List<PublicPost> = emptyList()
+    private var publicFeedLatestSnapshot: List<PublicPost> = emptyList()
+    private var publicFeedVisiblePostCount = 0
+    private var publicFeedHasStartedPagination = false
+    private var publicFeedAdoptNextSnapshotOnCollect = false
+    private val publicFeedLocallyDeletedPostIds = mutableSetOf<String>()
     private val groupPostLikeJobs = mutableMapOf<String, Job>()
     private var groupPostCommentsObserverJob: Job? = null
     private var groupPostCommentsLoadMoreJob: Job? = null
@@ -1515,6 +1524,8 @@ class MainViewModel(
         publicProfileDetailSessionGeneration++
         groupFeedObservedScope = null
         clearGroupFeedPagination()
+        publicFeedObserverGeneration++
+        clearPublicFollowingFeedPagination(clearDeletedPostIds = true)
         groupFeedState.value = GroupFeedState(status = GroupFeedStatus.SIGNED_OUT)
         publicProfile.value = null
         publicProfileActionMessage.value = null
@@ -1531,6 +1542,15 @@ class MainViewModel(
         publicPostLikeJobs.values.toList().forEach { it.cancel() }
         publicPostLikeJobs.clear()
         publicPostLikeStates.value = emptyMap()
+    }
+
+    private fun clearPublicFollowingFeedPagination(clearDeletedPostIds: Boolean) {
+        publicFeedCandidateSnapshot = emptyList()
+        publicFeedLatestSnapshot = emptyList()
+        publicFeedVisiblePostCount = 0
+        publicFeedHasStartedPagination = false
+        publicFeedAdoptNextSnapshotOnCollect = false
+        if (clearDeletedPostIds) publicFeedLocallyDeletedPostIds.clear()
     }
 
     private fun clearPublicContentReportState() {
@@ -1620,6 +1640,13 @@ class MainViewModel(
                     Log.w("MainViewModel", "Following observer error: ${error.message}")
                     if (currentUserId.value == uid) {
                         followingEntries.value = emptyList()
+                        publicFeedJob?.cancel()
+                        publicFeedJob = null
+                        publicFeedObserverGeneration++
+                        publicFeedObservedAuthors = null
+                        clearPublicFollowingFeedPagination(clearDeletedPostIds = false)
+                        clearPublicPostLikeStates()
+                        clearPublicPostSaveStates()
                         publicFeedState.value = PublicFeedState(
                             status = PublicFeedStatus.ERROR,
                             message = "No se pudo cargar tu lista de seguidos. Revisa la conexión y vuelve a intentarlo."
@@ -1635,54 +1662,185 @@ class MainViewModel(
         }
     }
 
-    private fun startPublicFeedObserver(uid: String, followedIds: List<String>) {
+    private fun startPublicFeedObserver(uid: String, followedIds: List<String>, forceRestart: Boolean = false) {
         val repo = socialRepository ?: return
+        if (currentUserId.value != uid || socialSyncState.value.origin != DataOrigin.CLOUD_REAL) return
+        val authors = (followedIds + uid).distinct()
+        val sameScope = publicFeedObservedAuthors == authors
+        if (sameScope && publicFeedJob?.isActive == true && !forceRestart) return
         publicFeedJob?.cancel()
-        if (currentUserId.value != uid) return
         if (publicPostCommentsStates.value.keys.none { activePublicPost(it) != null }) {
             stopPublicPostComments(clearState = true)
         }
-        val authors = (followedIds + uid).distinct()
-        if (publicFeedObservedAuthors != authors) {
+        if (!sameScope) {
             clearPublicPostLikeStates()
             clearPublicPostSaveStates()
+            clearPublicFollowingFeedPagination(clearDeletedPostIds = false)
             publicFeedObservedAuthors = authors
         }
-        publicFeedState.value = publicFeedState.value.copy(
-            status = PublicFeedStatus.LOADING,
-            posts = emptyList(),
-            message = null
-        )
+        val preserveVisiblePagesOnRefresh = publicFeedAdoptNextSnapshotOnCollect &&
+            sameScope && publicFeedCandidateSnapshot.isNotEmpty()
+        val observerGeneration = ++publicFeedObserverGeneration
+        if (!preserveVisiblePagesOnRefresh) {
+            publicFeedState.value = publicFeedState.value.copy(
+                status = PublicFeedStatus.LOADING,
+                posts = emptyList(),
+                message = null,
+                hasMore = false,
+                hasNewerPosts = false
+            )
+        } else {
+            publicFeedState.value = publicFeedState.value.copy(message = "Actualizando publicaciones…")
+        }
         publicFeedJob = viewModelScope.launch {
             flow { emitAll(repo.observePublicFeed(authors)) }
                 .catch { error ->
                     Log.w("MainViewModel", "Public Following feed observer error: ${error.message}")
-                    if (currentUserId.value == uid) {
+                    if (isCurrentPublicFeedScope(uid, authors, observerGeneration)) {
+                        publicFeedAdoptNextSnapshotOnCollect = false
+                        val visiblePosts = publicFeedCandidateSnapshot.take(publicFeedVisiblePostCount)
+                        val hasSnapshot = visiblePosts.isNotEmpty()
                         publicFeedState.value = publicFeedState.value.copy(
-                            status = PublicFeedStatus.ERROR,
-                            posts = emptyList(),
-                            message = "No se pudo cargar el feed público. Comprueba la conexión y vuelve a intentarlo."
+                            status = if (hasSnapshot) PublicFeedStatus.READY else PublicFeedStatus.ERROR,
+                            posts = visiblePosts,
+                            message = "No se pudo actualizar el feed público. Comprueba la conexión y vuelve a intentarlo.",
+                            hasMore = publicFeedCandidateSnapshot.size > visiblePosts.size,
+                            hasNewerPosts = publicFeedLatestSnapshot != publicFeedCandidateSnapshot
                         )
                         invalidateUnavailablePublicPostConversation()
                     }
                 }
                 .collect { posts ->
-                    if (currentUserId.value == uid) {
-                        val validPosts = posts.filter { it.isValidPublicPost() }
+                    if (isCurrentPublicFeedScope(uid, authors, observerGeneration)) {
+                        val validPosts = posts.asSequence()
+                            .filter {
+                                it.isValidPublicPost() && it.createdAt != null && it.id !in publicFeedLocallyDeletedPostIds
+                            }
+                            .distinctBy { it.id }
+                            .sortedWith(publicPostNewestFirstComparator)
+                            .take(PublicFollowingFeedPaging.MAX_SNAPSHOT_POSTS)
+                            .toList()
+                        val isExplicitRefresh = publicFeedAdoptNextSnapshotOnCollect &&
+                            publicFeedCandidateSnapshot.isNotEmpty()
+                        publicFeedLatestSnapshot = validPosts
                         val previous = publicFeedState.value
-                        if (previous.posts.map { it.id }.toSet() != validPosts.map { it.id }.toSet()) {
-                            clearPublicPostLikeStates()
-                            clearPublicPostSaveStates()
+                        if (isExplicitRefresh) {
+                            if (publicFeedCandidateSnapshot.map { it.id } != validPosts.map { it.id }) {
+                                clearPublicPostLikeStates()
+                                clearPublicPostSaveStates()
+                            }
+                            publicFeedCandidateSnapshot = validPosts
+                            publicFeedVisiblePostCount = minOf(
+                                publicFeedVisiblePostCount.coerceAtLeast(PublicFollowingFeedPaging.PAGE_SIZE),
+                                validPosts.size
+                            )
+                            publicFeedHasStartedPagination = publicFeedVisiblePostCount > PublicFollowingFeedPaging.PAGE_SIZE
+                            publicFeedAdoptNextSnapshotOnCollect = false
+                            val visiblePosts = publicFeedCandidateSnapshot.take(publicFeedVisiblePostCount)
+                            publicFeedState.value = previous.copy(
+                                status = if (visiblePosts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
+                                posts = visiblePosts,
+                                message = null,
+                                hasMore = publicFeedCandidateSnapshot.size > visiblePosts.size,
+                                hasNewerPosts = false
+                            )
+                        } else if (publicFeedCandidateSnapshot.isEmpty()) {
+                            if (publicFeedCandidateSnapshot.map { it.id } != validPosts.map { it.id } &&
+                                publicFeedCandidateSnapshot.isNotEmpty()
+                            ) {
+                                clearPublicPostLikeStates()
+                                clearPublicPostSaveStates()
+                            }
+                            publicFeedCandidateSnapshot = validPosts
+                            publicFeedVisiblePostCount = minOf(PublicFollowingFeedPaging.PAGE_SIZE, validPosts.size)
+                            publicFeedHasStartedPagination = false
+                            val visiblePosts = publicFeedCandidateSnapshot.take(publicFeedVisiblePostCount)
+                            publicFeedState.value = previous.copy(
+                                status = if (visiblePosts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
+                                posts = visiblePosts,
+                                message = null,
+                                hasMore = publicFeedCandidateSnapshot.size > visiblePosts.size,
+                                hasNewerPosts = false
+                            )
+                        } else {
+                            val visiblePosts = publicFeedCandidateSnapshot.take(publicFeedVisiblePostCount)
+                            publicFeedState.value = previous.copy(
+                                status = if (visiblePosts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
+                                posts = visiblePosts,
+                                message = null,
+                                hasMore = publicFeedCandidateSnapshot.size > visiblePosts.size,
+                                hasNewerPosts = validPosts != publicFeedCandidateSnapshot
+                            )
                         }
-                        publicFeedState.value = previous.copy(
-                            status = if (validPosts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
-                            posts = validPosts,
-                            message = null
-                        )
                         invalidateUnavailablePublicPostConversation()
                     }
                 }
         }
+    }
+
+    private fun isCurrentPublicFeedScope(uid: String, authors: List<String>, generation: Long): Boolean =
+        currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicFeedObserverGeneration == generation && publicFeedObservedAuthors == authors
+
+    private fun replacePublicFollowingFeedPost(post: PublicPost) {
+        publicFeedCandidateSnapshot = publicFeedCandidateSnapshot.map { if (it.id == post.id) post else it }
+        publicFeedLatestSnapshot = publicFeedLatestSnapshot.map { if (it.id == post.id) post else it }
+        publicFeedState.value = publicFeedState.value.copy(
+            posts = publicFeedState.value.posts.map { if (it.id == post.id) post else it },
+            hasNewerPosts = publicFeedLatestSnapshot != publicFeedCandidateSnapshot
+        )
+    }
+
+    private fun removePublicFollowingFeedPost(postId: String) {
+        publicFeedLocallyDeletedPostIds += postId
+        publicFeedCandidateSnapshot = publicFeedCandidateSnapshot.filterNot { it.id == postId }
+        publicFeedLatestSnapshot = publicFeedLatestSnapshot.filterNot { it.id == postId }
+        publicFeedVisiblePostCount = minOf(publicFeedVisiblePostCount, publicFeedCandidateSnapshot.size)
+        val visiblePosts = publicFeedCandidateSnapshot.take(publicFeedVisiblePostCount)
+        publicFeedState.value = publicFeedState.value.copy(
+            status = if (visiblePosts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
+            posts = visiblePosts,
+            hasMore = publicFeedCandidateSnapshot.size > visiblePosts.size,
+            hasNewerPosts = publicFeedLatestSnapshot != publicFeedCandidateSnapshot
+        )
+    }
+
+    fun loadMorePublicFollowingPosts() {
+        val uid = currentUserId.value ?: return
+        val authors = publicFeedObservedAuthors ?: return
+        val expectedAuthors = (followingEntries.value.map { it.followedId } + uid).distinct()
+        if (authors != expectedAuthors ||
+            !isCurrentPublicFeedScope(uid, authors, publicFeedObserverGeneration) ||
+            publicFeedState.value.status != PublicFeedStatus.READY ||
+            !publicFeedState.value.hasMore
+        ) return
+        val nextVisibleCount = minOf(
+            publicFeedVisiblePostCount + PublicFollowingFeedPaging.PAGE_SIZE,
+            publicFeedCandidateSnapshot.size
+        )
+        if (nextVisibleCount <= publicFeedVisiblePostCount) return
+        publicFeedVisiblePostCount = nextVisibleCount
+        publicFeedHasStartedPagination = true
+        val visiblePosts = publicFeedCandidateSnapshot.take(publicFeedVisiblePostCount)
+        publicFeedState.value = publicFeedState.value.copy(
+            posts = visiblePosts,
+            hasMore = publicFeedCandidateSnapshot.size > visiblePosts.size,
+            hasNewerPosts = publicFeedLatestSnapshot != publicFeedCandidateSnapshot
+        )
+    }
+
+    fun refreshPublicFollowingFeed() {
+        val uid = currentUserId.value ?: return
+        if (socialSyncState.value.origin != DataOrigin.CLOUD_REAL ||
+            !publicFeedState.value.hasNewerPosts || publicFeedAdoptNextSnapshotOnCollect
+        ) return
+        val authors = publicFeedObservedAuthors ?: return
+        val followedIds = followingEntries.value.map { it.followedId }
+        if (authors != (followedIds + uid).distinct() ||
+            !isCurrentPublicFeedScope(uid, authors, publicFeedObserverGeneration)
+        ) return
+        publicFeedAdoptNextSnapshotOnCollect = true
+        startPublicFeedObserver(uid, followedIds, forceRestart = true)
     }
 
     private fun launchPublicSocialAction(
@@ -2061,9 +2219,7 @@ class MainViewModel(
                             message = "No se pudo confirmar la publicación editada. Vuelve a intentarlo."
                         )
                     } else {
-                        publicFeedState.value = publicFeedState.value.copy(
-                            posts = publicFeedState.value.posts.map { if (it.id == postId) updatedPost else it }
-                        )
+                        replacePublicFollowingFeedPost(updatedPost)
                         savedPostsState.value = savedPostsState.value.copy(
                             items = savedPostsState.value.items.map { item ->
                                 if (item.postId == postId && item.post != null) item.copy(post = updatedPost) else item
@@ -2154,6 +2310,7 @@ class MainViewModel(
             val result = repo.deletePublicPost(postId, uid)
             if (currentUserId.value == uid) {
                 if (result.isSuccess) {
+                    removePublicFollowingFeedPost(postId)
                     savedPostsState.value = savedPostsState.value.copy(
                         items = savedPostsState.value.items.map { item ->
                             if (item.postId == postId) item.copy(post = null) else item
@@ -2315,7 +2472,18 @@ class MainViewModel(
         stopSavedPostsObserver()
         publicProfileJob?.cancel()
         followingJob?.cancel()
+        publicFeedObserverGeneration++
         publicFeedJob?.cancel()
+        publicFeedJob = null
+        publicFeedObservedAuthors = null
+        clearPublicFollowingFeedPagination(clearDeletedPostIds = false)
+        publicFeedState.value = publicFeedState.value.copy(
+            status = PublicFeedStatus.LOADING,
+            posts = emptyList(),
+            message = null,
+            hasMore = false,
+            hasNewerPosts = false
+        )
         startPublicSocialObservers(uid)
     }
 

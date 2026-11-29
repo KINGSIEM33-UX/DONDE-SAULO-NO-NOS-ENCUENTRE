@@ -228,4 +228,21 @@ class PublicSocialModelsTest {
         assertThat(base.copy(authorAvatarUrl = "https://cdn.example/avatar.jpg?token=secret").isValidPublicPost()).isFalse()
         assertThat(base.copy(authorAvatarUrl = "https://user:secret@cdn.example/avatar.jpg").isValidPublicPost()).isFalse()
     }
+
+    @Test
+    fun followingFeedOrderingUsesTimestampNanosecondsThenStablePostId() {
+        val sameTimeA = PublicPost(id = "public_post_${"a".repeat(32)}", createdAt = Timestamp(50, 7))
+        val sameTimeB = PublicPost(id = "public_post_${"b".repeat(32)}", createdAt = Timestamp(50, 7))
+        val laterNanos = PublicPost(id = "public_post_${"c".repeat(32)}", createdAt = Timestamp(50, 8))
+        val laterSecond = PublicPost(id = "public_post_${"d".repeat(32)}", createdAt = Timestamp(51, 0))
+
+        val ordered = listOf(sameTimeA, laterNanos, sameTimeB, laterSecond)
+            .sortedWith(publicPostNewestFirstComparator)
+
+        assertThat(ordered.map { it.id }).containsExactly(
+            laterSecond.id, laterNanos.id, sameTimeB.id, sameTimeA.id
+        ).inOrder()
+        assertThat(PublicFollowingFeedPaging.PAGE_SIZE).isEqualTo(20)
+        assertThat(PublicFollowingFeedPaging.MAX_SNAPSHOT_POSTS).isEqualTo(60)
+    }
 }
