@@ -18,6 +18,10 @@ const BOB_UID = "bob_456";
 const CAROL_UID = "carol_789";
 const EVE_UID = "eve_attacker";
 const DAVE_UID = "dave_1011";
+const PUBLIC_POST_ID = "public_post_" + "a".repeat(32);
+const MALFORMED_PUBLIC_POST_ID = "public_post_" + "b".repeat(32);
+const PRIVATE_FIELD_PUBLIC_POST_ID = "public_post_" + "c".repeat(32);
+const TOKENIZED_AVATAR_PUBLIC_POST_ID = "public_post_" + "d".repeat(32);
 
 const HIGH_ENTROPY_GROUP_ID = "v2_grp_K7M9P2Q4R6T8V3W5X7Y9Z2A4B6";
 const TOKEN_SINGLE = "INV-A2B3C4D5-E6F7G8H9-J2K3L4M5-N6P7Q8R9";
@@ -2234,4 +2238,388 @@ test("Private group feed: queries stay in-group and fence stale generations", as
       validGroupPost(ALICE_UID, "Alice", groupId, staleCreatedAt, "Mensaje antiguo", groupGenerationId)
     )
   );
+});
+
+function validPublicProfilePayload(userId, username, overrides = {}) {
+  return {
+    schemaVersion: 1,
+    userId,
+    username,
+    usernameLower: username.toLowerCase(),
+    bio: "Public bio",
+    avatarUrl: "",
+    discoverable: true,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function validPublicProfileHandlePayload(userId, username) {
+  return {
+    schemaVersion: 1,
+    usernameLower: username.toLowerCase(),
+    userId,
+  };
+}
+
+function validPrivateUserProfilePayload(userId, username) {
+  return {
+    userId,
+    username,
+    bio: "Private bio",
+    avatarUrl: "",
+    curiosities: [],
+    groupId: "",
+    groupInviteCode: "",
+    groupName: "",
+    gamesHighScore: 0,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  };
+}
+
+function validPublicFeedIndexPayload(authorId, postIds = []) {
+  return {
+    authorId,
+    postIds,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  };
+}
+
+function validPublicPostPayload(authorId, authorName, overrides = {}) {
+  return {
+    schemaVersion: 1,
+    authorId,
+    authorName,
+    authorAvatarUrl: "",
+    text: "A public Adora post",
+    visibility: "PUBLIC",
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
+test("Public profile projection is opt-in, allowlisted, searchable only when public, and never opens private /users", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  const now = new Date();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      username: "Alice",
+      bio: "Private profile source",
+      avatarUrl: "file:///private/avatar.jpg",
+      curiosities: ["private interest"],
+      groupId: "group_private_123",
+      groupInviteCode: "INV-PRIVATE-SECRET",
+      groupName: "Private group",
+      gamesHighScore: 999,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  const publicProfileRef = aliceDb.collection("public_profiles").doc(ALICE_UID);
+  const publicHandleRef = aliceDb.collection("public_profile_handles").doc("alice");
+  const ownMissingProfile = await assertSucceeds(publicProfileRef.get());
+  assert.equal(ownMissingProfile.exists, false);
+  await assertFails(
+    eveDb.collection("public_profiles").doc(EVE_UID).set(validPublicProfilePayload(EVE_UID, "Eve"))
+  );
+  const createProfileBatch = aliceDb.batch();
+  createProfileBatch.set(publicProfileRef, validPublicProfilePayload(ALICE_UID, "Alice", {
+    bio: "Only this selected bio is public",
+    avatarUrl: "",
+  }));
+  createProfileBatch.set(publicHandleRef, validPublicProfileHandlePayload(ALICE_UID, "Alice"));
+  await assertSucceeds(createProfileBatch.commit());
+  await assertSucceeds(bobDb.collection("public_profiles").doc(ALICE_UID).get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(anonymousDb.collection("public_profiles").doc(ALICE_UID).get());
+
+  const searchResult = await assertSucceeds(bobDb.collection("public_profile_handles").doc("alice").get());
+  assert.equal(searchResult.get("userId"), ALICE_UID);
+  const missingHandle = await assertSucceeds(bobDb.collection("public_profile_handles").doc("available_name").get());
+  assert.equal(missingHandle.exists, false);
+  await assertFails(bobDb.collection("public_profiles").get());
+  await assertFails(bobDb.collection("public_profile_handles").get());
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("public_profiles").doc("malformed_user").set(
+      validPublicProfilePayload("malformed_user", "Aaron", { usernameLower: "aaron", extraPrivateField: "secret" })
+    );
+  });
+  await assertFails(bobDb.collection("public_profiles").doc("malformed_user").get());
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("public_profile_handles").doc("malformed_handle").set({
+      ...validPublicProfileHandlePayload("malformed_user", "malformed_handle"),
+      extraPrivateField: "secret",
+    });
+  });
+  await assertFails(bobDb.collection("public_profile_handles").doc("malformed_handle").get());
+  await assertFails(
+    aliceDb.collection("public_profiles").doc(ALICE_UID).set(validPublicProfilePayload(ALICE_UID, "Alice", {
+      groupInviteCode: "INV-PRIVATE-SECRET",
+    }))
+  );
+  await assertFails(
+    bobDb.collection("public_profiles").doc(ALICE_UID).set(validPublicProfilePayload(ALICE_UID, "Impersonated"))
+  );
+  await assertFails(
+    publicProfileRef.set(validPublicProfilePayload(ALICE_UID, "Alice", {
+      avatarUrl: "https://cdn.example/avatar.jpg?token=secret",
+    }))
+  );
+  await assertFails(
+    publicProfileRef.set(validPublicProfilePayload(ALICE_UID, "Alice", {
+      avatarUrl: "https://user:secret@cdn.example/avatar.jpg",
+    }))
+  );
+  await assertFails(publicProfileRef.update({
+    usernameLower: "alice2",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(publicProfileRef.update({
+    username: "Alicia",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(publicHandleRef.delete());
+  await assertFails(publicProfileRef.delete());
+
+  const removeProfileBatch = aliceDb.batch();
+  removeProfileBatch.delete(publicProfileRef);
+  removeProfileBatch.delete(publicHandleRef);
+  await assertSucceeds(removeProfileBatch.commit());
+  await assertFails(bobDb.collection("public_profiles").doc(ALICE_UID).get({ source: "server" }));
+  const removedHandle = await assertSucceeds(
+    bobDb.collection("public_profile_handles").doc("alice").get({ source: "server" })
+  );
+  assert.equal(removedHandle.exists, false);
+  await assertFails(publicProfileRef.set(validPublicProfilePayload(ALICE_UID, "Alice", { discoverable: false })));
+});
+
+test("Concurrent exact-handle claims leave one matching public profile and no orphan profile", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await Promise.all([ALICE_UID, BOB_UID].map((uid) =>
+      db.collection("users").doc(uid).set(validPrivateUserProfilePayload(uid, "Private"))
+    ));
+  });
+
+  const claimBatch = (db, userId) => {
+    const batch = db.batch();
+    batch.set(
+      db.collection("public_profiles").doc(userId),
+      validPublicProfilePayload(userId, "SharedName")
+    );
+    batch.set(
+      db.collection("public_profile_handles").doc("sharedname"),
+      validPublicProfileHandlePayload(userId, "sharedname")
+    );
+    return batch.commit();
+  };
+  const outcomes = await Promise.allSettled([
+    claimBatch(aliceDb, ALICE_UID),
+    claimBatch(bobDb, BOB_UID),
+  ]);
+  assert.equal(outcomes.filter((outcome) => outcome.status === "fulfilled").length, 1);
+  assert.equal(outcomes.filter((outcome) => outcome.status === "rejected").length, 1);
+
+  const handle = await assertSucceeds(
+    aliceDb.collection("public_profile_handles").doc("sharedname").get()
+  );
+  assert.equal(handle.exists, true);
+  const winnerId = handle.get("userId");
+  assert.ok([ALICE_UID, BOB_UID].includes(winnerId));
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const [aliceProfile, bobProfile] = await Promise.all([
+      db.collection("public_profiles").doc(ALICE_UID).get(),
+      db.collection("public_profiles").doc(BOB_UID).get(),
+    ]);
+    assert.equal(aliceProfile.exists, winnerId === ALICE_UID);
+    assert.equal(bobProfile.exists, winnerId === BOB_UID);
+    const winnerProfile = winnerId === ALICE_UID ? aliceProfile : bobProfile;
+    assert.equal(winnerProfile.get("usernameLower"), "sharedname");
+    assert.equal(winnerProfile.get("userId"), winnerId);
+  });
+});
+
+test("Following edges are private to the follower and require an active different public profile", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const now = new Date();
+
+  await assertSucceeds(
+    bobDb.collection("users").doc(BOB_UID).set(validPrivateUserProfilePayload(BOB_UID, "Bob"))
+  );
+  const bobProfileBatch = bobDb.batch();
+  bobProfileBatch.set(
+    bobDb.collection("public_profiles").doc(BOB_UID),
+    validPublicProfilePayload(BOB_UID, "Bob")
+  );
+  bobProfileBatch.set(
+    bobDb.collection("public_profile_handles").doc("bob"),
+    validPublicProfileHandlePayload(BOB_UID, "Bob")
+  );
+  await assertSucceeds(bobProfileBatch.commit());
+  const bobFollowing = bobDb.collection("social_graph").doc(BOB_UID).collection("following");
+  const aliceFollowing = aliceDb.collection("social_graph").doc(ALICE_UID).collection("following");
+  await assertFails(
+    aliceFollowing.doc(BOB_UID).set({
+      followerId: ALICE_UID,
+      followedId: BOB_UID,
+      followedUsername: "Bob",
+      followedAvatarUrl: "",
+      createdAt: now,
+      extraPrivateField: "not allowed",
+    })
+  );
+  await assertSucceeds(aliceFollowing.doc(BOB_UID).set({
+    followerId: ALICE_UID,
+    followedId: BOB_UID,
+    followedUsername: "Bob",
+    followedAvatarUrl: "",
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertSucceeds(aliceFollowing.limit(20).get());
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("social_graph").doc(ALICE_UID)
+      .collection("following").doc(CAROL_UID).set({
+        followerId: ALICE_UID,
+        followedId: CAROL_UID,
+        followedUsername: "Carol",
+        followedAvatarUrl: "",
+        createdAt: now,
+        unexpectedField: "not public edge data",
+      });
+  });
+  await assertFails(aliceFollowing.doc(CAROL_UID).get());
+  const ownFollowingList = await assertSucceeds(aliceFollowing.get());
+  assert.equal(ownFollowingList.size, 2);
+  await assertFails(bobDb.collection("social_graph").doc(ALICE_UID).collection("following").get());
+  await assertFails(bobDb.collection("social_graph").doc(ALICE_UID).collection("following").doc(CAROL_UID).get());
+  await assertFails(eveDb.collection("social_graph").doc(ALICE_UID).collection("following").doc(BOB_UID).get());
+  await assertFails(
+    bobFollowing.doc(ALICE_UID).set({
+      followerId: BOB_UID,
+      followedId: ALICE_UID,
+      followedUsername: "Alice",
+      followedAvatarUrl: "",
+      createdAt: now,
+    })
+  );
+  await assertFails(
+    aliceFollowing.doc(ALICE_UID).set({
+      followerId: ALICE_UID,
+      followedId: ALICE_UID,
+      followedUsername: "Alice",
+      followedAvatarUrl: "",
+      createdAt: now,
+    })
+  );
+  await assertFails(
+    aliceFollowing.doc(CAROL_UID).set({
+      followerId: ALICE_UID,
+      followedId: CAROL_UID,
+      followedUsername: "Carol",
+      followedAvatarUrl: "",
+      createdAt: now,
+    })
+  );
+  await assertFails(eveDb.collection("social_graph").doc(ALICE_UID).collection("following").doc(BOB_UID).delete());
+  await assertSucceeds(aliceFollowing.doc(BOB_UID).delete());
+  await assertFails(bobFollowing.doc(BOB_UID).set({
+    followerId: BOB_UID,
+    followedId: BOB_UID,
+    followedUsername: "Bob",
+    followedAvatarUrl: "",
+    createdAt: now,
+  }));
+});
+
+test("Public text posts use an independent public collection with strict author and payload boundaries", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set(validPrivateUserProfilePayload(ALICE_UID, "Alice"))
+  );
+  const aliceProfileBatch = aliceDb.batch();
+  aliceProfileBatch.set(
+    aliceDb.collection("public_profiles").doc(ALICE_UID),
+    validPublicProfilePayload(ALICE_UID, "Alice")
+  );
+  aliceProfileBatch.set(
+    aliceDb.collection("public_profile_handles").doc("alice"),
+    validPublicProfileHandlePayload(ALICE_UID, "Alice")
+  );
+  await assertSucceeds(aliceProfileBatch.commit());
+  const publicPosts = aliceDb.collection("public_posts");
+  const postRef = publicPosts.doc(PUBLIC_POST_ID);
+  await assertSucceeds(postRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+  const feedIndexRef = aliceDb.collection("public_feed_indexes").doc(ALICE_UID);
+  await assertSucceeds(feedIndexRef.set(validPublicFeedIndexPayload(ALICE_UID, [PUBLIC_POST_ID])));
+  const feedIndex = await assertSucceeds(bobDb.collection("public_feed_indexes").doc(ALICE_UID).get());
+  assert.deepEqual(feedIndex.get("postIds"), [PUBLIC_POST_ID]);
+  await assertSucceeds(bobDb.collection("public_posts").doc(PUBLIC_POST_ID).get());
+  const missingFeedIndex = await assertSucceeds(bobDb.collection("public_feed_indexes").doc(BOB_UID).get());
+  assert.equal(missingFeedIndex.exists, false);
+  await assertFails(anonymousDb.collection("public_posts").doc(PUBLIC_POST_ID).get());
+  await assertFails(anonymousDb.collection("public_feed_indexes").doc(ALICE_UID).get());
+  await assertFails(bobDb.collection("public_posts").get());
+  await assertFails(bobDb.collection("public_feed_indexes").get());
+  await assertFails(bobDb.collection("public_feed_indexes").doc(ALICE_UID).set(validPublicFeedIndexPayload(ALICE_UID)));
+  await assertFails(feedIndexRef.set(validPublicFeedIndexPayload(ALICE_UID, ["group_post_private_123"])));
+  await assertFails(feedIndexRef.set(validPublicFeedIndexPayload(ALICE_UID, ["outing_private_456"])));
+  await assertFails(feedIndexRef.set(validPublicFeedIndexPayload(ALICE_UID, [PUBLIC_POST_ID, 42])));
+  await assertFails(feedIndexRef.set(validPublicFeedIndexPayload(ALICE_UID, [PUBLIC_POST_ID, PUBLIC_POST_ID])));
+  const oversizedPostIds = Array.from({ length: 61 }, (_, index) =>
+    `public_post_${index.toString(16).padStart(32, "0")}`
+  );
+  await assertFails(feedIndexRef.set(validPublicFeedIndexPayload(ALICE_UID, oversizedPostIds)));
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("public_posts").doc(MALFORMED_PUBLIC_POST_ID).set(
+      validPublicPostPayload(ALICE_UID, "Alice", { extraPrivateField: "secret" })
+    );
+  });
+  await assertFails(bobDb.collection("public_posts").doc(MALFORMED_PUBLIC_POST_ID).get());
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("public_feed_indexes").doc("malformed_author").set(
+      { ...validPublicFeedIndexPayload("malformed_author", [PUBLIC_POST_ID]), extraPrivateField: "secret" }
+    );
+  });
+  await assertFails(bobDb.collection("public_feed_indexes").doc("malformed_author").get());
+  await assertFails(
+    aliceDb.collection("public_posts").doc(PRIVATE_FIELD_PUBLIC_POST_ID).set(
+      validPublicPostPayload(ALICE_UID, "Alice", { groupId: "secret_group", groupGenerationId: "a".repeat(32) })
+    )
+  );
+  await assertFails(
+    aliceDb.collection("public_posts").doc(TOKENIZED_AVATAR_PUBLIC_POST_ID).set(
+      validPublicPostPayload(ALICE_UID, "Alice", { authorAvatarUrl: "https://cdn.example/avatar.jpg?token=secret" })
+    )
+  );
+  await assertFails(
+    bobDb.collection("public_posts").doc("public_post_" + "e".repeat(32)).set(validPublicPostPayload(ALICE_UID, "Alice"))
+  );
+  await assertFails(
+    eveDb.collection("public_posts").doc("public_post_" + "f".repeat(32)).set(validPublicPostPayload(EVE_UID, "Eve"))
+  );
+  await assertFails(bobDb.collection("public_posts").doc(PUBLIC_POST_ID).update({ text: "edited by another user" }));
+  await assertFails(eveDb.collection("public_posts").doc(PUBLIC_POST_ID).delete());
+  await assertSucceeds(postRef.delete());
 });

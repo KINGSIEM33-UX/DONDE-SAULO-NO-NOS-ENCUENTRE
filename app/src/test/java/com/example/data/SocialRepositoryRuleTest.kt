@@ -13,6 +13,22 @@ import org.junit.Test
 class SocialRepositoryRuleTest : FirestoreEmulatorTestBase() {
 
     @Test
+    fun saveUserProfile_rejectsAnotherUsersIdBeforeStartingFirestoreWork() = runBlocking {
+        val signedInUserId = signInTestUser(ALICE_EMAIL)
+        val otherUserId = "another_user_123"
+        val repository = SocialRepository(firestore)
+
+        val result = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.saveUserProfile(UserProfile(username = "Bob"), otherUserId)
+        }
+
+        assertThat(signedInUserId).isNotEqualTo(otherUserId)
+        assertThat(result.isFailure).isTrue()
+        assertThat(result.exceptionOrNull()).isInstanceOf(IllegalStateException::class.java)
+        assertThat(result.exceptionOrNull()?.message).contains("La cuenta autenticada cambió")
+    }
+
+    @Test
     fun groupQueriesRequireAValidGenerationId() {
         val repository = SocialRepository(firestore)
         val validGeneration = "a".repeat(32)
@@ -41,7 +57,7 @@ class SocialRepositoryRuleTest : FirestoreEmulatorTestBase() {
             firestore.collection("groups").document(group.id).get().await()
                 .getTimestamp("createdAt") ?: error("Falta createdAt del grupo")
         }
-        val expectedIds = (0 until 45).map { "post_${it.toString().padStart(3, '0')}" }
+        val expectedIds = (0 until 45).map { "post_${group.id}_${it.toString().padStart(3, '0')}" }
         val batch = firestore.batch()
         expectedIds.forEach { postId ->
             val post = GroupPost(
@@ -102,8 +118,9 @@ class SocialRepositoryRuleTest : FirestoreEmulatorTestBase() {
             text = "Solo para miembros",
             createdAt = groupCreatedAt
         )
+        val postRef = firestore.collection("group_posts").document()
         withTimeout(DEFAULT_TIMEOUT_MS) {
-            firestore.collection("group_posts").document("private_post").set(post.toCreateMap(aliceUid)).await()
+            postRef.set(post.toCreateMap(aliceUid)).await()
         }
         val alicePage = withTimeout(10_000L) {
             aliceRepository.observeGroupPosts(group.id, group.generationId).first { it.nextCursor != null }

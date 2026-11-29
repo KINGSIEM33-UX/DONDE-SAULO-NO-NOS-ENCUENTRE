@@ -78,6 +78,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -115,6 +118,9 @@ fun ProfileScreen(
     val credentialManager = remember { CredentialManager.create(context) }
 
     val profile by viewModel.userProfile.collectAsState()
+    val publicProfile by viewModel.publicProfile.collectAsState()
+    val publicProfileMessage by viewModel.publicProfileActionMessage.collectAsState()
+    val isUpdatingPublicProfile by viewModel.isUpdatingPublicProfile.collectAsState()
     val outings by viewModel.outings.collectAsState()
     val groupMembers by viewModel.groupMembers.collectAsState()
     val activeInvites by viewModel.activeGroupInvites.collectAsState()
@@ -364,6 +370,59 @@ fun ProfileScreen(
                         VerticalDivider(modifier = Modifier.height(28.dp), color = MaterialTheme.colorScheme.outlineVariant)
                         ProfileMetricColumn(value = profile.gamesHighScore.toInt(), label = "Puntos", modifier = Modifier.weight(1f))
                     }
+                }
+            }
+        }
+
+        EditorialSectionLabel(text = "Perfil público")
+        EditorialCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Permitir que te encuentren", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Al activarlo se mostrarán tu nombre de usuario, biografía y un avatar HTTPS sin credenciales ni parámetros. Para que te encuentren, el nombre debe tener de 2 a 60 letras, números, puntos, guiones o guiones bajos. Tu correo, grupo, invitaciones, intereses y puntos seguirán privados.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (isUpdatingPublicProfile) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    } else {
+                        androidx.compose.material3.Switch(
+                            checked = publicProfile != null,
+                            onCheckedChange = viewModel::setPublicProfileEnabled,
+                            enabled = isLoggedIn,
+                            modifier = Modifier
+                                .testTag("public_profile_switch")
+                                .semantics {
+                                    contentDescription = "Permitir que te encuentren"
+                                    stateDescription = if (publicProfile != null) "Perfil público activado" else "Perfil público desactivado"
+                                }
+                        )
+                    }
+                }
+                if (!isLoggedIn) {
+                    Text(
+                        "Inicia sesión para cambiar esta opción.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    "Las publicaciones que ya compartas seguirán siendo públicas aunque retires el perfil; podrás borrarlas desde Siguiendo.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                publicProfileMessage?.let { message ->
+                    Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
             }
         }

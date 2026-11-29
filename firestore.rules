@@ -672,6 +672,144 @@ service cloud.firestore {
                        isCurrentGroupGeneration(existing().groupId, existing());
     }
 
+    // Public social data is deliberately separate from /users and /group_posts.
+    function isSafePublicAvatarUrl(value) {
+      return value is string && value.size() <= 500 &&
+             (value.size() == 0 || value.matches('^https://[^/?#@]+(/[^?#]*)?$'));
+    }
+
+    function hasPrivateUserProfile(userId) {
+      let profilePath = /databases/$(database)/documents/users/$(userId);
+      return exists(profilePath) && get(profilePath).data.userId == userId;
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.keys().hasAll([
+               'schemaVersion', 'userId', 'username', 'usernameLower', 'bio', 'avatarUrl',
+               'discoverable', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'schemaVersion', 'userId', 'username', 'usernameLower', 'bio', 'avatarUrl',
+               'discoverable', 'createdAt', 'updatedAt'
+             ]) &&
+             data.schemaVersion == 1 &&
+             data.userId == userId &&
+             data.username is string && data.username.matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             data.usernameLower is string && data.usernameLower.matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             data.usernameLower == data.username.lower() &&
+             data.bio is string && data.bio.size() <= 300 &&
+             isSafePublicAvatarUrl(data.avatarUrl) &&
+             data.discoverable == true &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function hasDiscoverablePublicProfile(userId) {
+      let profilePath = /databases/$(database)/documents/public_profiles/$(userId);
+      return exists(profilePath) && matchesDiscoverablePublicProfile(get(profilePath).data, userId);
+    }
+
+    function matchesDiscoverablePublicProfile(data, userId) {
+      return isValidPublicProfile(data, userId);
+    }
+
+    function isValidPublicProfileHandle(data, handleId) {
+      return data.keys().hasAll(['schemaVersion', 'usernameLower', 'userId']) &&
+             data.keys().hasOnly(['schemaVersion', 'usernameLower', 'userId']) &&
+             data.schemaVersion == 1 &&
+             handleId.matches('^[a-z0-9_.-]{2,60}$') &&
+             data.usernameLower == handleId &&
+             isValidId(data.userId);
+    }
+
+    function publicProfileMatchesHandle(userId, handleId) {
+      let profilePath = /databases/$(database)/documents/public_profiles/$(userId);
+      return exists(profilePath) &&
+             matchesDiscoverablePublicProfile(get(profilePath).data, userId) &&
+             get(profilePath).data.usernameLower == handleId;
+    }
+
+    function publicProfileMatchesHandleAfter(userId, handleId) {
+      let profilePath = /databases/$(database)/documents/public_profiles/$(userId);
+      return existsAfter(profilePath) &&
+             matchesDiscoverablePublicProfile(getAfter(profilePath).data, userId) &&
+             getAfter(profilePath).data.usernameLower == handleId;
+    }
+
+    function publicHandleMatchesProfileAfter(userId, handleId) {
+      let handlePath = /databases/$(database)/documents/public_profile_handles/$(handleId);
+      return existsAfter(handlePath) &&
+             isValidPublicProfileHandle(getAfter(handlePath).data, handleId) &&
+             getAfter(handlePath).data.userId == userId;
+    }
+
+    function publicProfileHandleAbsentAfter(handleId) {
+      let handlePath = /databases/$(database)/documents/public_profile_handles/$(handleId);
+      return !existsAfter(handlePath);
+    }
+
+    function isValidPublicPostId(postId) {
+      return postId is string && postId.matches('^public_post_[a-f0-9]{32}$');
+    }
+
+    function isValidPublicPostIdList(postIds) {
+      return postIds is list && postIds.size() <= 60 &&
+             postIds.toSet().size() == postIds.size() &&
+             postIds.join(',').matches('^(public_post_[a-f0-9]{32}(,public_post_[a-f0-9]{32}){0,59})?$');
+    }
+
+    function isValidPublicFeedIndex(data, authorId) {
+      return data.keys().hasAll(['authorId', 'postIds', 'updatedAt']) &&
+             data.keys().hasOnly(['authorId', 'postIds', 'updatedAt']) &&
+             isValidId(authorId) && data.authorId == authorId &&
+             isValidPublicPostIdList(data.postIds) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidFollowingEntry(data, followerId, followedId) {
+      return data.keys().hasAll([
+               'followerId', 'followedId', 'followedUsername', 'followedAvatarUrl', 'createdAt'
+             ]) &&
+             data.keys().hasOnly([
+               'followerId', 'followedId', 'followedUsername', 'followedAvatarUrl', 'createdAt'
+             ]) &&
+             isValidId(followerId) && isValidId(followedId) && followerId != followedId &&
+             data.followerId == followerId && data.followedId == followedId &&
+             data.followedUsername is string && data.followedUsername.size() >= 1 && data.followedUsername.size() <= 60 &&
+             isSafePublicAvatarUrl(data.followedAvatarUrl) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidPublicPost(data, postId) {
+      return data.keys().hasAll([
+               'schemaVersion', 'authorId', 'authorName', 'authorAvatarUrl', 'text', 'visibility',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'schemaVersion', 'authorId', 'authorName', 'authorAvatarUrl', 'text', 'visibility',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isValidPublicPostId(postId) && data.schemaVersion == 1 &&
+             isValidId(data.authorId) &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
+             isSafePublicAvatarUrl(data.authorAvatarUrl) &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 2000 &&
+             data.visibility == 'PUBLIC' &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function publicPostAuthorSnapshotMatches(data) {
+      let profilePath = /databases/$(database)/documents/public_profiles/$(data.authorId);
+      return hasPrivateUserProfile(data.authorId) && exists(profilePath) &&
+             publicPostMatchesProfile(data, get(profilePath).data);
+    }
+
+    function publicPostMatchesProfile(data, profile) {
+      return matchesDiscoverablePublicProfile(profile, data.authorId) &&
+             data.authorName == profile.username && data.authorAvatarUrl == profile.avatarUrl;
+    }
+
     // 1. UserProfile Validation Blueprint
     function isValidUserProfile(data) {
       return data.keys().hasAll([
@@ -722,6 +860,100 @@ service cloud.firestore {
                        ]);
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    match /public_profiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) &&
+                    (request.auth.uid == userId
+                      ? true
+                      : (exists(/databases/$(database)/documents/public_profiles/$(userId))
+                          ? matchesDiscoverablePublicProfile(existing(), userId)
+                          : false));
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(userId) && request.auth.uid == userId &&
+                       hasPrivateUserProfile(userId) &&
+                       isValidPublicProfile(incoming(), userId) &&
+                       publicHandleMatchesProfileAfter(userId, incoming().usernameLower) &&
+                       incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(userId) && request.auth.uid == userId &&
+                       hasPrivateUserProfile(userId) &&
+                       isValidPublicProfile(incoming(), userId) &&
+                       publicHandleMatchesProfileAfter(userId, incoming().usernameLower) &&
+                       existing().userId == userId && existing().discoverable == true &&
+                       incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'username', 'usernameLower', 'bio', 'avatarUrl', 'updatedAt'
+                       ]);
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId &&
+                       publicProfileHandleAbsentAfter(existing().usernameLower);
+    }
+
+    match /public_profile_handles/{handleId} {
+      allow get: if isSignedIn() &&
+                    (!exists(/databases/$(database)/documents/public_profile_handles/$(handleId))
+                      ? true
+                      : (isValidPublicProfileHandle(existing(), handleId) &&
+                         (request.auth.uid == existing().userId ||
+                          publicProfileMatchesHandle(existing().userId, handleId))));
+      allow list: if false;
+      allow create: if isSignedIn() && isValidPublicProfileHandle(incoming(), handleId) &&
+                       incoming().userId == request.auth.uid &&
+                       publicProfileMatchesHandleAfter(incoming().userId, handleId);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidPublicProfileHandle(existing(), handleId) &&
+                       existing().userId == request.auth.uid &&
+                       !publicProfileMatchesHandleAfter(existing().userId, handleId);
+    }
+
+    match /social_graph/{followerId}/following/{followedId} {
+      allow get: if isSignedIn() && isValidId(followerId) && request.auth.uid == followerId &&
+                    isValidFollowingEntry(existing(), followerId, followedId);
+      // Lists are confined to the owning follower; Firestore rules cannot filter malformed rows,
+      // so the repository checks exact field shape before presenting any listed entry.
+      allow list: if isSignedIn() && isValidId(followerId) && request.auth.uid == followerId;
+      allow create: if isSignedIn() && isValidId(followerId) && isValidId(followedId) &&
+                       request.auth.uid == followerId &&
+                       isValidFollowingEntry(incoming(), followerId, followedId) &&
+                       incoming().createdAt == request.time &&
+                       hasDiscoverablePublicProfile(followedId) &&
+                       incoming().followedUsername == get(
+                         /databases/$(database)/documents/public_profiles/$(followedId)
+                       ).data.username &&
+                       incoming().followedAvatarUrl == get(
+                         /databases/$(database)/documents/public_profiles/$(followedId)
+                       ).data.avatarUrl;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(followerId) && isValidId(followedId) &&
+                       request.auth.uid == followerId &&
+                       isValidFollowingEntry(existing(), followerId, followedId);
+    }
+
+    match /public_feed_indexes/{authorId} {
+      // Indexes expose only public post IDs. Every post is fetched separately through its strict get rule.
+      allow get: if isSignedIn() && isValidId(authorId) &&
+                    (exists(/databases/$(database)/documents/public_feed_indexes/$(authorId))
+                      ? isValidPublicFeedIndex(existing(), authorId)
+                      : true);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(authorId) && authorId == request.auth.uid &&
+                       isValidPublicFeedIndex(incoming(), authorId) && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && authorId == request.auth.uid &&
+                       isValidPublicFeedIndex(incoming(), authorId) &&
+                       existing().authorId == authorId && incoming().updatedAt == request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['postIds', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /public_posts/{postId} {
+      allow get: if isSignedIn() && isValidPublicPost(existing(), postId);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidPublicPost(incoming(), postId) &&
+                       incoming().authorId == request.auth.uid &&
+                       publicPostAuthorSnapshotMatches(incoming()) &&
+                       incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidPublicPost(existing(), postId) &&
+                       existing().authorId == request.auth.uid;
     }
 
     // 2. Outing Validation Blueprint (kept compatible with upcoming AI Studio content-creation rules)

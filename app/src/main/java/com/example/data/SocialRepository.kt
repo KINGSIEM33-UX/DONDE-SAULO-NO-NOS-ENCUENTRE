@@ -15,11 +15,14 @@ import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import java.util.Locale
 import java.util.UUID
 
 class SocialRepository(
@@ -921,14 +924,50 @@ class SocialRepository(
     }
 
     suspend fun saveUserProfile(profile: UserProfile, userId: String = requireUserId()): Result<Unit> = runCatching {
+        check(requireUserId() == userId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
         val docRef = db.collection(USERS_COLLECTION).document(userId)
+        val publicProfileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(userId)
+        val publicHandleCollection = db.collection(PUBLIC_PROFILE_HANDLES_COLLECTION)
         try {
             db.runTransaction { tx ->
                 val snap = tx.get(docRef)
+                val publicProfileSnap = tx.get(publicProfileRef)
+                val publicProjection = if (publicProfileSnap.exists()) {
+                    PublicProfile.fromPrivateProfile(
+                        profile,
+                        userId,
+                        publicProfileSnap.getTimestamp("createdAt") ?: FieldValue.serverTimestamp()
+                    )
+                } else null
+                val newHandle = publicProjection?.get("usernameLower") as? String
+                val oldHandle = publicProfileSnap.getString("usernameLower").orEmpty()
+                val newHandleRef = newHandle?.let(publicHandleCollection::document)
+                val newHandleSnap = newHandleRef?.let(tx::get)
+                val oldHandleRef = oldHandle
+                    .takeIf { it.isNotBlank() && it != newHandle && it.matches(Regex("^[a-zA-Z0-9_.-]{2,60}$")) }
+                    ?.let(publicHandleCollection::document)
+                val oldHandleSnap = oldHandleRef?.let(tx::get)
+
                 if (snap.exists()) {
                     tx.update(docRef, profile.toUpdateMap())
                 } else {
                     tx.set(docRef, profile.toCreateMap(userId))
+                }
+                if (publicProjection != null && newHandle != null && newHandleRef != null) {
+                    if (newHandleSnap?.exists() == true) {
+                        val existingHandle = newHandleSnap.toObject(PublicProfileHandle::class.java)
+                        check(existingHandle?.belongsTo(newHandle, userId) == true) {
+                            "Ese nombre público ya está en uso"
+                        }
+                    }
+                    if (oldHandleSnap?.exists() == true && oldHandleRef != null) {
+                        val existingOldHandle = oldHandleSnap.toObject(PublicProfileHandle::class.java)
+                        if (existingOldHandle?.belongsTo(oldHandle, userId) == true) tx.delete(oldHandleRef)
+                    }
+                    if (newHandleSnap?.exists() != true) {
+                        tx.set(newHandleRef, PublicProfileHandle.toCreateMap(newHandle, userId))
+                    }
+                    tx.set(publicProfileRef, publicProjection)
                 }
             }.await()
         } catch (e: CancellationException) {
@@ -936,6 +975,299 @@ class SocialRepository(
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, docRef.path)
             throw e
+        }
+    }
+
+    fun observePublicProfile(userId: String = requireUserId()): Flow<PublicProfile?> {
+        val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+        return db.collection(PUBLIC_PROFILES_COLLECTION)
+            .document(cleanUserId)
+            .snapshots()
+            .map { snapshot ->
+                if (!snapshot.exists()) null else snapshot.toObject(
+                    PublicProfile::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )?.takeIf { it.belongsTo(cleanUserId) }
+            }
+    }
+
+    suspend fun setPublicProfileEnabled(
+        enabled: Boolean,
+        userId: String = requireUserId()
+    ): Result<Unit> {
+        val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+        return try {
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val privateProfileRef = db.collection(USERS_COLLECTION).document(cleanUserId)
+            val publicProfileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(cleanUserId)
+            val publicHandleCollection = db.collection(PUBLIC_PROFILE_HANDLES_COLLECTION)
+            db.runTransaction { tx ->
+                val publicSnapshot = tx.get(publicProfileRef)
+                if (enabled) {
+                    val privateSnapshot = tx.get(privateProfileRef)
+                    val privateProfile = privateSnapshot.toObject(
+                        UserProfile::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ) ?: error("Guarda primero los datos de tu perfil")
+                    val createdAt = publicSnapshot.getTimestamp("createdAt") ?: FieldValue.serverTimestamp()
+                    val publicProjection = PublicProfile.fromPrivateProfile(privateProfile, cleanUserId, createdAt)
+                    val handleId = publicProjection["usernameLower"] as String
+                    val handleRef = publicHandleCollection.document(handleId)
+                    val handleSnapshot = tx.get(handleRef)
+                    if (handleSnapshot.exists()) {
+                        val existingHandle = handleSnapshot.toObject(PublicProfileHandle::class.java)
+                        check(existingHandle?.belongsTo(handleId, cleanUserId) == true) {
+                            "Ese nombre público ya está en uso"
+                        }
+                    } else {
+                        tx.set(handleRef, PublicProfileHandle.toCreateMap(handleId, cleanUserId))
+                    }
+                    tx.set(publicProfileRef, publicProjection)
+                } else if (publicSnapshot.exists()) {
+                    val handleId = publicSnapshot.getString("usernameLower").orEmpty()
+                    if (handleId.matches(Regex("^[a-zA-Z0-9_.-]{2,60}$"))) {
+                        val handleRef = publicHandleCollection.document(handleId)
+                        val handleSnapshot = tx.get(handleRef)
+                        if (handleSnapshot.exists()) {
+                            val existingHandle = handleSnapshot.toObject(PublicProfileHandle::class.java)
+                            if (existingHandle?.belongsTo(handleId, cleanUserId) == true) tx.delete(handleRef)
+                        }
+                    }
+                    tx.delete(publicProfileRef)
+                }
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, if (enabled) OperationType.CREATE else OperationType.DELETE, "$PUBLIC_PROFILES_COLLECTION/$cleanUserId")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun searchPublicProfiles(query: String, limit: Int = PUBLIC_PROFILE_SEARCH_LIMIT): Result<List<PublicProfile>> {
+        return try {
+            val currentUserId = requireUserId()
+            val handleId = query.trim().removePrefix("@").trim().lowercase(Locale.ROOT)
+            require(limit in 1..PUBLIC_PROFILE_SEARCH_LIMIT) { "El tamaño de búsqueda no es válido" }
+            if (!handleId.matches(Regex("^[a-z0-9_.-]{2,60}$"))) return Result.success(emptyList())
+            val handleSnapshot = db.collection(PUBLIC_PROFILE_HANDLES_COLLECTION)
+                .document(handleId)
+                .get(Source.SERVER)
+                .await()
+            val handle = handleSnapshot.toObject(
+                PublicProfileHandle::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )?.takeIf { it.belongsTo(handleId, it.userId) }
+                ?: return Result.success(emptyList())
+            if (handle.userId == currentUserId) return Result.success(emptyList())
+            val profileSnapshot = db.collection(PUBLIC_PROFILES_COLLECTION)
+                .document(handle.userId)
+                .get(Source.SERVER)
+                .await()
+            val profile = profileSnapshot.toObject(
+                PublicProfile::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )?.takeIf { it.belongsTo(handle.userId) && it.usernameLower == handleId }
+            Result.success(
+                listOfNotNull(profile).take(limit)
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, PUBLIC_PROFILES_COLLECTION)
+            Result.failure(e)
+        }
+    }
+
+    fun observeFollowing(userId: String = requireUserId()): Flow<List<FollowingEntry>> {
+        val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+        check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+        return db.collection(SOCIAL_GRAPH_COLLECTION)
+            .document(cleanUserId)
+            .collection(FOLLOWING_SUBCOLLECTION)
+            .snapshots()
+            .map { snapshot ->
+                snapshot.documents.mapNotNull { document ->
+                    val fields = document.data ?: return@mapNotNull null
+                    if (fields.keys != setOf(
+                            "followerId", "followedId", "followedUsername", "followedAvatarUrl", "createdAt"
+                        )) return@mapNotNull null
+                    document.toObject(
+                        FollowingEntry::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )?.takeIf { it.belongsTo(cleanUserId, document.id) }
+                }
+                    .sortedBy { it.followedUsername.lowercase(Locale.ROOT) }
+            }
+    }
+
+    suspend fun setFollowing(
+        followedUserId: String,
+        shouldFollow: Boolean,
+        userId: String = requireUserId()
+    ): Result<Unit> {
+        return try {
+            val followerId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+            val targetId = requireValidSocialDocumentId(followedUserId, "El perfil no es válido")
+            check(requireUserId() == followerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            require(followerId != targetId) { "No puedes seguir tu propia cuenta" }
+            val profileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(targetId)
+            val followingRef = db.collection(SOCIAL_GRAPH_COLLECTION)
+                .document(followerId)
+                .collection(FOLLOWING_SUBCOLLECTION)
+                .document(targetId)
+            db.runTransaction { tx ->
+                val existingEdge = tx.get(followingRef)
+                if (shouldFollow) {
+                    val profileSnapshot = tx.get(profileRef)
+                    val profile = profileSnapshot.toObject(
+                        PublicProfile::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )?.takeIf { it.belongsTo(targetId) }
+                        ?: error("Este perfil ya no está disponible públicamente")
+                    if (!existingEdge.exists()) {
+                        tx.set(followingRef, FollowingEntry().toCreateMap(followerId, profile))
+                    }
+                } else if (existingEdge.exists()) {
+                    tx.delete(followingRef)
+                }
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, if (shouldFollow) OperationType.CREATE else OperationType.DELETE, "$SOCIAL_GRAPH_COLLECTION/$userId/$FOLLOWING_SUBCOLLECTION/$followedUserId")
+            Result.failure(e)
+        }
+    }
+
+    private fun DocumentSnapshot.toPublicFeedIndexOrNull(authorId: String): PublicFeedIndex? {
+        if (!exists()) return null
+        val values = data ?: error("El índice del feed público no contiene datos")
+        return PublicFeedIndex.fromStoredFields(id, authorId, values)
+    }
+
+    fun observePublicFeed(
+        authorIds: List<String>,
+        pageSize: Int = PUBLIC_FEED_PAGE_SIZE
+    ): Flow<List<PublicPost>> {
+        requireUserId()
+        require(pageSize in 1..PUBLIC_FEED_PAGE_SIZE) { "El tamaño del feed no es válido" }
+        val authors = authorIds.map { requireValidSocialDocumentId(it, "El autor no es válido") }.distinct()
+        if (authors.isEmpty()) return flowOf(emptyList())
+        val indexFlows = authors.map { authorId ->
+            db.collection(PUBLIC_FEED_INDEXES_COLLECTION)
+                .document(authorId)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toPublicFeedIndexOrNull(authorId)
+                }
+        }
+        return combine(indexFlows) { indexes ->
+            val sortedIndexes = indexes.filterNotNull()
+                .sortedByDescending { it.updatedAt?.toDate()?.time ?: Long.MIN_VALUE }
+            buildList {
+                repeat(PublicFeedIndex.MAX_POST_IDS) { postOffset ->
+                    sortedIndexes.forEach { index -> index.postIds.getOrNull(postOffset)?.let(::add) }
+                }
+            }.distinct().take((pageSize * PUBLIC_FEED_MAX_BATCHES).coerceAtMost(PUBLIC_FEED_MAX_POST_IDS))
+        }.flatMapLatest { postIds ->
+            if (postIds.isEmpty()) {
+                flowOf(emptyList())
+            } else {
+                flow {
+                    val posts = mutableListOf<PublicPost>()
+                    for (postId in postIds) {
+                        val snapshot = db.collection(PUBLIC_POSTS_COLLECTION)
+                            .document(postId)
+                            .get(Source.SERVER)
+                            .await()
+                        if (snapshot.exists()) {
+                            val post = snapshot.toObject(
+                                PublicPost::class.java,
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            )?.takeIf(PublicPost::isValidPublicPost)
+                                ?: error("Una publicación del feed público no es válida")
+                            if (post.authorId in authors) posts += post
+                        }
+                    }
+                    emit(posts.sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MIN_VALUE }.take(pageSize * PUBLIC_FEED_MAX_BATCHES))
+                }
+            }
+        }
+    }
+
+    suspend fun createPublicPost(text: String, userId: String = requireUserId()): Result<String> {
+        return try {
+            val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val profileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(cleanUserId)
+            val postId = "public_post_${UUID.randomUUID().toString().replace("-", "") }"
+            val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(postId)
+            val feedIndexRef = db.collection(PUBLIC_FEED_INDEXES_COLLECTION).document(cleanUserId)
+            db.runTransaction { tx ->
+                val profileSnapshot = tx.get(profileRef)
+                val feedIndexSnapshot = tx.get(feedIndexRef)
+                val profile = profileSnapshot.toObject(
+                    PublicProfile::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )?.takeIf { it.belongsTo(cleanUserId) }
+                    ?: error("Activa tu perfil público antes de publicar")
+                val feedIndex = if (feedIndexSnapshot.exists()) {
+                    feedIndexSnapshot.toPublicFeedIndexOrNull(cleanUserId)
+                        ?: error("El índice del feed público no es válido")
+                } else PublicFeedIndex(id = cleanUserId, authorId = cleanUserId)
+                val nextPostIds = (listOf(postId) + feedIndex.postIds.filterNot { it == postId })
+                    .take(PublicFeedIndex.MAX_POST_IDS)
+                tx.set(postRef, PublicPost().toCreateMap(cleanUserId, profile, text))
+                tx.set(feedIndexRef, PublicFeedIndex.toCreateMap(cleanUserId, nextPostIds))
+            }.await()
+            Result.success(postId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, PUBLIC_POSTS_COLLECTION)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deletePublicPost(postId: String, userId: String = requireUserId()): Result<Unit> {
+        return try {
+            val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+            val cleanPostId = requireValidSocialDocumentId(postId, "La publicación no es válida")
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
+            val feedIndexRef = db.collection(PUBLIC_FEED_INDEXES_COLLECTION).document(cleanUserId)
+            db.runTransaction { tx ->
+                val snapshot = tx.get(postRef)
+                val feedIndexSnapshot = tx.get(feedIndexRef)
+                if (!snapshot.exists()) return@runTransaction
+                val post = snapshot.toObject(
+                    PublicPost::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ) ?: error("La publicación no es válida")
+                check(post.authorId == cleanUserId && post.isValidPublicPost()) {
+                    "Solo puedes borrar tus propias publicaciones públicas"
+                }
+                val feedIndex = if (feedIndexSnapshot.exists()) {
+                    feedIndexSnapshot.toPublicFeedIndexOrNull(cleanUserId)
+                        ?: error("El índice del feed público no es válido")
+                } else null
+                tx.delete(postRef)
+                if (feedIndex != null) {
+                    tx.set(
+                        feedIndexRef,
+                        PublicFeedIndex.toCreateMap(cleanUserId, feedIndex.postIds.filterNot { it == cleanPostId })
+                    )
+                }
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, "$PUBLIC_POSTS_COLLECTION/$postId")
+            Result.failure(e)
         }
     }
 
@@ -1424,5 +1756,15 @@ class SocialRepository(
         const val GROUP_POST_REACTIONS_SUBCOLLECTION = "reactions"
         const val GROUP_POST_COMMENTS_SUBCOLLECTION = "comments"
         const val GROUP_POST_COMMENT_REPLIES_SUBCOLLECTION = "replies"
+        const val PUBLIC_PROFILES_COLLECTION = "public_profiles"
+        const val PUBLIC_PROFILE_HANDLES_COLLECTION = "public_profile_handles"
+        const val SOCIAL_GRAPH_COLLECTION = "social_graph"
+        const val FOLLOWING_SUBCOLLECTION = "following"
+        const val PUBLIC_POSTS_COLLECTION = "public_posts"
+        const val PUBLIC_FEED_INDEXES_COLLECTION = "public_feed_indexes"
+        const val PUBLIC_PROFILE_SEARCH_LIMIT = 20
+        const val PUBLIC_FEED_PAGE_SIZE = 20
+        const val PUBLIC_FEED_MAX_BATCHES = 3
+        const val PUBLIC_FEED_MAX_POST_IDS = PublicFeedIndex.MAX_POST_IDS
     }
 }

@@ -1,0 +1,215 @@
+package com.example.data
+
+import com.google.common.truth.Truth.assertThat
+import com.google.firebase.Timestamp
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+class PublicSocialModelsTest {
+    private val validPostId = "public_post_" + "a".repeat(32)
+    private val privateProfile = UserProfile(
+        userId = "alice_123",
+        username = "  Alice  ",
+        bio = "  A short public bio.  ",
+        avatarUrl = "https://cdn.example/avatar.jpg?token=public",
+        curiosities = listOf("private interest"),
+        groupId = "group_private_123",
+        groupInviteCode = "INV-PRIVATE-SECRET",
+        groupName = "Private group",
+        gamesHighScore = 999L
+    )
+
+    @Test
+    fun publicProjectionContainsOnlyAnAllowlistedSanitizedSubset() {
+        val projection = PublicProfile.fromPrivateProfile(privateProfile, "alice_123")
+
+        assertThat(projection.keys).containsExactly(
+            "schemaVersion", "userId", "username", "usernameLower", "bio", "avatarUrl",
+            "discoverable", "createdAt", "updatedAt"
+        )
+        assertThat(projection["userId"]).isEqualTo("alice_123")
+        assertThat(projection["username"]).isEqualTo("Alice")
+        assertThat(projection["usernameLower"]).isEqualTo("alice")
+        assertThat(projection["bio"]).isEqualTo("A short public bio.")
+        assertThat(projection["avatarUrl"]).isEqualTo("")
+        assertThat(projection).doesNotContainKey("groupId")
+        assertThat(projection).doesNotContainKey("groupInviteCode")
+        assertThat(projection).doesNotContainKey("groupName")
+        assertThat(projection).doesNotContainKey("curiosities")
+        assertThat(projection).doesNotContainKey("gamesHighScore")
+    }
+
+    @Test
+    fun localAndInsecureAvatarAddressesAreNotCopiedToPublicProjection() {
+        assertThat(PublicProfile.sanitizePublicAvatarUrl("content://private/local.jpg")).isEmpty()
+        assertThat(PublicProfile.sanitizePublicAvatarUrl("file:///private/avatar.jpg")).isEmpty()
+        assertThat(PublicProfile.sanitizePublicAvatarUrl("/data/user/0/avatar.jpg")).isEmpty()
+        assertThat(PublicProfile.sanitizePublicAvatarUrl("http://cdn.example/avatar.jpg")).isEmpty()
+        assertThat(PublicProfile.sanitizePublicAvatarUrl("  https://cdn.example/avatar.jpg  "))
+            .isEqualTo("https://cdn.example/avatar.jpg")
+        assertThat(PublicProfile.sanitizePublicAvatarUrl("https://cdn.example/avatar.jpg?token=secret")).isEmpty()
+        assertThat(PublicProfile.sanitizePublicAvatarUrl("https://cdn.example/avatar.jpg#secret")).isEmpty()
+        assertThat(PublicProfile.sanitizePublicAvatarUrl("https://user:secret@cdn.example/avatar.jpg")).isEmpty()
+        assertThat(PublicProfile().discoverable).isFalse()
+    }
+
+    @Test
+    fun followingEdgeRequiresAValidPublicTargetAndNeverAllowsSelfFollow() {
+        val publicProfile = PublicProfile(
+            id = "bob_456",
+            userId = "bob_456",
+            username = "Bob",
+            discoverable = true
+        )
+        val edge = FollowingEntry().toCreateMap("alice_123", publicProfile)
+
+        assertThat(edge.keys).containsExactly(
+            "followerId", "followedId", "followedUsername", "followedAvatarUrl", "createdAt"
+        )
+        assertThat(edge["followerId"]).isEqualTo("alice_123")
+        assertThat(edge["followedId"]).isEqualTo("bob_456")
+        assertThat(edge).doesNotContainKey("groupId")
+        assertThrows(IllegalArgumentException::class.java) {
+            FollowingEntry().toCreateMap("alice_123", publicProfile.copy(discoverable = false))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FollowingEntry().toCreateMap("alice_123", publicProfile.copy(id = "someone_else"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FollowingEntry().toCreateMap("alice_123", publicProfile.copy(userId = "alice_123", id = "alice_123"))
+        }
+    }
+
+    @Test
+    fun publicHandleAndFeedIndexUseSafeDirectReadPayloads() {
+        val profile = PublicProfile(
+            id = "alice_123",
+            userId = "alice_123",
+            username = "Alice",
+            usernameLower = "alice",
+            discoverable = true
+        )
+        val handle = PublicProfileHandle(id = "alice", usernameLower = "alice", userId = "alice_123")
+        val handlePayload = PublicProfileHandle.toCreateMap(profile)
+        val feedIndex = PublicFeedIndex(id = "alice_123", authorId = "alice_123", postIds = listOf(validPostId))
+        val feedPayload = PublicFeedIndex.toCreateMap("alice_123", listOf(validPostId))
+
+        assertThat(handlePayload.keys).containsExactly("schemaVersion", "usernameLower", "userId")
+        assertThat(handle.belongsTo("alice", "alice_123")).isTrue()
+        assertThat(handle.copy(id = "alice_123").belongsTo("alice", "alice_123")).isFalse()
+        assertThat(feedPayload.keys).containsExactly("authorId", "postIds", "updatedAt")
+        assertThat(feedPayload["postIds"]).isEqualTo(listOf(validPostId))
+        assertThat(feedIndex.belongsTo("alice_123")).isTrue()
+        assertThat(feedIndex.copy(postIds = listOf("bad/post")).belongsTo("alice_123")).isFalse()
+        assertThat(feedIndex.copy(postIds = listOf("group_post_private")).belongsTo("alice_123")).isFalse()
+        assertThat(feedIndex.copy(postIds = listOf(validPostId, validPostId)).belongsTo("alice_123")).isFalse()
+        assertThat(PublicFeedIndex.toCreateMap("alice_123", listOf(validPostId, validPostId))["postIds"])
+            .isEqualTo(listOf(validPostId))
+        val oversized = (0 until PublicFeedIndex.MAX_POST_IDS + 1).map {
+            "public_post_" + it.toString(16).padStart(32, '0')
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedIndex.toCreateMap("alice_123", oversized)
+        }
+    }
+
+    @Test
+    fun malformedStoredFeedIndexIdsFailValidationInsteadOfBecomingEmpty() {
+        val validFields = mapOf(
+            "authorId" to "alice_123",
+            "postIds" to listOf(validPostId),
+            "updatedAt" to Timestamp(1, 0)
+        )
+
+        assertThat(PublicFeedIndex.fromStoredFields("alice_123", "alice_123", validFields).postIds)
+            .containsExactly(validPostId)
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedIndex.fromStoredFields(
+                "alice_123",
+                "alice_123",
+                validFields + ("postIds" to listOf("group_post_private_123"))
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedIndex.fromStoredFields(
+                "alice_123",
+                "alice_123",
+                validFields + ("postIds" to listOf(validPostId, validPostId))
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedIndex.fromStoredFields(
+                "alice_123",
+                "alice_123",
+                validFields + ("authorId" to "bob_456")
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedIndex.fromStoredFields(
+                "alice_123",
+                "alice_123",
+                validFields + ("postIds" to listOf(validPostId, 42))
+            )
+        }
+    }
+
+    @Test
+    fun publicHandleRejectsUnsupportedPrivateUsernameCharacters() {
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicProfile.fromPrivateProfile(privateProfile.copy(username = "Alice Smith"), "alice_123")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicProfile.fromPrivateProfile(privateProfile.copy(username = "a/b"), "alice_123")
+        }
+    }
+
+    @Test
+    fun publicPostPayloadIsIndependentFromPrivateGroupAndRequiresContent() {
+        val publicProfile = PublicProfile(
+            id = "alice_123",
+            userId = "alice_123",
+            username = "Alice",
+            avatarUrl = "https://cdn.example/avatar.jpg",
+            discoverable = true
+        )
+        val post = PublicPost().toCreateMap("alice_123", publicProfile, "  Hello Adora  ")
+
+        assertThat(post.keys).containsExactly(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "text", "visibility",
+            "createdAt", "updatedAt"
+        )
+        assertThat(post["text"]).isEqualTo("Hello Adora")
+        assertThat(post["visibility"]).isEqualTo(PublicPost.PUBLIC_VISIBILITY)
+        assertThat(post).doesNotContainKey("groupId")
+        assertThat(post).doesNotContainKey("groupGenerationId")
+        assertThat(post).doesNotContainKey("groupInviteCode")
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicPost().toCreateMap("alice_123", publicProfile, "   ")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicPost().toCreateMap("alice_123", publicProfile, "x".repeat(PublicPost.MAX_TEXT_LENGTH + 1))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicPost().toCreateMap("alice_123", publicProfile.copy(discoverable = false), "Hello")
+        }
+    }
+
+    @Test
+    fun publicPostValidatorRejectsGroupFieldsAndInvalidVisibility() {
+        val base = PublicPost(
+            id = validPostId,
+            authorId = "alice_123",
+            authorName = "Alice",
+            text = "Hello",
+            visibility = PublicPost.PUBLIC_VISIBILITY
+        )
+        assertThat(base.isValidPublicPost()).isTrue()
+        assertThat(base.copy(visibility = "PRIVATE").isValidPublicPost()).isFalse()
+        assertThat(base.copy(authorId = "bad/id").isValidPublicPost()).isFalse()
+        assertThat(base.copy(text = " ").isValidPublicPost()).isFalse()
+        assertThat(base.copy(id = "group_post_private").isValidPublicPost()).isFalse()
+        assertThat(base.copy(authorAvatarUrl = "content://local/avatar").isValidPublicPost()).isFalse()
+        assertThat(base.copy(authorAvatarUrl = "https://cdn.example/avatar.jpg?token=secret").isValidPublicPost()).isFalse()
+        assertThat(base.copy(authorAvatarUrl = "https://user:secret@cdn.example/avatar.jpg").isValidPublicPost()).isFalse()
+    }
+}

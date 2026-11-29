@@ -38,6 +38,12 @@ import com.example.data.Outing
 import com.example.data.OutingRsvp
 import com.example.data.OutingStatus
 import com.example.data.OutingStory
+import com.example.data.FollowingEntry
+import com.example.data.PublicFeedState
+import com.example.data.PublicFeedStatus
+import com.example.data.PublicPost
+import com.example.data.PublicProfile
+import com.example.data.PublicProfileSearchState
 import com.example.data.RecentChapter
 import com.example.data.Repository
 import com.example.data.RsvpChoice
@@ -69,6 +75,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.coroutineContext
@@ -112,7 +119,7 @@ class MainViewModel(
 
     // --- Two Worlds Switcher State ---
     val currentWorld = MutableStateFlow(AppWorld.WORLD_1_SOCIAL)
-    val world1Tab = MutableStateFlow("profile") // "profile", "feed", "outings", "map", "chat", "games"
+    val world1Tab = MutableStateFlow("profile") // "profile", "feed", "group_feed", "outings", "map", "chat", "games"
     val world2ActiveTab = MutableStateFlow("library")
     val showSettingsModal = MutableStateFlow(false)
     val showSocialAgentModal = MutableStateFlow(false)
@@ -135,6 +142,12 @@ class MainViewModel(
     val activeGroupInvites = MutableStateFlow<List<GroupInvite>>(emptyList())
     val groupOutingRsvpState = MutableStateFlow<CloudLoadState>(CloudLoadState.GuestDemo)
     val groupFeedState = MutableStateFlow(GroupFeedState())
+    val publicProfile = MutableStateFlow<PublicProfile?>(null)
+    val publicProfileActionMessage = MutableStateFlow<String?>(null)
+    val isUpdatingPublicProfile = MutableStateFlow(false)
+    val followingEntries = MutableStateFlow<List<FollowingEntry>>(emptyList())
+    val publicFeedState = MutableStateFlow(PublicFeedState())
+    val publicProfileSearchState = MutableStateFlow(PublicProfileSearchState())
     val groupPostCommentsStates = MutableStateFlow<Map<String, GroupPostCommentsState>>(emptyMap())
     val currentGroupRole = MutableStateFlow<GroupRole?>(null)
     val inviteActionFeedback = MutableStateFlow<String?>(null)
@@ -153,6 +166,11 @@ class MainViewModel(
     private var storiesJob: Job? = null
     private var groupFeedJob: Job? = null
     private var groupFeedLoadMoreJob: Job? = null
+    private var publicProfileJob: Job? = null
+    private var followingJob: Job? = null
+    private var publicFeedJob: Job? = null
+    private var publicProfileSearchJob: Job? = null
+    private val publicSocialActionJobs = mutableSetOf<Job>()
     private val groupPostLikeJobs = mutableMapOf<String, Job>()
     private var groupPostCommentsObserverJob: Job? = null
     private var groupPostCommentsLoadMoreJob: Job? = null
@@ -705,6 +723,8 @@ class MainViewModel(
             return
         }
         stopCloudObservers()
+
+        startPublicSocialObservers(uid)
 
         profileJob = viewModelScope.launch {
             repo.observeUserProfile(uid)
@@ -1399,6 +1419,12 @@ class MainViewModel(
         storiesJob?.cancel()
         groupFeedJob?.cancel()
         groupFeedLoadMoreJob?.cancel()
+        publicProfileJob?.cancel()
+        followingJob?.cancel()
+        publicFeedJob?.cancel()
+        publicProfileSearchJob?.cancel()
+        publicSocialActionJobs.toList().forEach { it.cancel() }
+        publicSocialActionJobs.clear()
         profileJob = null
         groupJob = null
         membersJob = null
@@ -1407,9 +1433,297 @@ class MainViewModel(
         chatJob = null
         storiesJob = null
         groupFeedJob = null
+        publicProfileJob = null
+        followingJob = null
+        publicFeedJob = null
+        publicProfileSearchJob = null
         groupFeedObservedScope = null
         clearGroupFeedPagination()
         groupFeedState.value = GroupFeedState(status = GroupFeedStatus.SIGNED_OUT)
+        publicProfile.value = null
+        publicProfileActionMessage.value = null
+        isUpdatingPublicProfile.value = false
+        followingEntries.value = emptyList()
+        publicFeedState.value = PublicFeedState(status = PublicFeedStatus.SIGNED_OUT)
+        publicProfileSearchState.value = PublicProfileSearchState()
+    }
+
+    private fun startPublicSocialObservers(uid: String) {
+        val repo = socialRepository ?: return
+        publicProfileJob = viewModelScope.launch {
+            flow { emitAll(repo.observePublicProfile(uid)) }
+                .catch { error ->
+                    Log.w("MainViewModel", "Public profile observer error: ${error.message}")
+                    if (currentUserId.value == uid) {
+                        publicProfile.value = null
+                        isUpdatingPublicProfile.value = false
+                        publicProfileActionMessage.value = "No se pudo cargar el estado del perfil público."
+                    }
+                }
+                .collect { profile ->
+                    if (currentUserId.value == uid) {
+                        publicProfile.value = profile?.takeIf { it.belongsTo(uid) }
+                    }
+                }
+        }
+        followingJob = viewModelScope.launch {
+            flow { emitAll(repo.observeFollowing(uid)) }
+                .catch { error ->
+                    Log.w("MainViewModel", "Following observer error: ${error.message}")
+                    if (currentUserId.value == uid) {
+                        followingEntries.value = emptyList()
+                        publicFeedState.value = PublicFeedState(
+                            status = PublicFeedStatus.ERROR,
+                            message = "No se pudo cargar tu lista de seguidos. Revisa la conexión y vuelve a intentarlo."
+                        )
+                    }
+                }
+                .collect { entries ->
+                    if (currentUserId.value == uid) {
+                        followingEntries.value = entries.filter { it.belongsTo(uid, it.followedId) }
+                        startPublicFeedObserver(uid, followingEntries.value.map { it.followedId })
+                    }
+                }
+        }
+    }
+
+    private fun startPublicFeedObserver(uid: String, followedIds: List<String>) {
+        val repo = socialRepository ?: return
+        publicFeedJob?.cancel()
+        if (currentUserId.value != uid) return
+        publicFeedState.value = publicFeedState.value.copy(
+            status = PublicFeedStatus.LOADING,
+            posts = emptyList(),
+            message = null
+        )
+        val authors = (followedIds + uid).distinct()
+        publicFeedJob = viewModelScope.launch {
+            flow { emitAll(repo.observePublicFeed(authors)) }
+                .catch { error ->
+                    Log.w("MainViewModel", "Public Following feed observer error: ${error.message}")
+                    if (currentUserId.value == uid) {
+                        publicFeedState.value = publicFeedState.value.copy(
+                            status = PublicFeedStatus.ERROR,
+                            posts = emptyList(),
+                            message = "No se pudo cargar el feed público. Comprueba la conexión y vuelve a intentarlo."
+                        )
+                    }
+                }
+                .collect { posts ->
+                    if (currentUserId.value == uid) {
+                        val previous = publicFeedState.value
+                        publicFeedState.value = previous.copy(
+                            status = if (posts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
+                            posts = posts,
+                            message = null
+                        )
+                    }
+                }
+        }
+    }
+
+    private fun launchPublicSocialAction(
+        uid: String,
+        onUnexpectedFailure: (Exception) -> Unit = {},
+        action: suspend () -> Unit
+    ) {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e("MainViewModel", "Unexpected public-social action failure: ${error.message}", error)
+                if (currentUserId.value == uid) onUnexpectedFailure(error)
+            } finally {
+                publicSocialActionJobs.remove(coroutineContext[Job])
+            }
+        }
+        publicSocialActionJobs += job
+        job.start()
+    }
+
+    fun setPublicProfileEnabled(enabled: Boolean) {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        if (uid == null || repo == null) {
+            publicProfileActionMessage.value = "Inicia sesión para activar un perfil público."
+            return
+        }
+        if (isUpdatingPublicProfile.value) return
+        isUpdatingPublicProfile.value = true
+        publicProfileActionMessage.value = null
+        launchPublicSocialAction(uid, onUnexpectedFailure = {
+            isUpdatingPublicProfile.value = false
+            publicProfileActionMessage.value = "No se pudo actualizar el perfil público: ${it.localizedMessage ?: "error inesperado"}"
+        }) {
+            val result = repo.setPublicProfileEnabled(enabled, uid)
+            if (currentUserId.value == uid) {
+                isUpdatingPublicProfile.value = false
+                publicProfileActionMessage.value = result.fold(
+                    onSuccess = {
+                        if (enabled) "Perfil público activado. Se mostrarán tu nombre, biografía y avatar HTTPS sin credenciales ni parámetros."
+                        else "Perfil retirado del descubrimiento. Las publicaciones ya compartidas siguen siendo públicas hasta que las borres."
+                    },
+                    onFailure = { "No se pudo actualizar el perfil público: ${it.localizedMessage ?: "error de conexión o permisos"}" }
+                )
+            }
+        }
+    }
+
+    fun searchPublicProfiles(query: String) {
+        val cleanQuery = query.take(PublicProfile.MAX_USERNAME_LENGTH + 1)
+        publicProfileSearchState.value = publicProfileSearchState.value.copy(
+            query = cleanQuery,
+            profiles = emptyList(),
+            isSearching = cleanQuery.trim().removePrefix("@").trim().length >= 2,
+            message = null
+        )
+        publicProfileSearchJob?.cancel()
+        val uid = currentUserId.value
+        val repo = socialRepository
+        if (uid == null || repo == null) {
+            publicProfileSearchState.value = publicProfileSearchState.value.copy(
+                isSearching = false,
+                message = "Inicia sesión para descubrir perfiles públicos."
+            )
+            return
+        }
+        if (cleanQuery.trim().removePrefix("@").trim().length < 2) {
+            publicProfileSearchState.value = publicProfileSearchState.value.copy(isSearching = false)
+            return
+        }
+        publicProfileSearchJob = viewModelScope.launch {
+            delay(250)
+            if (currentUserId.value != uid) return@launch
+            val result = try {
+                repo.searchPublicProfiles(cleanQuery)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Result.failure(error)
+            }
+            result.fold(
+                onSuccess = { profiles ->
+                    if (currentUserId.value == uid && publicProfileSearchState.value.query == cleanQuery) {
+                        publicProfileSearchState.value = publicProfileSearchState.value.copy(
+                            profiles = profiles,
+                            isSearching = false,
+                            message = if (profiles.isEmpty()) "No se encontraron perfiles públicos con ese nombre." else null
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    if (currentUserId.value == uid && publicProfileSearchState.value.query == cleanQuery) {
+                        publicProfileSearchState.value = publicProfileSearchState.value.copy(
+                            isSearching = false,
+                            profiles = emptyList(),
+                            message = "No se pudo buscar: ${error.localizedMessage ?: "error de conexión"}"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun setFollowing(profile: PublicProfile, shouldFollow: Boolean) {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        if (uid == null || repo == null) {
+            publicProfileSearchState.value = publicProfileSearchState.value.copy(
+                message = "Inicia sesión para seguir perfiles."
+            )
+            return
+        }
+        if (!profile.belongsTo(profile.userId) || profile.userId == uid) return
+        val targetId = profile.userId
+        if (targetId in publicProfileSearchState.value.busyUserIds) return
+        publicProfileSearchState.value = publicProfileSearchState.value.copy(
+            busyUserIds = publicProfileSearchState.value.busyUserIds + targetId,
+            message = null
+        )
+        launchPublicSocialAction(uid, onUnexpectedFailure = {
+            publicProfileSearchState.value = publicProfileSearchState.value.copy(
+                busyUserIds = publicProfileSearchState.value.busyUserIds - targetId,
+                message = "No se pudo actualizar el seguimiento: ${it.localizedMessage ?: "error inesperado"}"
+            )
+        }) {
+            val result = repo.setFollowing(targetId, shouldFollow, uid)
+            if (currentUserId.value == uid) {
+                publicProfileSearchState.value = publicProfileSearchState.value.copy(
+                    busyUserIds = publicProfileSearchState.value.busyUserIds - targetId,
+                    message = result.fold(
+                        onSuccess = { if (shouldFollow) "Ahora sigues a @${profile.username}." else "Has dejado de seguir a @${profile.username}." },
+                        onFailure = { "No se pudo actualizar el seguimiento: ${it.localizedMessage ?: "perfil no disponible"}" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun publishPublicPost(text: String) {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        if (uid == null || repo == null) {
+            publicFeedState.value = publicFeedState.value.copy(actionMessage = "Inicia sesión para publicar.")
+            return
+        }
+        if (publicFeedState.value.isPublishing) return
+        publicFeedState.value = publicFeedState.value.copy(isPublishing = true, actionMessage = null)
+        launchPublicSocialAction(uid, onUnexpectedFailure = {
+            publicFeedState.value = publicFeedState.value.copy(
+                isPublishing = false,
+                actionMessage = "No se pudo publicar: ${it.localizedMessage ?: "error inesperado"}"
+            )
+        }) {
+            val result = repo.createPublicPost(text, uid)
+            if (currentUserId.value == uid) {
+                publicFeedState.value = publicFeedState.value.copy(
+                    isPublishing = false,
+                    actionMessage = result.fold(
+                        onSuccess = { "Publicación compartida públicamente." },
+                        onFailure = { "No se pudo publicar: ${it.localizedMessage ?: "perfil público inactivo o error de conexión"}" }
+                    ),
+                    publishSuccessToken = if (result.isSuccess) publicFeedState.value.publishSuccessToken + 1 else publicFeedState.value.publishSuccessToken
+                )
+            }
+        }
+    }
+
+    fun deletePublicPost(postId: String) {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        if (uid == null || repo == null) return
+        if (postId in publicFeedState.value.deletingPostIds) return
+        publicFeedState.value = publicFeedState.value.copy(
+            deletingPostIds = publicFeedState.value.deletingPostIds + postId,
+            actionMessage = null
+        )
+        launchPublicSocialAction(uid, onUnexpectedFailure = {
+            publicFeedState.value = publicFeedState.value.copy(
+                deletingPostIds = publicFeedState.value.deletingPostIds - postId,
+                actionMessage = "No se pudo borrar la publicación: ${it.localizedMessage ?: "error inesperado"}"
+            )
+        }) {
+            val result = repo.deletePublicPost(postId, uid)
+            if (currentUserId.value == uid) {
+                publicFeedState.value = publicFeedState.value.copy(
+                    deletingPostIds = publicFeedState.value.deletingPostIds - postId,
+                    actionMessage = result.fold(
+                        onSuccess = { "Publicación eliminada." },
+                        onFailure = { "No se pudo borrar la publicación: ${it.localizedMessage ?: "error de conexión"}" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun retryPublicSocial() {
+        val uid = currentUserId.value ?: return
+        publicProfileJob?.cancel()
+        followingJob?.cancel()
+        publicFeedJob?.cancel()
+        startPublicSocialObservers(uid)
     }
 
     // --- World Switching & Navigation ---

@@ -1,0 +1,262 @@
+package com.example.data
+
+import com.google.firebase.Timestamp
+import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.ServerTimestamp
+import java.net.URI
+import java.util.Locale
+
+@IgnoreExtraProperties
+data class PublicProfile(
+    @DocumentId val id: String = "",
+    val schemaVersion: Long = CURRENT_SCHEMA_VERSION,
+    val userId: String = "",
+    val username: String = "",
+    val usernameLower: String = "",
+    val bio: String = "",
+    val avatarUrl: String = "",
+    val discoverable: Boolean = false,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun belongsTo(userId: String): Boolean =
+        userId.isNotBlank() && id == userId && this.userId == userId &&
+            schemaVersion == CURRENT_SCHEMA_VERSION && discoverable
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1L
+        const val MAX_USERNAME_LENGTH = 60
+        const val MAX_BIO_LENGTH = 300
+        const val MAX_AVATAR_URL_LENGTH = 500
+
+        fun fromPrivateProfile(
+            privateProfile: UserProfile,
+            userId: String,
+            createdAt: Any = FieldValue.serverTimestamp()
+        ): Map<String, Any> {
+            val cleanUserId = userId.trim()
+            require(isValidSocialId(cleanUserId)) { "La cuenta no es válida" }
+            val cleanUsername = privateProfile.username.trim().take(MAX_USERNAME_LENGTH).ifBlank { "Usuario" }
+            require(isValidPublicHandle(cleanUsername)) {
+                "El nombre público debe tener entre 2 y 60 letras, números, puntos, guiones o guiones bajos"
+            }
+            val cleanAvatar = sanitizePublicAvatarUrl(privateProfile.avatarUrl)
+            return mapOf(
+                "schemaVersion" to CURRENT_SCHEMA_VERSION,
+                "userId" to cleanUserId,
+                "username" to cleanUsername,
+                "usernameLower" to cleanUsername.lowercase(Locale.ROOT),
+                "bio" to privateProfile.bio.trim().take(MAX_BIO_LENGTH),
+                "avatarUrl" to cleanAvatar,
+                "discoverable" to true,
+                "createdAt" to createdAt,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        }
+
+        fun sanitizePublicAvatarUrl(value: String): String {
+            val clean = value.trim()
+            if (clean.isBlank() || clean.length > MAX_AVATAR_URL_LENGTH) return ""
+            val uri = runCatching { URI(clean) }.getOrNull() ?: return ""
+            if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank() ||
+                uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null
+            ) return ""
+            return clean.replaceFirst(Regex("^https://", RegexOption.IGNORE_CASE), "https://")
+        }
+    }
+}
+
+@IgnoreExtraProperties
+data class PublicProfileHandle(
+    @DocumentId val id: String = "",
+    val schemaVersion: Long = CURRENT_SCHEMA_VERSION,
+    val usernameLower: String = "",
+    val userId: String = ""
+) {
+    fun belongsTo(usernameLower: String, userId: String): Boolean =
+        this.id == usernameLower && this.usernameLower == usernameLower &&
+            this.userId == userId && schemaVersion == CURRENT_SCHEMA_VERSION &&
+            isValidPublicHandle(usernameLower) && isValidSocialId(userId)
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1L
+
+        fun toCreateMap(profile: PublicProfile): Map<String, Any> =
+            toCreateMap(profile.usernameLower, profile.userId)
+
+        fun toCreateMap(usernameLower: String, userId: String): Map<String, Any> {
+            require(isValidPublicHandle(usernameLower) && isValidSocialId(userId)) {
+                "El perfil público no es válido para el índice de búsqueda"
+            }
+            return mapOf(
+                "schemaVersion" to CURRENT_SCHEMA_VERSION,
+                "usernameLower" to usernameLower,
+                "userId" to userId
+            )
+        }
+    }
+}
+
+@IgnoreExtraProperties
+data class FollowingEntry(
+    @DocumentId val id: String = "",
+    val followerId: String = "",
+    val followedId: String = "",
+    val followedUsername: String = "",
+    val followedAvatarUrl: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+) {
+    fun belongsTo(followerId: String, followedId: String): Boolean =
+        followerId.isNotBlank() && followedId.isNotBlank() &&
+            this.followerId == followerId && this.followedId == followedId &&
+            id == followedId && followerId != followedId
+
+    fun toCreateMap(authenticatedUserId: String, profile: PublicProfile): Map<String, Any> {
+        val follower = authenticatedUserId.trim()
+        val followed = profile.userId.trim()
+        require(isValidSocialId(follower)) { "La cuenta que sigue no es válida" }
+        require(profile.belongsTo(followed) && isValidSocialId(followed)) {
+            "Sólo se pueden seguir perfiles públicos disponibles"
+        }
+        require(follower != followed) { "No puedes seguir tu propia cuenta" }
+        return mapOf(
+            "followerId" to follower,
+            "followedId" to followed,
+            "followedUsername" to profile.username.trim().take(PublicProfile.MAX_USERNAME_LENGTH).ifBlank { "Usuario" },
+            "followedAvatarUrl" to PublicProfile.sanitizePublicAvatarUrl(profile.avatarUrl),
+            "createdAt" to FieldValue.serverTimestamp()
+        )
+    }
+}
+
+@IgnoreExtraProperties
+data class PublicPost(
+    @DocumentId val id: String = "",
+    val schemaVersion: Long = CURRENT_SCHEMA_VERSION,
+    val authorId: String = "",
+    val authorName: String = "",
+    val authorAvatarUrl: String = "",
+    val text: String = "",
+    val visibility: String = PUBLIC_VISIBILITY,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun isValidPublicPost(): Boolean =
+        isValidPublicPostId(id) && schemaVersion == CURRENT_SCHEMA_VERSION &&
+            isValidSocialId(authorId) && authorName.isNotBlank() && authorName.length <= PublicProfile.MAX_USERNAME_LENGTH &&
+            authorAvatarUrl.length <= PublicProfile.MAX_AVATAR_URL_LENGTH &&
+            (authorAvatarUrl.isBlank() || PublicProfile.sanitizePublicAvatarUrl(authorAvatarUrl) == authorAvatarUrl) &&
+            text.isNotBlank() && text.length <= MAX_TEXT_LENGTH && visibility == PUBLIC_VISIBILITY
+
+    fun toCreateMap(authenticatedUserId: String, publicProfile: PublicProfile, content: String): Map<String, Any> {
+        val uid = authenticatedUserId.trim()
+        val cleanText = content.trim()
+        require(isValidSocialId(uid) && publicProfile.belongsTo(uid)) {
+            "Activa tu perfil público antes de publicar"
+        }
+        require(cleanText.isNotBlank() && cleanText.length <= MAX_TEXT_LENGTH) {
+            "La publicación debe tener entre 1 y $MAX_TEXT_LENGTH caracteres"
+        }
+        return mapOf(
+            "schemaVersion" to CURRENT_SCHEMA_VERSION,
+            "authorId" to uid,
+            "authorName" to publicProfile.username.trim().take(PublicProfile.MAX_USERNAME_LENGTH).ifBlank { "Usuario" },
+            "authorAvatarUrl" to PublicProfile.sanitizePublicAvatarUrl(publicProfile.avatarUrl),
+            "text" to cleanText,
+            "visibility" to PUBLIC_VISIBILITY,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1L
+        const val PUBLIC_VISIBILITY = "PUBLIC"
+        const val MAX_TEXT_LENGTH = 2000
+    }
+}
+
+data class FollowedAccount(
+    val userId: String,
+    val username: String,
+    val avatarUrl: String,
+    val isProfileAvailable: Boolean
+)
+
+@IgnoreExtraProperties
+data class PublicFeedIndex(
+    @DocumentId val id: String = "",
+    val authorId: String = "",
+    val postIds: List<String> = emptyList(),
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun belongsTo(authorId: String): Boolean =
+        id == authorId && this.authorId == authorId && isValidSocialId(authorId) &&
+            postIds.size <= MAX_POST_IDS && postIds.all(::isValidPublicPostId) &&
+            postIds.distinct().size == postIds.size
+
+    companion object {
+        const val MAX_POST_IDS = 60
+        private val STORED_FIELDS = setOf("authorId", "postIds", "updatedAt")
+
+        fun fromStoredFields(id: String, authorId: String, fields: Map<String, Any?>): PublicFeedIndex {
+            require(fields.keys == STORED_FIELDS) { "El índice del feed público tiene campos no válidos" }
+            val rawPostIds = fields["postIds"] as? List<*>
+                ?: error("La lista de publicaciones del feed no es válida")
+            require(rawPostIds.size <= MAX_POST_IDS) { "El índice del feed público supera el límite permitido" }
+            val postIds = rawPostIds.filterIsInstance<String>()
+            require(postIds.size == rawPostIds.size) { "La lista del feed contiene IDs no válidos" }
+            val storedAuthorId = fields["authorId"] as? String
+                ?: error("El autor del índice del feed no es válido")
+            val updatedAt = fields["updatedAt"] as? Timestamp
+                ?: error("La fecha del índice del feed público no es válida")
+            val index = PublicFeedIndex(id, storedAuthorId, postIds, updatedAt)
+            require(index.belongsTo(authorId)) { "El índice del feed público no es válido" }
+            return index
+        }
+
+        fun toCreateMap(authorId: String, postIds: List<String>): Map<String, Any> {
+            val uniquePostIds = postIds.distinct()
+            require(isValidSocialId(authorId) && uniquePostIds.size <= MAX_POST_IDS &&
+                postIds.all(::isValidPublicPostId)) {
+                "El índice del feed público no es válido"
+            }
+            return mapOf(
+                "authorId" to authorId,
+                "postIds" to uniquePostIds,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        }
+    }
+}
+
+enum class PublicFeedStatus { SIGNED_OUT, LOADING, READY, EMPTY, ERROR }
+
+data class PublicFeedState(
+    val status: PublicFeedStatus = PublicFeedStatus.SIGNED_OUT,
+    val posts: List<PublicPost> = emptyList(),
+    val message: String? = null,
+    val isPublishing: Boolean = false,
+    val deletingPostIds: Set<String> = emptySet(),
+    val actionMessage: String? = null,
+    val publishSuccessToken: Long = 0L
+)
+
+data class PublicProfileSearchState(
+    val query: String = "",
+    val profiles: List<PublicProfile> = emptyList(),
+    val isSearching: Boolean = false,
+    val message: String? = null,
+    val busyUserIds: Set<String> = emptySet()
+)
+
+private fun isValidSocialId(value: String): Boolean =
+    value.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$"))
+
+private fun isValidPublicPostId(value: String): Boolean =
+    value.matches(Regex("^public_post_[a-f0-9]{32}$"))
+
+private fun isValidPublicHandle(value: String): Boolean =
+    value.matches(Regex("^[a-zA-Z0-9_.-]{2,60}$"))
