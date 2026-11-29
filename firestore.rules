@@ -844,6 +844,53 @@ service cloud.firestore {
              data.createdAt is timestamp && data.updatedAt is timestamp;
     }
 
+    function isValidPublicContentReport(data, reporterId) {
+      return isValidStoredPublicContentReport(data, reporterId) && data.createdAt == request.time;
+    }
+
+    function isValidStoredPublicContentReport(data, reporterId) {
+      return data.keys().hasAll(['schemaVersion', 'reporterId', 'reason', 'createdAt']) &&
+             data.keys().hasOnly(['schemaVersion', 'reporterId', 'reason', 'createdAt']) &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             data.reporterId is string && data.reporterId == reporterId &&
+             data.reporterId == request.auth.uid &&
+             data.reason is string && data.reason in [
+               'SPAM', 'HARASSMENT', 'HATE', 'VIOLENCE', 'SEXUAL_CONTENT', 'SELF_HARM', 'OTHER'
+             ] &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function hasOnlyPublicReportFields(data) {
+      return data.keys().hasAll(['schemaVersion', 'reporterId', 'reason', 'createdAt']) &&
+             data.keys().hasOnly(['schemaVersion', 'reporterId', 'reason', 'createdAt']);
+    }
+
+    function isActivePublicPostCommentForReport(postId, commentId) {
+      let commentPath = /databases/$(database)/documents/public_posts/$(postId)/public_comments/$(commentId);
+      return isCurrentPublicPostForComment(postId) &&
+             isValidPublicPostCommentId(commentId) && exists(commentPath) &&
+             isValidPublicPostComment(get(commentPath).data, postId, commentId, '') &&
+             get(commentPath).data.isDeleted == false &&
+             get(commentPath).data.authorId != request.auth.uid;
+    }
+
+    function isActivePublicPostReplyForReport(postId, parentCommentId, replyId) {
+      let replyPath = /databases/$(database)/documents/public_posts/$(postId)/public_comments/$(parentCommentId)/public_replies/$(replyId);
+      return isCurrentPublicPostForComment(postId) &&
+             isValidStoredPublicPostCommentRoot(postId, parentCommentId) &&
+             isValidPublicPostCommentId(replyId) && exists(replyPath) &&
+             isValidPublicPostComment(get(replyPath).data, postId, replyId, parentCommentId) &&
+             get(replyPath).data.isDeleted == false &&
+             get(replyPath).data.authorId != request.auth.uid;
+    }
+
+    function isActivePublicPostForReport(postId) {
+      let postPath = /databases/$(database)/documents/public_posts/$(postId);
+      return isValidPublicPostId(postId) && exists(postPath) &&
+             isValidPublicPost(get(postPath).data, postId) &&
+             get(postPath).data.authorId != request.auth.uid;
+    }
+
     function publicPostCommentAuthorSnapshotMatches(data) {
       let profilePath = /databases/$(database)/documents/public_profiles/$(data.authorId);
       return hasPrivateUserProfile(data.authorId) && exists(profilePath) &&
@@ -1020,7 +1067,7 @@ service cloud.firestore {
 
     match /social_graph/{followerId}/following/{followedId} {
       allow get: if isSignedIn() && isValidId(followerId) && request.auth.uid == followerId &&
-                    isValidFollowingEntry(existing(), followerId, followedId);
+                    (resource == null || isValidFollowingEntry(existing(), followerId, followedId));
       // Lists are confined to the owning follower; Firestore rules cannot filter malformed rows,
       // so the repository checks exact field shape before presenting any listed entry.
       allow list: if isSignedIn() && isValidId(followerId) && request.auth.uid == followerId;
@@ -1160,6 +1207,39 @@ service cloud.firestore {
                              incoming(), existing(), postId, replyId, commentId
                            );
           allow delete: if false;
+        }
+      }
+    }
+
+    // Reports are private, create-only client records. A future privileged
+    // reviewer must validate them independently; Admin SDK bypasses these rules.
+    match /moderation_reports/{reporterId} {
+      allow read, write: if false;
+
+      match /posts/{postId} {
+        allow get: if isSignedIn() && reporterId == request.auth.uid &&
+                      (resource == null || hasOnlyPublicReportFields(resource.data));
+        allow list, update, delete: if false;
+        allow create: if isSignedIn() && reporterId == request.auth.uid &&
+                         isActivePublicPostForReport(postId) &&
+                         isValidPublicContentReport(incoming(), reporterId);
+
+        match /comments/{commentId} {
+          allow get: if isSignedIn() && reporterId == request.auth.uid &&
+                        (resource == null || hasOnlyPublicReportFields(resource.data));
+          allow list, update, delete: if false;
+          allow create: if isSignedIn() && reporterId == request.auth.uid &&
+                           isActivePublicPostCommentForReport(postId, commentId) &&
+                           isValidPublicContentReport(incoming(), reporterId);
+
+          match /replies/{replyId} {
+            allow get: if isSignedIn() && reporterId == request.auth.uid &&
+                          (resource == null || hasOnlyPublicReportFields(resource.data));
+            allow list, update, delete: if false;
+            allow create: if isSignedIn() && reporterId == request.auth.uid &&
+                             isActivePublicPostReplyForReport(postId, commentId, replyId) &&
+                             isValidPublicContentReport(incoming(), reporterId);
+          }
         }
       }
     }

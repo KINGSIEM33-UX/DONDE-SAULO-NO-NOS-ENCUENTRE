@@ -872,6 +872,57 @@ class SocialRepository(
         }
     }
 
+    suspend fun submitPublicContentReport(
+        target: PublicContentReportTarget,
+        reason: PublicContentReportReason,
+        userId: String = requireUserId()
+    ): Result<PublicContentReportSubmission> {
+        return try {
+            require(target.isValid()) { "El contenido que quieres denunciar no es válido" }
+            val cleanUid = userId.trim()
+            check(cleanUid.isNotBlank() && cleanUid == requireUserId()) {
+                "La cuenta autenticada cambió; vuelve a intentarlo"
+            }
+            val reportRef = db.collection(PublicContentReport.COLLECTION)
+                .document(cleanUid)
+                .collection(PublicContentReport.POSTS_SUBCOLLECTION)
+                .document(target.postId)
+                .let { postReportRef ->
+                    val commentId = target.commentId
+                    if (commentId == null) {
+                        postReportRef
+                    } else {
+                        val commentReports = postReportRef.collection(PublicContentReport.COMMENTS_SUBCOLLECTION)
+                        if (target.parentCommentId.isEmpty()) {
+                            commentReports.document(commentId)
+                        } else {
+                            commentReports.document(target.parentCommentId)
+                                .collection(PublicContentReport.REPLIES_SUBCOLLECTION)
+                                .document(commentId)
+                        }
+                    }
+                }
+            val submission = db.runTransaction { transaction ->
+                if (transaction.get(reportRef).exists()) {
+                    PublicContentReportSubmission.ALREADY_SUBMITTED
+                } else {
+                    transaction.set(reportRef, PublicContentReport.toCreateMap(cleanUid, reason))
+                    PublicContentReportSubmission.SUBMITTED
+                }
+            }.await()
+            Result.success(submission)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(
+                e,
+                OperationType.CREATE,
+                "${PublicContentReport.COLLECTION}/$userId/${PublicContentReport.POSTS_SUBCOLLECTION}/${target.postId}"
+            )
+            Result.failure(e)
+        }
+    }
+
     fun observeGroupPostComments(
         postId: String,
         groupId: String,

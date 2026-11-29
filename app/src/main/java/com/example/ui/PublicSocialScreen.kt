@@ -1,12 +1,14 @@
 package com.example.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -30,6 +32,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,11 +49,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.example.data.PublicContentReportReason
+import com.example.data.PublicContentReportState
+import com.example.data.PublicContentReportSubmission
+import com.example.data.PublicContentReportTarget
 import com.example.data.PublicFeedStatus
 import com.example.data.PublicPost
 import com.example.data.PublicPostComment
@@ -70,6 +79,7 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
     val feed by viewModel.publicFeedState.collectAsStateWithLifecycle()
     val postLikeStates by viewModel.publicPostLikeStates.collectAsStateWithLifecycle()
     val postCommentStates by viewModel.publicPostCommentsStates.collectAsStateWithLifecycle()
+    val contentReport by viewModel.publicContentReportState.collectAsStateWithLifecycle()
     val search by viewModel.publicProfileSearchState.collectAsStateWithLifecycle()
     val profileMessage by viewModel.publicProfileActionMessage.collectAsStateWithLifecycle()
     val activeUid = uid
@@ -201,6 +211,9 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                             onLoadLike = { viewModel.loadPublicPostLike(post.id) },
                             onToggleLike = { viewModel.togglePublicPostLike(post.id) },
                             onDelete = { viewModel.deletePublicPost(post.id) },
+                            onReportPost = {
+                                viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
+                            },
                             commentActions = PublicPostCommentActions(
                                 toggle = { viewModel.togglePublicPostComments(post.id) },
                                 retry = { viewModel.retryPublicPostComments(post.id) },
@@ -213,7 +226,16 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                                 editDraftChanged = { viewModel.updatePublicPostCommentEditDraft(post.id, it) },
                                 cancelEdit = { viewModel.cancelEditPublicPostComment(post.id) },
                                 saveEdit = { viewModel.saveEditPublicPostComment(post.id, it) },
-                                softDelete = { viewModel.softDeletePublicPostComment(post.id, it) }
+                                softDelete = { viewModel.softDeletePublicPostComment(post.id, it) },
+                                report = { comment ->
+                                    viewModel.openPublicContentReport(
+                                        PublicContentReportTarget.comment(
+                                            postId = comment.postId,
+                                            commentId = comment.id,
+                                            parentCommentId = comment.parentCommentId
+                                        )
+                                    )
+                                }
                             )
                         )
                     }
@@ -221,6 +243,13 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
             }
         }
     }
+
+    PublicContentReportDialog(
+        state = contentReport,
+        onReasonSelected = viewModel::selectPublicContentReportReason,
+        onDismiss = viewModel::dismissPublicContentReport,
+        onSubmit = viewModel::submitPublicContentReport
+    )
 }
 
 @Composable
@@ -309,6 +338,7 @@ internal fun PublicPostCard(
     onLoadLike: () -> Unit,
     onToggleLike: () -> Unit,
     onDelete: () -> Unit,
+    onReportPost: () -> Unit = {},
     commentsState: PublicPostCommentsState? = null,
     currentUid: String? = null,
     canComment: Boolean = false,
@@ -339,6 +369,14 @@ internal fun PublicPostCard(
                 }
             }
             Text(post.text, style = MaterialTheme.typography.bodyLarge)
+            if (!isOwnPost && currentUid != null) {
+                TextButton(
+                    onClick = onReportPost,
+                    modifier = Modifier.testTag("report_public_post_${post.id}")
+                ) {
+                    Text("Denunciar publicación")
+                }
+            }
             PublicPostLikeControl(
                 state = likeState,
                 onClick = onToggleLike,
@@ -383,7 +421,8 @@ internal data class PublicPostCommentActions(
     val editDraftChanged: (String) -> Unit,
     val cancelEdit: () -> Unit,
     val saveEdit: (String) -> Unit,
-    val softDelete: (String) -> Unit
+    val softDelete: (String) -> Unit,
+    val report: (PublicPostComment) -> Unit = {}
 )
 
 @Composable
@@ -592,9 +631,105 @@ private fun PublicPostCommentRow(
                         Text("Retirar")
                     }
                 }
+                if (currentUid != null && comment.authorId != currentUid && !comment.isDeleted) {
+                    TextButton(
+                        onClick = { actions.report(comment) },
+                        modifier = Modifier.testTag("report_public_comment_${comment.id}")
+                    ) {
+                        Text("Denunciar")
+                    }
+                }
             }
         }
     }
+}
+
+@Composable
+internal fun PublicContentReportDialog(
+    state: PublicContentReportState,
+    onReasonSelected: (PublicContentReportReason) -> Unit,
+    onDismiss: () -> Unit,
+    onSubmit: () -> Unit
+) {
+    if (state.target == null) return
+    val submission = state.submission
+    AlertDialog(
+        modifier = Modifier.testTag("public_content_report_dialog"),
+        onDismissRequest = { if (!state.isSubmitting) onDismiss() },
+        title = {
+            Text(
+                when (submission) {
+                    PublicContentReportSubmission.SUBMITTED -> "Reporte guardado"
+                    PublicContentReportSubmission.ALREADY_SUBMITTED -> "Ya habías enviado un reporte"
+                    null -> "Denunciar contenido"
+                }
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when (submission) {
+                    PublicContentReportSubmission.SUBMITTED -> Text(
+                        "Se guardó tu reporte. Adora todavía no revisa reportes automáticamente."
+                    )
+                    PublicContentReportSubmission.ALREADY_SUBMITTED -> Text(
+                        "Esta cuenta ya había enviado un reporte para este contenido. Adora todavía no revisa reportes automáticamente."
+                    )
+                    null -> {
+                        Text("Elige el motivo que mejor describa el contenido.")
+                        PublicContentReportReason.entries.forEach { reason ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !state.isSubmitting) { onReasonSelected(reason) }
+                                    .testTag("public_content_report_reason_${reason.name}"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = state.reason == reason,
+                                    onClick = { onReasonSelected(reason) },
+                                    enabled = !state.isSubmitting
+                                )
+                                Text(reason.label)
+                            }
+                        }
+                        Text(
+                            "El reporte se guarda en tu cuenta, pero todavía no hay revisión automática.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                state.errorMessage?.let { message ->
+                    Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            if (submission != null) {
+                TextButton(onClick = onDismiss) { Text("Cerrar") }
+            } else {
+                Button(
+                    onClick = onSubmit,
+                    enabled = state.reason != null && !state.isSubmitting,
+                    modifier = Modifier.testTag("submit_public_content_report")
+                ) {
+                    if (state.isSubmitting) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.size(8.dp))
+                    }
+                    Text(if (state.isSubmitting) "Enviando…" else "Enviar")
+                }
+            }
+        },
+        dismissButton = {
+            if (submission == null) {
+                TextButton(onClick = onDismiss, enabled = !state.isSubmitting) { Text("Cancelar") }
+            }
+        }
+    )
 }
 
 @Composable

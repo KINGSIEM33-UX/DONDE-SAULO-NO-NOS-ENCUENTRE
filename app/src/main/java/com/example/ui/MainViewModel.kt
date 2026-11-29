@@ -47,6 +47,10 @@ import com.example.data.PublicPostCommentCursor
 import com.example.data.PublicPostCommentsPaging
 import com.example.data.PublicPostCommentsState
 import com.example.data.PublicPostCommentsStatus
+import com.example.data.PublicContentReportReason
+import com.example.data.PublicContentReportState
+import com.example.data.PublicContentReportSubmission
+import com.example.data.PublicContentReportTarget
 import com.example.data.PublicProfile
 import com.example.data.PublicProfileSearchState
 import com.example.data.mergePublicPostCommentPages
@@ -164,6 +168,7 @@ class MainViewModel(
     val publicFeedState = MutableStateFlow(PublicFeedState())
     val publicPostLikeStates = MutableStateFlow<Map<String, PublicPostLikeState>>(emptyMap())
     val publicPostCommentsStates = MutableStateFlow<Map<String, PublicPostCommentsState>>(emptyMap())
+    val publicContentReportState = MutableStateFlow(PublicContentReportState())
     val publicProfileSearchState = MutableStateFlow(PublicProfileSearchState())
     val groupPostCommentsStates = MutableStateFlow<Map<String, GroupPostCommentsState>>(emptyMap())
     val currentGroupRole = MutableStateFlow<GroupRole?>(null)
@@ -199,6 +204,7 @@ class MainViewModel(
     private var publicPostCommentsRecent: List<PublicPostComment> = emptyList()
     private var publicPostCommentsOlder: List<PublicPostComment> = emptyList()
     private var publicPostCommentsHasStartedPagination = false
+    private var publicContentReportSessionGeneration = 0L
     private var publicFeedObservedAuthors: List<String>? = null
     private val groupPostLikeJobs = mutableMapOf<String, Job>()
     private var groupPostCommentsObserverJob: Job? = null
@@ -1439,6 +1445,7 @@ class MainViewModel(
 
     private fun stopCloudObservers() {
         stopPublicPostComments(clearState = true)
+        clearPublicContentReportState()
         clearPublicPostLikeStates()
         resetGroupOutingRsvpObserver()
         profileJob?.cancel()
@@ -1485,6 +1492,11 @@ class MainViewModel(
         publicPostLikeJobs.values.toList().forEach { it.cancel() }
         publicPostLikeJobs.clear()
         publicPostLikeStates.value = emptyMap()
+    }
+
+    private fun clearPublicContentReportState() {
+        publicContentReportSessionGeneration++
+        publicContentReportState.value = PublicContentReportState()
     }
 
     private fun stopPublicPostComments(clearState: Boolean) {
@@ -1826,6 +1838,110 @@ class MainViewModel(
             }
         }
     }
+
+    fun openPublicContentReport(target: PublicContentReportTarget) {
+        val uid = currentUserId.value ?: return
+        if (socialSyncState.value.origin != DataOrigin.CLOUD_REAL ||
+            !target.isValid() || !isReportablePublicContentTarget(target, uid)
+        ) return
+        publicContentReportState.value = PublicContentReportState(target = target)
+    }
+
+    fun selectPublicContentReportReason(reason: PublicContentReportReason) {
+        val current = publicContentReportState.value
+        if (current.target == null || current.isSubmitting || current.submission != null) return
+        publicContentReportState.value = current.copy(reason = reason, errorMessage = null)
+    }
+
+    fun dismissPublicContentReport() {
+        if (publicContentReportState.value.isSubmitting) return
+        clearPublicContentReportState()
+    }
+
+    fun submitPublicContentReport() {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        val current = publicContentReportState.value
+        val target = current.target ?: return
+        val reason = current.reason ?: return
+        if (current.isSubmitting || current.submission != null) return
+        if (uid == null || repo == null || socialSyncState.value.origin != DataOrigin.CLOUD_REAL) {
+            publicContentReportState.value = current.copy(
+                errorMessage = "Inicia sesión para enviar un reporte."
+            )
+            return
+        }
+        if (!isReportablePublicContentTarget(target, uid)) {
+            publicContentReportState.value = current.copy(
+                errorMessage = "Este contenido ya no está disponible para denunciar."
+            )
+            return
+        }
+
+        val sessionGeneration = publicContentReportSessionGeneration
+        publicContentReportState.value = current.copy(isSubmitting = true, errorMessage = null)
+        launchPublicSocialAction(
+            uid,
+            onUnexpectedFailure = { error ->
+                if (isCurrentPublicContentReportScope(uid, target, sessionGeneration)) {
+                    publicContentReportState.value = publicContentReportState.value.copy(
+                        isSubmitting = false,
+                        errorMessage = "No se pudo guardar el reporte. Inténtalo de nuevo."
+                    )
+                }
+                Log.w("MainViewModel", "Unexpected public-content report failure: ${error.message}")
+            }
+        ) {
+            val result = repo.submitPublicContentReport(target, reason, uid)
+            if (isCurrentPublicContentReportScope(uid, target, sessionGeneration)) {
+                result.fold(
+                    onSuccess = { submission ->
+                        publicContentReportState.value = publicContentReportState.value.copy(
+                            isSubmitting = false,
+                            submission = submission,
+                            errorMessage = null
+                        )
+                    },
+                    onFailure = {
+                        publicContentReportState.value = publicContentReportState.value.copy(
+                            isSubmitting = false,
+                            errorMessage = "No se pudo guardar el reporte. Comprueba la conexión e inténtalo de nuevo."
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    private fun isReportablePublicContentTarget(target: PublicContentReportTarget, uid: String): Boolean {
+        val post = publicFeedState.value.posts.firstOrNull {
+            it.id == target.postId && it.isValidPublicPost()
+        } ?: return false
+        if (target.postId in publicFeedState.value.deletingPostIds) return false
+        val commentId = target.commentId ?: return post.authorId != uid
+        val state = publicPostCommentsStates.value[target.postId] ?: return false
+        if (state.status != PublicPostCommentsStatus.READY) return false
+        val parentId = target.parentCommentId
+        val comment = if (parentId.isEmpty()) {
+            state.parentComment?.takeIf { it.id == commentId }
+                ?: if (state.parentComment == null) state.comments.firstOrNull { it.id == commentId } else null
+        } else {
+            val parent = state.parentComment ?: return false
+            if (parent.id != parentId || !parent.belongsToConversation(target.postId, "")) return false
+            state.comments.firstOrNull { it.id == commentId }
+        } ?: return false
+        return !comment.isDeleted && comment.authorId != uid &&
+            comment.belongsToConversation(target.postId, parentId)
+    }
+
+    private fun isCurrentPublicContentReportScope(
+        uid: String,
+        target: PublicContentReportTarget,
+        sessionGeneration: Long
+    ): Boolean = currentUserId.value == uid &&
+        socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+        publicContentReportSessionGeneration == sessionGeneration &&
+        publicContentReportState.value.target == target
 
     fun retryPublicSocial() {
         val uid = currentUserId.value ?: return

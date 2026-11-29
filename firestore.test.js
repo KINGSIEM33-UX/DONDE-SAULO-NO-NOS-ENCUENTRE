@@ -2354,6 +2354,16 @@ function validPublicPostCommentPayload({
   };
 }
 
+function validPublicContentReportPayload(reporterId, reason = "SPAM", overrides = {}) {
+  return {
+    schemaVersion: 1,
+    reporterId,
+    reason,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
 test("Public profile projection is opt-in, allowlisted, searchable only when public, and never opens private /users", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
@@ -2528,6 +2538,7 @@ test("Following edges are private to the follower and require an active differen
   await assertSucceeds(bobProfileBatch.commit());
   const bobFollowing = bobDb.collection("social_graph").doc(BOB_UID).collection("following");
   const aliceFollowing = aliceDb.collection("social_graph").doc(ALICE_UID).collection("following");
+  await assertSucceeds(aliceFollowing.doc(BOB_UID).get());
   await assertFails(
     aliceFollowing.doc(BOB_UID).set({
       followerId: ALICE_UID,
@@ -3161,4 +3172,143 @@ test("Public post deletion racing a like leaves no readable orphan and permanent
     const orphan = await db.collection("public_posts").doc(PUBLIC_POST_ID).collection("likes").doc(BOB_UID).get();
     assert.equal(orphan.exists, likeResult.status === "fulfilled");
   });
+});
+
+test("Public content reports are private, create-only, deduplicated per account and tied to live content", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  await seedPublicCommentUser(aliceDb, ALICE_UID, "Alice");
+  await seedPublicCommentUser(bobDb, BOB_UID, "Bob");
+
+  const postId = PUBLIC_POST_ID;
+  const postRef = bobDb.collection("public_posts").doc(postId);
+  await assertSucceeds(postRef.set(validPublicPostPayload(BOB_UID, "Bob")));
+  const rootId = "public_comment_" + "1".repeat(32);
+  const replyId = "public_comment_" + "2".repeat(32);
+  const rootRef = postRef.collection("public_comments").doc(rootId);
+  await assertSucceeds(rootRef.set(validPublicPostCommentPayload({
+    postId,
+    authorId: BOB_UID,
+    authorName: "Bob",
+  })));
+  await assertSucceeds(rootRef.collection("public_replies").doc(replyId).set(validPublicPostCommentPayload({
+    postId,
+    parentCommentId: rootId,
+    authorId: BOB_UID,
+    authorName: "Bob",
+  })));
+
+  const aliceReports = aliceDb.collection("moderation_reports").doc(ALICE_UID);
+  const alicePostReport = aliceReports.collection("posts").doc(postId);
+  await assertSucceeds(alicePostReport.set(validPublicContentReportPayload(ALICE_UID, "SPAM")));
+  const ownReport = await assertSucceeds(alicePostReport.get());
+  assert.equal(ownReport.get("reporterId"), ALICE_UID);
+  assert.equal(ownReport.get("reason"), "SPAM");
+  assert.equal(Object.keys(ownReport.data()).sort().join(","), "createdAt,reason,reporterId,schemaVersion");
+  await assertFails(bobDb.collection("moderation_reports").doc(ALICE_UID)
+    .collection("posts").doc(postId).get());
+  await assertFails(aliceReports.collection("posts").limit(10).get());
+  await assertFails(aliceDb.collection("moderation_reports").get());
+  await assertFails(alicePostReport.update({ reason: "HATE" }));
+  await assertFails(alicePostReport.delete());
+  await assertFails(alicePostReport.set(validPublicContentReportPayload(ALICE_UID, "SPAM")));
+
+  const rootReport = alicePostReport.collection("comments").doc(rootId);
+  const replyReport = rootReport.collection("replies").doc(replyId);
+  await assertSucceeds(rootReport.set(validPublicContentReportPayload(ALICE_UID, "HARASSMENT")));
+  await assertSucceeds(replyReport.set(validPublicContentReportPayload(ALICE_UID, "OTHER")));
+  await assertSucceeds(rootReport.get());
+  await assertSucceeds(replyReport.get());
+  await assertFails(bobDb.collection("moderation_reports").doc(ALICE_UID)
+    .collection("posts").doc(postId).collection("comments").doc(rootId).get());
+  await assertFails(bobDb.collection("moderation_reports").doc(ALICE_UID)
+    .collection("posts").doc(postId).collection("comments").doc(rootId)
+    .collection("replies").doc(replyId).get());
+  await assertFails(rootReport.collection("replies").get());
+  await assertSucceeds(eveDb.collection("moderation_reports").doc(EVE_UID)
+    .collection("posts").doc(postId).set(validPublicContentReportPayload(EVE_UID, "SPAM")));
+  await assertFails(bobDb.collection("moderation_reports").doc(ALICE_UID)
+    .collection("posts").doc(postId).set(validPublicContentReportPayload(BOB_UID, "SPAM")));
+  await assertFails(anonymousDb.collection("moderation_reports").doc(ALICE_UID)
+    .collection("posts").doc(postId).set(validPublicContentReportPayload(ALICE_UID, "SPAM")));
+  await assertFails(bobDb.collection("moderation_reports").doc(BOB_UID)
+    .collection("posts").doc(postId).set(validPublicContentReportPayload(BOB_UID, "SPAM")));
+  await assertFails(bobDb.collection("moderation_reports").doc(BOB_UID)
+    .collection("posts").doc(postId).collection("comments").doc(rootId)
+    .set(validPublicContentReportPayload(BOB_UID, "HARASSMENT")));
+  await assertFails(bobDb.collection("moderation_reports").doc(BOB_UID)
+    .collection("posts").doc(postId).collection("comments").doc(rootId)
+    .collection("replies").doc(replyId).set(validPublicContentReportPayload(BOB_UID, "OTHER")));
+
+  const malformedPostIds = [
+    "public_post_" + "3".repeat(32),
+    "public_post_" + "4".repeat(32),
+    "public_post_" + "5".repeat(32),
+  ];
+  const privilegedReportId = "public_post_" + "e".repeat(32);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("moderation_reports").doc(ALICE_UID)
+      .collection("posts").doc(privilegedReportId).set({
+        schemaVersion: 1, reporterId: ALICE_UID, reason: "SPAM", createdAt: new Date(),
+        reviewerNote: "must not leak to the client",
+      });
+  });
+  await assertFails(aliceReports.collection("posts").doc(privilegedReportId).get());
+  for (const malformedPostId of malformedPostIds) {
+    await assertSucceeds(bobDb.collection("public_posts").doc(malformedPostId)
+      .set(validPublicPostPayload(BOB_UID, "Bob")));
+  }
+  await assertFails(aliceReports.collection("posts").doc(malformedPostIds[0])
+    .set(validPublicContentReportPayload(ALICE_UID, "SPAM", { privateNote: "must not be stored" })));
+  await assertFails(aliceReports.collection("posts").doc(malformedPostIds[1])
+    .set(validPublicContentReportPayload(ALICE_UID, "NOT_A_REASON")));
+  await assertFails(aliceReports.collection("posts").doc(malformedPostIds[2])
+    .set(validPublicContentReportPayload(ALICE_UID, "SPAM", { createdAt: new Date(Date.now() + 60_000) })));
+  await assertFails(aliceReports.collection("posts").doc("not-a-public-post")
+    .set(validPublicContentReportPayload(ALICE_UID, "SPAM")));
+  await assertFails(aliceReports.collection("posts").doc("public_post_" + "6".repeat(32))
+    .set(validPublicContentReportPayload(ALICE_UID, "SPAM")));
+
+  const deletedPostId = "public_post_" + "7".repeat(32);
+  const deletedPostRef = bobDb.collection("public_posts").doc(deletedPostId);
+  await assertSucceeds(deletedPostRef.set(validPublicPostPayload(BOB_UID, "Bob")));
+  const deleteBatch = bobDb.batch();
+  deleteBatch.delete(deletedPostRef);
+  deleteBatch.set(bobDb.collection("public_post_tombstones").doc(deletedPostId),
+    validPublicPostTombstonePayload(deletedPostId));
+  await assertSucceeds(deleteBatch.commit());
+  await assertFails(aliceReports.collection("posts").doc(deletedPostId)
+    .set(validPublicContentReportPayload(ALICE_UID, "SPAM")));
+
+  const deletedRootId = "public_comment_" + "8".repeat(32);
+  const liveReplyUnderDeletedRootId = "public_comment_" + "b".repeat(32);
+  const deletedRootRef = postRef.collection("public_comments").doc(deletedRootId);
+  await assertSucceeds(deletedRootRef.set(validPublicPostCommentPayload({
+    postId,
+    authorId: BOB_UID,
+    authorName: "Bob",
+  })));
+  await assertSucceeds(deletedRootRef.collection("public_replies").doc(liveReplyUnderDeletedRootId)
+    .set(validPublicPostCommentPayload({
+      postId,
+      parentCommentId: deletedRootId,
+      authorId: BOB_UID,
+      authorName: "Bob",
+    })));
+  await assertSucceeds(deletedRootRef.update({
+    text: "",
+    isDeleted: true,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(alicePostReport.collection("comments").doc(deletedRootId)
+    .set(validPublicContentReportPayload(ALICE_UID, "HARASSMENT")));
+  await assertFails(alicePostReport.collection("comments").doc("public_comment_" + "9".repeat(32))
+    .set(validPublicContentReportPayload(ALICE_UID, "OTHER")));
+  await assertFails(alicePostReport.collection("comments").doc(rootId).collection("replies")
+    .doc("public_comment_" + "a".repeat(32)).set(validPublicContentReportPayload(ALICE_UID, "OTHER")));
+  await assertSucceeds(alicePostReport.collection("comments").doc(deletedRootId)
+    .collection("replies").doc(liveReplyUnderDeletedRootId)
+    .set(validPublicContentReportPayload(ALICE_UID, "OTHER")));
 });

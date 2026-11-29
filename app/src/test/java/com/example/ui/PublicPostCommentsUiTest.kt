@@ -1,12 +1,18 @@
 package com.example.ui
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import com.example.data.PublicPost
 import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentsState
@@ -65,26 +71,28 @@ class PublicPostCommentsUiTest {
         )
         composeTestRule.setContent {
             MyApplicationTheme {
-                PublicPostCard(
-                    post = post,
-                    isOwnPost = false,
-                    isDeleting = false,
-                    likeState = PublicPostLikeState(PublicPostLikeStatus.READY),
-                    accountKey = "alice_123",
-                    onLoadLike = {},
-                    onToggleLike = {},
-                    onDelete = {},
-                    commentsState = state.value,
-                    currentUid = "alice_123",
-                    canComment = true,
-                    commentActions = actions
-                )
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    PublicPostCard(
+                        post = post,
+                        isOwnPost = false,
+                        isDeleting = false,
+                        likeState = PublicPostLikeState(PublicPostLikeStatus.READY),
+                        accountKey = "alice_123",
+                        onLoadLike = {},
+                        onToggleLike = {},
+                        onDelete = {},
+                        commentsState = state.value,
+                        currentUid = "alice_123",
+                        canComment = true,
+                        commentActions = actions
+                    )
+                }
             }
         }
 
         composeTestRule.onNodeWithTag("public_post_comments_toggle_${post.id}").performClick()
         composeTestRule.onNodeWithText("Comentario visible").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("public_post_comment_composer_${post.id}").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("public_post_comment_composer_${post.id}").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithText("0/1000").assertIsDisplayed()
         composeTestRule.onNodeWithTag("public_post_comment_publish_${post.id}").assertIsNotEnabled()
     }
