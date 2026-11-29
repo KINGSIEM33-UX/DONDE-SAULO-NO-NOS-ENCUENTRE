@@ -810,6 +810,21 @@ service cloud.firestore {
              data.createdAt == data.updatedAt;
     }
 
+    function isValidPrivatePublicPostSave(data, uid, postId) {
+      return data.keys().hasAll(['schemaVersion', 'userId', 'postId', 'savedAt']) &&
+             data.keys().hasOnly(['schemaVersion', 'userId', 'postId', 'savedAt']) &&
+             isValidId(uid) && isValidPublicPostId(postId) &&
+             data.schemaVersion == 1 &&
+             data.userId is string && data.userId == uid &&
+             data.postId is string && data.postId == postId &&
+             data.savedAt is timestamp;
+    }
+
+    function isNewPrivatePublicPostSave(data, uid, postId) {
+      return isValidPrivatePublicPostSave(data, uid, postId) &&
+             data.savedAt == request.time;
+    }
+
     function isValidPublicPostTombstone(data, postId) {
       return data.keys().hasAll(['postId']) &&
              data.keys().hasOnly(['postId']) &&
@@ -1102,6 +1117,29 @@ service cloud.firestore {
                        existing().authorId == authorId && incoming().updatedAt == request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['postIds', 'updatedAt']);
       allow delete: if false;
+    }
+
+    // Private, owner-scoped references to public posts. The parent must be live
+    // when a save is created; owners can still read and delete their own orphaned
+    // reference after the post is removed so cleanup remains possible.
+    match /private_saves/{uid}/public_posts/{postId} {
+      allow get: if isSignedIn() && uid == request.auth.uid &&
+                    isValidId(uid) && isValidPublicPostId(postId) &&
+                    (resource == null ||
+                     isValidPrivatePublicPostSave(existing(), uid, postId));
+      // The owner-scoped path prevents cross-user reads. Rules cannot prove
+      // arbitrary document shape for an unfiltered query, so clients must
+      // parse listed rows and discard malformed/private fields before display.
+      allow list: if isSignedIn() && uid == request.auth.uid &&
+                     isValidId(uid) && request.query.limit <= 21;
+      allow create: if isSignedIn() && uid == request.auth.uid &&
+                       isValidId(uid) && isValidPublicPostId(postId) &&
+                       isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
+                       isNewPrivatePublicPostSave(incoming(), uid, postId);
+      allow update: if false;
+      allow delete: if isSignedIn() && uid == request.auth.uid &&
+                       isValidId(uid) && isValidPublicPostId(postId) &&
+                       isValidPrivatePublicPostSave(existing(), uid, postId);
     }
 
     // Public-post tombstones are permanent write-time guards. Clients cannot read,

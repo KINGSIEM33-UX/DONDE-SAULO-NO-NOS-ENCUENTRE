@@ -121,30 +121,32 @@ class PublicPostCommentsUiTest {
         )
         composeTestRule.setContent {
             MyApplicationTheme {
-                PublicPostCard(
-                    post = post,
-                    isOwnPost = false,
-                    isDeleting = false,
-                    likeState = PublicPostLikeState(PublicPostLikeStatus.READY),
-                    accountKey = "alice_123",
-                    onLoadLike = {},
-                    onToggleLike = {},
-                    onDelete = {},
-                    commentsState = state,
-                    currentUid = "alice_123",
-                    canComment = true,
-                    commentActions = actions
-                )
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    PublicPostCard(
+                        post = post,
+                        isOwnPost = false,
+                        isDeleting = false,
+                        likeState = PublicPostLikeState(PublicPostLikeStatus.READY),
+                        accountKey = "alice_123",
+                        onLoadLike = {},
+                        onToggleLike = {},
+                        onDelete = {},
+                        commentsState = state,
+                        currentUid = "alice_123",
+                        canComment = true,
+                        commentActions = actions
+                    )
+                }
             }
         }
 
-        composeTestRule.onNodeWithText("Retirar").performClick()
+        composeTestRule.onNodeWithText("Retirar").performScrollTo().performClick()
         composeTestRule.onNodeWithText("¿Retirar comentario?").assertIsDisplayed()
         composeTestRule.runOnIdle { assertThat(removedId.get()).isNull() }
         composeTestRule.onNodeWithText("Cancelar").performClick()
         composeTestRule.runOnIdle { assertThat(removedId.get()).isNull() }
 
-        composeTestRule.onNodeWithText("Retirar").performClick()
+        composeTestRule.onNodeWithText("Retirar").performScrollTo().performClick()
         composeTestRule.onNodeWithText("¿Retirar comentario?").assertIsDisplayed()
         composeTestRule.onNodeWithTag("confirm_public_post_comment_delete").performClick()
         composeTestRule.runOnIdle { assertThat(removedId.get()).isEqualTo(comment.id) }
@@ -169,24 +171,28 @@ class PublicPostCommentsUiTest {
         )
         composeTestRule.setContent {
             MyApplicationTheme {
-                PublicPostCard(
-                    post = post,
-                    isOwnPost = false,
-                    isDeleting = false,
-                    likeState = PublicPostLikeState(PublicPostLikeStatus.READY),
-                    accountKey = "viewer_123",
-                    onLoadLike = {},
-                    onToggleLike = {},
-                    onDelete = {},
-                    commentsState = state,
-                    currentUid = "viewer_123",
-                    canComment = false,
-                    commentActions = actions
-                )
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    PublicPostCard(
+                        post = post,
+                        isOwnPost = false,
+                        isDeleting = false,
+                        likeState = PublicPostLikeState(PublicPostLikeStatus.READY),
+                        accountKey = "viewer_123",
+                        onLoadLike = {},
+                        onToggleLike = {},
+                        onDelete = {},
+                        commentsState = state,
+                        currentUid = "viewer_123",
+                        canComment = false,
+                        commentActions = actions
+                    )
+                }
             }
         }
 
         composeTestRule.onNodeWithText("Todavía no hay comentarios.").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Activa tu perfil público desde Inicio para publicar comentarios.").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Activa tu perfil público desde Inicio para publicar comentarios.")
+            .performScrollTo()
+            .assertIsDisplayed()
     }
 }

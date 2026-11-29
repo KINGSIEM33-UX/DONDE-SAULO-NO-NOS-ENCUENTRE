@@ -66,10 +66,11 @@ import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentsPaging
 import com.example.data.PublicPostCommentsState
 import com.example.data.PublicPostCommentsStatus
+import com.example.data.SavedPostsStatus
 import com.example.data.PublicProfile
 import java.text.DateFormat
 
-private enum class PublicSocialMode { FOLLOWING, DISCOVER }
+private enum class PublicSocialMode { FOLLOWING, DISCOVER, SAVED }
 
 @Composable
 fun PublicSocialScreen(viewModel: MainViewModel) {
@@ -78,6 +79,8 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
     val following by viewModel.followingEntries.collectAsStateWithLifecycle()
     val feed by viewModel.publicFeedState.collectAsStateWithLifecycle()
     val postLikeStates by viewModel.publicPostLikeStates.collectAsStateWithLifecycle()
+    val postSaveStates by viewModel.publicPostSaveStates.collectAsStateWithLifecycle()
+    val savedPosts by viewModel.savedPostsState.collectAsStateWithLifecycle()
     val postCommentStates by viewModel.publicPostCommentsStates.collectAsStateWithLifecycle()
     val contentReport by viewModel.publicContentReportState.collectAsStateWithLifecycle()
     val search by viewModel.publicProfileSearchState.collectAsStateWithLifecycle()
@@ -106,7 +109,13 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                 Text("Adora Social", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text("Publicaciones separadas de tu grupo privado", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            IconButton(onClick = viewModel::retryPublicSocial, enabled = uid != null) {
+            IconButton(
+                onClick = {
+                    if (mode == PublicSocialMode.SAVED) viewModel.retrySavedPublicPosts()
+                    else viewModel.retryPublicSocial()
+                },
+                enabled = uid != null
+            ) {
                 Icon(Icons.Default.Refresh, contentDescription = "Actualizar")
             }
         }
@@ -133,10 +142,39 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                     Text("Descubrir")
                 }
             }
+            if (mode == PublicSocialMode.SAVED) {
+                Button(onClick = { mode = PublicSocialMode.SAVED; viewModel.retrySavedPublicPosts() }, modifier = Modifier.weight(1f).testTag("public_saved_tab").semantics { selected = true }) {
+                    Text("Guardados")
+                }
+            } else {
+                OutlinedButton(onClick = { mode = PublicSocialMode.SAVED; viewModel.retrySavedPublicPosts() }, modifier = Modifier.weight(1f).testTag("public_saved_tab").semantics { selected = false }) {
+                    Text("Guardados")
+                }
+            }
         }
 
         if (uid == null) {
             SocialInfoCard("Inicia sesión desde Inicio para ver publicaciones y descubrir perfiles públicos.")
+        } else if (mode == PublicSocialMode.SAVED) {
+            SavedPostsList(
+                state = savedPosts,
+                postLikeStates = postLikeStates,
+                postSaveStates = postSaveStates,
+                currentUid = activeUid,
+                deletingPostIds = feed.deletingPostIds,
+                postActionMessage = feed.actionMessage,
+                onLoadLike = viewModel::loadPublicPostLike,
+                onToggleLike = viewModel::togglePublicPostLike,
+                onRetry = viewModel::retrySavedPublicPosts,
+                onLoadMore = viewModel::loadMoreSavedPublicPosts,
+                onRemove = viewModel::removeSavedPublicPost,
+                onLoadSave = viewModel::loadPublicPostSaved,
+                onToggleSave = viewModel::togglePublicPostSaved,
+                onDelete = viewModel::deletePublicPost,
+                onReportPost = { postId ->
+                    viewModel.openPublicContentReport(PublicContentReportTarget.post(postId))
+                }
+            )
         } else if (mode == PublicSocialMode.DISCOVER) {
             DiscoverProfiles(
                 query = search.query,
@@ -204,6 +242,9 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                             isOwnPost = post.authorId == activeUid,
                             isDeleting = post.id in feed.deletingPostIds,
                             likeState = postLikeStates[post.id],
+                            saveState = postSaveStates[post.id],
+                            onLoadSave = { viewModel.loadPublicPostSaved(post.id) },
+                            onToggleSave = { viewModel.togglePublicPostSaved(post.id) },
                             commentsState = postCommentStates[post.id],
                             currentUid = activeUid,
                             canComment = activeUid?.let { ownProfile?.belongsTo(it) } == true,
@@ -334,11 +375,14 @@ internal fun PublicPostCard(
     isOwnPost: Boolean,
     isDeleting: Boolean,
     likeState: PublicPostLikeState?,
+    saveState: PublicPostSaveState? = null,
+    onLoadSave: () -> Unit = {},
+    onToggleSave: () -> Unit = {},
     accountKey: String?,
     onLoadLike: () -> Unit,
     onToggleLike: () -> Unit,
     onDelete: () -> Unit,
-    onReportPost: () -> Unit = {},
+    onReportPost: (() -> Unit)? = null,
     commentsState: PublicPostCommentsState? = null,
     currentUid: String? = null,
     canComment: Boolean = false,
@@ -369,7 +413,7 @@ internal fun PublicPostCard(
                 }
             }
             Text(post.text, style = MaterialTheme.typography.bodyLarge)
-            if (!isOwnPost && currentUid != null) {
+            if (!isOwnPost && currentUid != null && onReportPost != null) {
                 TextButton(
                     onClick = onReportPost,
                     modifier = Modifier.testTag("report_public_post_${post.id}")
@@ -382,19 +426,27 @@ internal fun PublicPostCard(
                 onClick = onToggleLike,
                 onRetry = onLoadLike
             )
-            TextButton(
-                onClick = { commentActions?.toggle?.invoke() },
-                enabled = commentActions != null && !isDeleting,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .semantics {
-                        contentDescription = if (commentsState == null) {
-                            "Mostrar comentarios de la publicación"
-                        } else "Cerrar comentarios de la publicación"
-                    }
-                    .testTag("public_post_comments_toggle_${post.id}")
-            ) {
-                Text(if (commentsState == null) "Comentarios" else "Cerrar comentarios")
+            PublicPostSaveControl(
+                state = saveState,
+                onLoad = onLoadSave,
+                onToggle = onToggleSave,
+                postId = post.id
+            )
+            if (commentActions != null) {
+                TextButton(
+                    onClick = { commentActions.toggle() },
+                    enabled = !isDeleting,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics {
+                            contentDescription = if (commentsState == null) {
+                                "Mostrar comentarios de la publicación"
+                            } else "Cerrar comentarios de la publicación"
+                        }
+                        .testTag("public_post_comments_toggle_${post.id}")
+                ) {
+                    Text(if (commentsState == null) "Comentarios" else "Cerrar comentarios")
+                }
             }
             if (commentsState != null && commentActions != null) {
                 PublicPostCommentsPanel(
@@ -730,6 +782,100 @@ internal fun PublicContentReportDialog(
             }
         }
     )
+}
+
+@Composable
+internal fun ColumnScope.SavedPostsList(
+    state: com.example.data.SavedPostsState,
+    postLikeStates: Map<String, PublicPostLikeState>,
+    postSaveStates: Map<String, PublicPostSaveState>,
+    currentUid: String?,
+    deletingPostIds: Set<String>,
+    postActionMessage: String?,
+    onLoadLike: (String) -> Unit,
+    onToggleLike: (String) -> Unit,
+    onRetry: () -> Unit,
+    onLoadMore: () -> Unit,
+    onRemove: (String) -> Unit,
+    onLoadSave: (String) -> Unit,
+    onToggleSave: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onReportPost: (String) -> Unit
+) {
+    when (state.status) {
+        SavedPostsStatus.LOADING -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+        SavedPostsStatus.ERROR -> RetrySocialMessage(state.message ?: "No se pudieron cargar tus guardados.", onRetry)
+        SavedPostsStatus.EMPTY -> SocialInfoCard("Todavía no has guardado publicaciones públicas.")
+        SavedPostsStatus.SIGNED_OUT -> SocialInfoCard("Inicia sesión para ver tus guardados.")
+        SavedPostsStatus.READY -> LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            state.message?.let { message -> item("saved_message") { SocialInfoCard(message) } }
+            postActionMessage?.let { message -> item("saved_post_action_message") { SocialInfoCard(message) } }
+            items(state.items, key = { it.postId }) { item ->
+                if (item.post == null) {
+                    Card(modifier = Modifier.fillMaxWidth().testTag("saved_missing_${item.postId}")) {
+                        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Publicación ya no disponible", Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = { onRemove(item.postId) }, modifier = Modifier.testTag("saved_remove_${item.postId}")) { Text("Quitar") }
+                        }
+                    }
+                } else {
+                    val post = item.post
+                    PublicPostCard(
+                        post = post,
+                        isOwnPost = post.authorId == currentUid,
+                        isDeleting = post.id in deletingPostIds,
+                        likeState = postLikeStates[post.id],
+                        saveState = postSaveStates[post.id],
+                        onLoadSave = { onLoadSave(post.id) },
+                        onToggleSave = { onToggleSave(post.id) },
+                        accountKey = currentUid,
+                        currentUid = currentUid,
+                        onLoadLike = { onLoadLike(post.id) },
+                        onToggleLike = { onToggleLike(post.id) },
+                        onDelete = { onDelete(post.id) },
+                        onReportPost = { onReportPost(post.id) },
+                        commentActions = null
+                    )
+                }
+            }
+            if (state.hasMore) item("saved_load_more") {
+                TextButton(onClick = onLoadMore, enabled = !state.isLoadingMore, modifier = Modifier.fillMaxWidth().testTag("saved_load_more")) {
+                    if (state.isLoadingMore) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text(if (state.isLoadingMore) "Cargando…" else "Cargar más")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PublicPostSaveControl(
+    state: PublicPostSaveState?,
+    onLoad: () -> Unit,
+    onToggle: () -> Unit,
+    postId: String
+) {
+    LaunchedEffect(postId, state == null) { if (state == null) onLoad() }
+    val busy = state == null || state.isSaving || state.status == PublicPostSaveStatus.LOADING
+    val saved = state?.isSaved == true
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        OutlinedButton(
+            onClick = onToggle,
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth().testTag("public_post_save_$postId").semantics { contentDescription = if (saved) "Quitar de guardados" else "Guardar publicación" }
+        ) {
+            if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            Text(if (state?.isSaving == true) "Guardando…" else if (saved) "Quitar de guardados" else "Guardar")
+        }
+        state?.takeIf { it.status == PublicPostSaveStatus.ERROR }?.let { error ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(error.message ?: "No se pudo comprobar el guardado.", Modifier.weight(1f), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = onLoad) { Text("Reintentar") }
+            }
+        }
+    }
 }
 
 @Composable

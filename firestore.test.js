@@ -2329,6 +2329,16 @@ function validPublicPostTombstonePayload(postId, overrides = {}) {
   return { postId, ...overrides };
 }
 
+function validPrivatePublicPostSavePayload(userId, postId, overrides = {}) {
+  return {
+    schemaVersion: 1,
+    userId,
+    postId,
+    savedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
 function validPublicPostCommentPayload({
   postId,
   parentCommentId = "",
@@ -2813,6 +2823,60 @@ test("Public post likes are exact, owner-only markers bound to a valid live pare
       .collection("likes").doc(ALICE_UID).get();
     assert.equal(orphan.exists, true);
   });
+});
+
+test("Private public-post saves are owner-only, exact, bounded, and cleanable after deletion", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  const saves = aliceDb.collection("private_saves").doc(ALICE_UID).collection("public_posts");
+  const saveRef = saves.doc(PUBLIC_POST_ID);
+  const otherPostId = "public_post_" + "1".repeat(32);
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("public_posts").doc(PUBLIC_POST_ID).set(validPublicPostPayload(ALICE_UID, "Alice"));
+    await db.collection("public_posts").doc(otherPostId).set(validPublicPostPayload(BOB_UID, "Bob"));
+    await db.collection("public_posts").doc(MALFORMED_PUBLIC_POST_ID).set(
+      validPublicPostPayload(ALICE_UID, "Alice", { extraPrivateField: "secret" })
+    );
+  });
+
+  assert.equal((await assertSucceeds(saveRef.get())).exists, false);
+  await assertFails(anonymousDb.collection("private_saves").doc(ALICE_UID).collection("public_posts").doc(PUBLIC_POST_ID).get());
+  await assertFails(bobDb.collection("private_saves").doc(ALICE_UID).collection("public_posts").doc(PUBLIC_POST_ID).get());
+  await assertSucceeds(saveRef.set(validPrivatePublicPostSavePayload(ALICE_UID, PUBLIC_POST_ID)));
+  const saved = await assertSucceeds(saveRef.get());
+  assert.equal(saved.data().schemaVersion, 1);
+  assert.equal(saved.data().userId, ALICE_UID);
+  assert.equal(saved.data().postId, PUBLIC_POST_ID);
+  assert.equal(typeof saved.data().savedAt.toMillis, "function");
+  await assertFails(saveRef.update({ savedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertFails(saveRef.set({ ...validPrivatePublicPostSavePayload(ALICE_UID, PUBLIC_POST_ID), extra: true }));
+  await assertFails(bobDb.collection("private_saves").doc(ALICE_UID).collection("public_posts").doc(PUBLIC_POST_ID)
+    .set(validPrivatePublicPostSavePayload(BOB_UID, PUBLIC_POST_ID)));
+  await assertFails(anonymousDb.collection("private_saves").doc(ALICE_UID).collection("public_posts").doc(PUBLIC_POST_ID)
+    .set(validPrivatePublicPostSavePayload(ALICE_UID, PUBLIC_POST_ID)));
+
+  await assertSucceeds(saves.doc(otherPostId).set(validPrivatePublicPostSavePayload(ALICE_UID, otherPostId)));
+  await assertFails(saves.doc(MALFORMED_PUBLIC_POST_ID).set(
+    validPrivatePublicPostSavePayload(ALICE_UID, MALFORMED_PUBLIC_POST_ID)
+  ));
+  await assertFails(saves.limit(22).get());
+  assert.equal((await assertSucceeds(saves.orderBy("savedAt", "desc").limit(21).get())).size, 2);
+  await assertFails(bobDb.collection("private_saves").doc(ALICE_UID).collection("public_posts").get());
+
+  const tombstoneRef = aliceDb.collection("public_post_tombstones").doc(PUBLIC_POST_ID);
+  const deleteBatch = aliceDb.batch();
+  deleteBatch.delete(aliceDb.collection("public_posts").doc(PUBLIC_POST_ID));
+  deleteBatch.set(tombstoneRef, validPublicPostTombstonePayload(PUBLIC_POST_ID));
+  await assertSucceeds(deleteBatch.commit());
+  const orphanedSave = await assertSucceeds(saveRef.get());
+  assert.equal(orphanedSave.data().userId, ALICE_UID);
+  await assertFails(aliceDb.collection("public_posts").doc(PUBLIC_POST_ID).get());
+  await assertSucceeds(saveRef.delete());
+  await assertFails(saveRef.set(validPrivatePublicPostSavePayload(ALICE_UID, PUBLIC_POST_ID)));
+  await assertFails(tombstoneRef.get());
 });
 
 test("Public post comments use public identity, allow one reply depth, and enforce author-only edits", async () => {

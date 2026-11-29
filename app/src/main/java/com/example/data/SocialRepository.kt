@@ -7,12 +7,16 @@ import com.google.firebase.firestore.CollectionReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.catch
@@ -684,6 +688,97 @@ class SocialRepository(
         }
     }
 
+    fun observeSavedPublicPosts(
+        pageSize: Int = SavedPostsPaging.PAGE_SIZE
+    ): Flow<SavedPostsPage> {
+        val userId = requireUserId()
+        requireValidSavedPostsUserId(userId)
+        require(pageSize in 1..SavedPostsPaging.PAGE_SIZE) { "El tamaño de página no es válido" }
+        return savedPublicPostsQuery(userId, pageSize)
+            .snapshots(MetadataChanges.INCLUDE)
+            .map { snapshot -> snapshot.toSavedPublicPostsPage(userId, pageSize) }
+    }
+
+    suspend fun fetchOlderSavedPublicPostsPage(
+        cursor: SavedPostsCursor?,
+        pageSize: Int = SavedPostsPaging.PAGE_SIZE
+    ): Result<SavedPostsPage> {
+        return try {
+            val userId = requireValidSavedPostsUserId(requireUserId())
+            require(pageSize in 1..SavedPostsPaging.PAGE_SIZE) { "El tamaño de página no es válido" }
+            require(cursor == null || (
+                cursor.userId == userId &&
+                    cursor.pageSize == pageSize &&
+                    cursor.lastDocument.reference.parent.path == savedPublicPostsCollectionPath(userId)
+                )
+            ) { "El cursor ya no corresponde a la sesión activa" }
+            val query = savedPublicPostsQuery(userId, pageSize)
+            val pageQuery = cursor?.let { query.startAfter(it.lastDocument) } ?: query
+            val snapshot = pageQuery.get(Source.SERVER).await()
+            check(!snapshot.metadata.hasPendingWrites() && !snapshot.metadata.isFromCache) {
+                "La página no tiene una frontera de servidor estable; vuelve a intentarlo"
+            }
+            Result.success(snapshot.toSavedPublicPostsPage(userId, pageSize))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, PRIVATE_SAVES_COLLECTION)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getOwnPublicPostSaved(postId: String): Result<Boolean> {
+        return try {
+            val cleanPostId = requireValidPublicPostDocumentId(postId)
+            val userId = requireValidSavedPostsUserId(requireUserId())
+            val snapshot = savedPublicPostsCollection(userId).document(cleanPostId)
+                .get(Source.SERVER)
+                .await()
+            if (!snapshot.exists()) {
+                Result.success(false)
+            } else {
+                snapshot.toValidSavedPublicPost(userId, cleanPostId)
+                Result.success(true)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, PRIVATE_SAVES_COLLECTION)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setOwnPublicPostSaved(postId: String, saved: Boolean): Result<Unit> {
+        return try {
+            val cleanPostId = requireValidPublicPostDocumentId(postId)
+            val userId = requireValidSavedPostsUserId(requireUserId())
+            val saveRef = savedPublicPostsCollection(userId).document(cleanPostId)
+            val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
+            db.runTransaction { transaction ->
+                val savedSnapshot = transaction.get(saveRef)
+                if (savedSnapshot.exists()) {
+                    savedSnapshot.toValidSavedPublicPost(userId, cleanPostId)
+                }
+                if (saved) {
+                    if (!savedSnapshot.exists()) {
+                        val postSnapshot = transaction.get(postRef)
+                        postSnapshot.toValidPublicPost(cleanPostId)
+                        transaction.set(saveRef, PublicSavedPost.toCreateMap(userId, cleanPostId))
+                    }
+                } else if (savedSnapshot.exists()) {
+                    // Deleting a stale reference is intentionally allowed even when its post is gone.
+                    transaction.delete(saveRef)
+                }
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, PRIVATE_SAVES_COLLECTION)
+            Result.failure(e)
+        }
+    }
+
     fun observePublicPostComments(
         postId: String,
         parentCommentId: String = "",
@@ -1277,6 +1372,70 @@ class SocialRepository(
         )
     }
 
+    private fun savedPublicPostsQuery(userId: String, pageSize: Int): Query {
+        require(pageSize in 1..SavedPostsPaging.PAGE_SIZE) { "El tamaño de página no es válido" }
+        return savedPublicPostsCollection(userId)
+            .whereEqualTo("schemaVersion", PublicSavedPost.CURRENT_SCHEMA_VERSION)
+            .whereEqualTo("userId", userId)
+            .orderBy("savedAt", Query.Direction.DESCENDING)
+            .limit((pageSize + 1).toLong())
+    }
+
+    private fun savedPublicPostsCollection(userId: String): CollectionReference =
+        db.collection(PRIVATE_SAVES_COLLECTION)
+            .document(userId)
+            .collection(PRIVATE_SAVED_PUBLIC_POSTS_SUBCOLLECTION)
+
+    private fun savedPublicPostsCollectionPath(userId: String): String =
+        "$PRIVATE_SAVES_COLLECTION/$userId/$PRIVATE_SAVED_PUBLIC_POSTS_SUBCOLLECTION"
+
+    private suspend fun QuerySnapshot.toSavedPublicPostsPage(
+        userId: String,
+        pageSize: Int
+    ): SavedPostsPage {
+        val visibleDocuments = documents.take(pageSize)
+        val stableServerBoundary = !metadata.hasPendingWrites() && !metadata.isFromCache
+        val items = coroutineScope {
+            visibleDocuments.map { savedDocument ->
+                async { savedDocument.toSavedPublicPostItem(userId) }
+            }.awaitAll()
+        }
+        val hasMore = stableServerBoundary && documents.size > pageSize
+        val nextCursor = visibleDocuments.lastOrNull()
+            ?.takeIf { hasMore }
+            ?.let { lastDocument -> SavedPostsCursor(userId, pageSize, lastDocument) }
+        return SavedPostsPage(
+            items = items,
+            nextCursor = nextCursor,
+            hasMore = hasMore
+        )
+    }
+
+    private suspend fun DocumentSnapshot.toSavedPublicPostItem(userId: String): SavedPostItem {
+        val savedPost = toValidSavedPublicPost(userId, id)
+        val postSnapshot = try {
+            db.collection(PUBLIC_POSTS_COLLECTION)
+                .document(savedPost.postId)
+                .get(Source.SERVER)
+                .await()
+        } catch (e: FirebaseFirestoreException) {
+            // The public post's get rule intentionally rejects deleted or malformed posts.
+            // A denied get is represented as an unavailable saved item only while the same
+            // authenticated account is still active; other failures remain visible.
+            if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+                FirebaseAuth.getInstance().currentUser?.uid == userId
+            ) {
+                return SavedPostItem(postId = savedPost.postId)
+            }
+            throw e
+        }
+        check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
+            "La cuenta autenticada cambió; vuelve a cargar tus guardados"
+        }
+        if (!postSnapshot.exists()) return SavedPostItem(postId = savedPost.postId)
+        return SavedPostItem(postId = savedPost.postId, post = postSnapshot.toValidPublicPost(savedPost.postId))
+    }
+
     private fun DocumentSnapshot.toValidPublicPost(postId: String): PublicPost {
         require(data?.keys == PUBLIC_POST_FIELDS) { "La publicación pública contiene campos no válidos" }
         val post = toObject(PublicPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -1313,8 +1472,24 @@ class SocialRepository(
         return comment
     }
 
+    private fun DocumentSnapshot.toValidSavedPublicPost(userId: String, postId: String): PublicSavedPost {
+        require(data?.keys == PRIVATE_SAVED_PUBLIC_POST_FIELDS) {
+            "El guardado privado contiene campos no válidos"
+        }
+        val savedPost = toObject(
+            PublicSavedPost::class.java,
+            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+        ) ?: error("El guardado privado no es válido")
+        require(savedPost.belongsTo(userId, postId)) { "El guardado no corresponde a la cuenta activa" }
+        return savedPost
+    }
+
     private fun requireValidPublicPostDocumentId(value: String): String = value.trim().also {
         require(it.matches(Regex("^public_post_[a-f0-9]{32}$"))) { "La publicación pública no es válida" }
+    }
+
+    private fun requireValidSavedPostsUserId(value: String): String = value.trim().also {
+        require(it.matches(Regex("^[a-zA-Z0-9_-]{1,128}$"))) { "La cuenta autenticada no es válida" }
     }
 
     private fun requireValidPublicPostParentId(value: String): String = value.trim().also {
@@ -2204,6 +2379,8 @@ class SocialRepository(
         const val PUBLIC_POSTS_COLLECTION = "public_posts"
         const val PUBLIC_POST_TOMBSTONES_COLLECTION = "public_post_tombstones"
         const val PUBLIC_POST_LIKES_SUBCOLLECTION = "likes"
+        const val PRIVATE_SAVES_COLLECTION = "private_saves"
+        const val PRIVATE_SAVED_PUBLIC_POSTS_SUBCOLLECTION = "public_posts"
         const val PUBLIC_FEED_INDEXES_COLLECTION = "public_feed_indexes"
         const val PUBLIC_PROFILE_SEARCH_LIMIT = 20
         const val PUBLIC_FEED_PAGE_SIZE = 20
@@ -2219,6 +2396,9 @@ class SocialRepository(
         private val PUBLIC_POST_FIELDS = setOf(
             "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "text", "visibility",
             "createdAt", "updatedAt"
+        )
+        private val PRIVATE_SAVED_PUBLIC_POST_FIELDS = setOf(
+            "schemaVersion", "userId", "postId", "savedAt"
         )
     }
 }

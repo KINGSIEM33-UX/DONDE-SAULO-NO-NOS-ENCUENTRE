@@ -41,6 +41,10 @@ import com.example.data.OutingStory
 import com.example.data.FollowingEntry
 import com.example.data.PublicFeedState
 import com.example.data.PublicFeedStatus
+import com.example.data.SavedPostsPaging
+import com.example.data.SavedPostsState
+import com.example.data.SavedPostsStatus
+import com.example.data.mergeLiveSavedPostsPage
 import com.example.data.PublicPost
 import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentCursor
@@ -115,6 +119,15 @@ enum class AppWorld {
 
 enum class PublicPostLikeStatus { LOADING, READY, ERROR }
 
+enum class PublicPostSaveStatus { LOADING, READY, ERROR }
+
+data class PublicPostSaveState(
+    val status: PublicPostSaveStatus = PublicPostSaveStatus.LOADING,
+    val isSaved: Boolean = false,
+    val isSaving: Boolean = false,
+    val message: String? = null
+)
+
 data class PublicPostLikeState(
     val status: PublicPostLikeStatus = PublicPostLikeStatus.LOADING,
     val isLiked: Boolean = false,
@@ -167,6 +180,8 @@ class MainViewModel(
     val followingEntries = MutableStateFlow<List<FollowingEntry>>(emptyList())
     val publicFeedState = MutableStateFlow(PublicFeedState())
     val publicPostLikeStates = MutableStateFlow<Map<String, PublicPostLikeState>>(emptyMap())
+    val publicPostSaveStates = MutableStateFlow<Map<String, PublicPostSaveState>>(emptyMap())
+    val savedPostsState = MutableStateFlow(SavedPostsState())
     val publicPostCommentsStates = MutableStateFlow<Map<String, PublicPostCommentsState>>(emptyMap())
     val publicContentReportState = MutableStateFlow(PublicContentReportState())
     val publicProfileSearchState = MutableStateFlow(PublicProfileSearchState())
@@ -195,6 +210,13 @@ class MainViewModel(
     private val publicSocialActionJobs = mutableSetOf<Job>()
     private val publicPostLikeJobs = mutableMapOf<String, Job>()
     private var publicPostLikeSessionGeneration = 0L
+    private val publicPostSaveJobs = mutableMapOf<String, Job>()
+    private var publicPostSaveSessionGeneration = 0L
+    private var savedPostsObserverJob: Job? = null
+    private var savedPostsLoadMoreJob: Job? = null
+    private var savedPostsObservedScope: String? = null
+    private var savedPostsRecentPageIds: List<String> = emptyList()
+    private var savedPostsHasLoadedOlderPage = false
     private var publicPostCommentsObserverJob: Job? = null
     private var publicPostCommentsLoadMoreJob: Job? = null
     private val publicPostCommentsMutationJobs = mutableSetOf<Job>()
@@ -1447,6 +1469,8 @@ class MainViewModel(
         stopPublicPostComments(clearState = true)
         clearPublicContentReportState()
         clearPublicPostLikeStates()
+        clearPublicPostSaveStates()
+        stopSavedPostsObserver()
         resetGroupOutingRsvpObserver()
         profileJob?.cancel()
         groupJob?.cancel()
@@ -1547,10 +1571,14 @@ class MainViewModel(
         postId: String,
         sessionGeneration: Long
     ): Boolean {
+        val isInFeed = publicFeedState.value.posts.any { it.id == postId && it.isValidPublicPost() }
+        val isInSavedPosts = savedPostsState.value.items.any { item ->
+            item.postId == postId && item.post?.isValidPublicPost() == true
+        }
         return currentUserId.value == uid &&
             socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
             publicPostLikeSessionGeneration == sessionGeneration &&
-            publicFeedState.value.posts.any { it.id == postId && it.isValidPublicPost() } &&
+            (isInFeed || isInSavedPosts) &&
             postId !in publicFeedState.value.deletingPostIds
     }
 
@@ -1572,6 +1600,7 @@ class MainViewModel(
                     }
                 }
         }
+        startSavedPostsObserver(uid)
         followingJob = viewModelScope.launch {
             flow { emitAll(repo.observeFollowing(uid)) }
                 .catch { error ->
@@ -1601,6 +1630,7 @@ class MainViewModel(
         val authors = (followedIds + uid).distinct()
         if (publicFeedObservedAuthors != authors) {
             clearPublicPostLikeStates()
+            clearPublicPostSaveStates()
             publicFeedObservedAuthors = authors
         }
         publicFeedState.value = publicFeedState.value.copy(
@@ -1625,8 +1655,17 @@ class MainViewModel(
                     if (currentUserId.value == uid) {
                         val validPosts = posts.filter { it.isValidPublicPost() }
                         val previous = publicFeedState.value
+                        val removedPostIds = previous.posts.map { it.id }.toSet() - validPosts.map { it.id }.toSet()
+                        if (removedPostIds.isNotEmpty()) {
+                            savedPostsState.value = savedPostsState.value.copy(
+                                items = savedPostsState.value.items.map { item ->
+                                    if (item.postId in removedPostIds) item.copy(post = null) else item
+                                }
+                            )
+                        }
                         if (previous.posts.map { it.id }.toSet() != validPosts.map { it.id }.toSet()) {
                             clearPublicPostLikeStates()
+                            clearPublicPostSaveStates()
                         }
                         publicFeedState.value = previous.copy(
                             status = if (validPosts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
@@ -1816,6 +1855,8 @@ class MainViewModel(
         if (uid == null || repo == null) return
         if (postId in publicFeedState.value.deletingPostIds) return
         if (postId in publicPostCommentsStates.value) stopPublicPostComments(clearState = true)
+        publicPostSaveJobs.remove(postId)?.cancel()
+        publicPostSaveStates.value = publicPostSaveStates.value - postId
         publicFeedState.value = publicFeedState.value.copy(
             deletingPostIds = publicFeedState.value.deletingPostIds + postId,
             actionMessage = null
@@ -1828,6 +1869,13 @@ class MainViewModel(
         }) {
             val result = repo.deletePublicPost(postId, uid)
             if (currentUserId.value == uid) {
+                if (result.isSuccess) {
+                    savedPostsState.value = savedPostsState.value.copy(
+                        items = savedPostsState.value.items.map { item ->
+                            if (item.postId == postId) item.copy(post = null) else item
+                        }
+                    )
+                }
                 publicFeedState.value = publicFeedState.value.copy(
                     deletingPostIds = publicFeedState.value.deletingPostIds - postId,
                     actionMessage = result.fold(
@@ -1947,10 +1995,191 @@ class MainViewModel(
         val uid = currentUserId.value ?: return
         stopPublicPostComments(clearState = true)
         clearPublicPostLikeStates()
+        clearPublicPostSaveStates()
+        stopSavedPostsObserver()
         publicProfileJob?.cancel()
         followingJob?.cancel()
         publicFeedJob?.cancel()
         startPublicSocialObservers(uid)
+    }
+
+    private fun clearPublicPostSaveStates() {
+        publicPostSaveSessionGeneration++
+        publicPostSaveJobs.values.toList().forEach { it.cancel() }
+        publicPostSaveJobs.clear()
+        publicPostSaveStates.value = emptyMap()
+    }
+
+    private fun stopSavedPostsObserver() {
+        savedPostsObserverJob?.cancel()
+        savedPostsObserverJob = null
+        savedPostsLoadMoreJob?.cancel()
+        savedPostsLoadMoreJob = null
+        savedPostsObservedScope = null
+        savedPostsRecentPageIds = emptyList()
+        savedPostsHasLoadedOlderPage = false
+        savedPostsState.value = SavedPostsState()
+    }
+
+    private fun startSavedPostsObserver(uid: String) {
+        val repo = socialRepository ?: return
+        val scope = "saved::$uid"
+        if (savedPostsObservedScope == scope && savedPostsObserverJob?.isActive == true) return
+        stopSavedPostsObserver()
+        savedPostsObservedScope = scope
+        savedPostsState.value = SavedPostsState(status = SavedPostsStatus.LOADING)
+        savedPostsObserverJob = viewModelScope.launch {
+            repo.observeSavedPublicPosts(SavedPostsPaging.PAGE_SIZE)
+                .catch { error ->
+                    if (currentUserId.value == uid && savedPostsObservedScope == scope) {
+                        savedPostsState.value = SavedPostsState(
+                            status = SavedPostsStatus.ERROR,
+                            message = "No se pudieron cargar tus guardados. Vuelve a intentarlo."
+                        )
+                    }
+                }
+                .collect { page ->
+                    if (currentUserId.value != uid || savedPostsObservedScope != scope) return@collect
+                    val merge = mergeLiveSavedPostsPage(
+                        currentState = savedPostsState.value,
+                        page = page,
+                        previousRecentPageIds = savedPostsRecentPageIds,
+                        hasLoadedOlderPage = savedPostsHasLoadedOlderPage,
+                        isLoadMoreInFlight = savedPostsLoadMoreJob?.isActive == true
+                    )
+                    if (merge.pageBoundaryChanged) {
+                        savedPostsLoadMoreJob?.cancel()
+                        savedPostsLoadMoreJob = null
+                        savedPostsHasLoadedOlderPage = false
+                    }
+                    savedPostsRecentPageIds = merge.recentPageIds
+                    savedPostsState.value = merge.state
+                }
+        }
+    }
+
+    fun retrySavedPublicPosts() {
+        val uid = currentUserId.value ?: return
+        stopSavedPostsObserver()
+        startSavedPostsObserver(uid)
+    }
+
+    fun loadMoreSavedPublicPosts() {
+        val uid = currentUserId.value ?: return
+        val repo = socialRepository ?: return
+        val state = savedPostsState.value
+        val cursor = state.cursor ?: return
+        if (state.status != SavedPostsStatus.READY || !state.hasMore || state.isLoadingMore) return
+        val scope = savedPostsObservedScope ?: return
+        if (savedPostsLoadMoreJob?.isActive == true) return
+        savedPostsState.value = state.copy(isLoadingMore = true, message = null)
+        savedPostsLoadMoreJob = viewModelScope.launch {
+            val result = repo.fetchOlderSavedPublicPostsPage(cursor, SavedPostsPaging.PAGE_SIZE)
+            if (currentUserId.value != uid || savedPostsObservedScope != scope || savedPostsState.value.cursor !== cursor) return@launch
+            result.onSuccess { page ->
+                val merged = (savedPostsState.value.items + page.items).distinctBy { it.postId }
+                savedPostsHasLoadedOlderPage = true
+                savedPostsState.value = savedPostsState.value.copy(
+                    status = if (merged.isEmpty()) SavedPostsStatus.EMPTY else SavedPostsStatus.READY,
+                    items = merged,
+                    cursor = page.nextCursor,
+                    hasMore = page.hasMore,
+                    isLoadingMore = false
+                )
+            }.onFailure {
+                savedPostsState.value = savedPostsState.value.copy(isLoadingMore = false, message = "No se pudieron cargar más guardados.")
+            }
+            savedPostsLoadMoreJob = null
+        }
+    }
+
+    fun removeSavedPublicPost(postId: String) {
+        val uid = currentUserId.value ?: return
+        val repo = socialRepository ?: return
+        val scope = savedPostsObservedScope ?: return
+        viewModelScope.launch {
+            val result = repo.setOwnPublicPostSaved(postId, false)
+            if (currentUserId.value != uid || savedPostsObservedScope != scope) return@launch
+            result.onSuccess {
+                val remaining = savedPostsState.value.items.filterNot { it.postId == postId }
+                publicPostSaveStates.value[postId]?.let { saveState ->
+                    publicPostSaveStates.value = publicPostSaveStates.value +
+                        (postId to saveState.copy(status = PublicPostSaveStatus.READY, isSaved = false, isSaving = false, message = null))
+                }
+                savedPostsState.value = savedPostsState.value.copy(
+                    status = if (remaining.isEmpty()) SavedPostsStatus.EMPTY else SavedPostsStatus.READY,
+                    items = remaining,
+                    message = null
+                )
+            }.onFailure {
+                savedPostsState.value = savedPostsState.value.copy(message = "No se pudo quitar este guardado.")
+            }
+        }
+    }
+
+    fun loadPublicPostSaved(postId: String) {
+        val uid = currentUserId.value ?: return
+        val repo = socialRepository ?: return
+        val generation = publicPostSaveSessionGeneration
+        if (!isCurrentPublicPostLikeScope(uid, postId, publicPostLikeSessionGeneration)) return
+        val existing = publicPostSaveStates.value[postId]
+        if (existing?.status == PublicPostSaveStatus.READY || existing?.isSaving == true) return
+        if (publicPostSaveJobs[postId]?.isActive == true) return
+        publicPostSaveStates.value = publicPostSaveStates.value + (
+            postId to PublicPostSaveState(isSaved = existing?.isSaved ?: false)
+        )
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repo.getOwnPublicPostSaved(postId)
+                if (currentUserId.value != uid || generation != publicPostSaveSessionGeneration ||
+                    !isCurrentPublicPostLikeScope(uid, postId, publicPostLikeSessionGeneration)
+                ) return@launch
+                publicPostSaveStates.value = publicPostSaveStates.value + (postId to result.fold(
+                    { saved -> PublicPostSaveState(PublicPostSaveStatus.READY, isSaved = saved) },
+                    { PublicPostSaveState(PublicPostSaveStatus.ERROR, isSaved = existing?.isSaved ?: false, message = "No se pudo comprobar el guardado.") }
+                ))
+            } finally {
+                if (publicPostSaveJobs[postId] === coroutineContext[Job]) publicPostSaveJobs.remove(postId)
+            }
+        }
+        publicPostSaveJobs[postId] = job
+        job.start()
+    }
+
+    fun togglePublicPostSaved(postId: String) {
+        val current = publicPostSaveStates.value[postId] ?: return
+        if (current.status == PublicPostSaveStatus.ERROR) {
+            loadPublicPostSaved(postId)
+            return
+        }
+        setPublicPostSaved(postId, !current.isSaved)
+    }
+
+    fun setPublicPostSaved(postId: String, saved: Boolean) {
+        val uid = currentUserId.value ?: return
+        val repo = socialRepository ?: return
+        val current = publicPostSaveStates.value[postId] ?: return
+        if (!isCurrentPublicPostLikeScope(uid, postId, publicPostLikeSessionGeneration)) return
+        if (current.isSaving || current.status != PublicPostSaveStatus.READY) return
+        if (publicPostSaveJobs[postId]?.isActive == true) return
+        val generation = publicPostSaveSessionGeneration
+        publicPostSaveStates.value = publicPostSaveStates.value + (postId to current.copy(isSaving = true, message = null))
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repo.setOwnPublicPostSaved(postId, saved)
+                if (currentUserId.value != uid || generation != publicPostSaveSessionGeneration ||
+                    !isCurrentPublicPostLikeScope(uid, postId, publicPostLikeSessionGeneration)
+                ) return@launch
+                publicPostSaveStates.value = publicPostSaveStates.value + (postId to result.fold(
+                    { PublicPostSaveState(PublicPostSaveStatus.READY, isSaved = saved) },
+                    { PublicPostSaveState(PublicPostSaveStatus.ERROR, isSaved = current.isSaved, message = "No se pudo actualizar el guardado.") }
+                ))
+            } finally {
+                if (publicPostSaveJobs[postId] === coroutineContext[Job]) publicPostSaveJobs.remove(postId)
+            }
+        }
+        publicPostSaveJobs[postId] = job
+        job.start()
     }
 
     fun loadPublicPostLike(postId: String) {
