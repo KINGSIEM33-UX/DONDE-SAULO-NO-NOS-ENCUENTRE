@@ -763,7 +763,7 @@ service cloud.firestore {
              data.keys().hasOnly(['authorId', 'postIds', 'updatedAt']) &&
              isValidId(authorId) && data.authorId == authorId &&
              isValidPublicPostIdList(data.postIds) &&
-             data.updatedAt is timestamp && data.updatedAt <= request.time;
+             data.updatedAt is timestamp;
     }
 
     function isValidFollowingEntry(data, followerId, followedId) {
@@ -780,6 +780,7 @@ service cloud.firestore {
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
+    // Reads validate stored shape; create/edit rules below bind write timestamps to request.time.
     function isValidPublicPost(data, postId) {
       return data.keys().hasAll([
                'schemaVersion', 'authorId', 'authorName', 'authorAvatarUrl', 'text', 'visibility',
@@ -796,7 +797,7 @@ service cloud.firestore {
              data.text is string && data.text.matches('(?s).*\\S.*') &&
              data.text.size() >= 1 && data.text.size() <= 2000 &&
              data.visibility == 'PUBLIC' &&
-             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.createdAt is timestamp &&
              data.updatedAt is timestamp;
     }
 
@@ -1123,6 +1124,7 @@ service cloud.firestore {
 
     match /public_feed_indexes/{authorId} {
       // Indexes expose only public post IDs. Every post is fetched separately through its strict get rule.
+      // Do not compare updatedAt to request.time on reads: a live listener's request time predates later writes.
       allow get: if isSignedIn() && isValidId(authorId) &&
                     (exists(/databases/$(database)/documents/public_feed_indexes/$(authorId))
                       ? isValidPublicFeedIndex(existing(), authorId)

@@ -468,6 +468,18 @@ data class PublicProfileSearchState(
     val busyUserIds: Set<String> = emptySet()
 )
 
+enum class PublicProfileDetailStatus { CLOSED, LOADING, READY, EMPTY, ERROR }
+
+data class PublicProfileDetailState(
+    val targetUserId: String? = null,
+    val status: PublicProfileDetailStatus = PublicProfileDetailStatus.CLOSED,
+    val profile: PublicProfile? = null,
+    val posts: List<PublicPost> = emptyList(),
+    val notice: String? = null,
+    val message: String? = null,
+    val actionMessage: String? = null
+)
+
 private fun isValidSocialId(value: String): Boolean =
     value.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$"))
 

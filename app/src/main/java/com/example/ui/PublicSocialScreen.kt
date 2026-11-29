@@ -1,5 +1,6 @@
 package com.example.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DynamicFeed
 import androidx.compose.material.icons.filled.Edit
@@ -38,6 +40,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,6 +73,7 @@ import com.example.data.PublicPostCommentsStatus
 import com.example.data.PublicPostEditState
 import com.example.data.SavedPostsStatus
 import com.example.data.PublicProfile
+import com.example.data.PublicProfileDetailStatus
 import java.text.DateFormat
 
 private enum class PublicSocialMode { FOLLOWING, DISCOVER, SAVED }
@@ -112,15 +116,31 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
     val contentReport by viewModel.publicContentReportState.collectAsStateWithLifecycle()
     val postEdit by viewModel.publicPostEditState.collectAsStateWithLifecycle()
     val search by viewModel.publicProfileSearchState.collectAsStateWithLifecycle()
+    val profileDetail by viewModel.publicProfileDetailState.collectAsStateWithLifecycle()
     val profileMessage by viewModel.publicProfileActionMessage.collectAsStateWithLifecycle()
     val activeUid = uid
     val followingIds = remember(following) { following.map { it.followedId }.toSet() }
 
     var mode by remember { mutableStateOf(PublicSocialMode.FOLLOWING) }
     var draft by remember(uid) { mutableStateOf("") }
+    var selectedProfileUserId by remember(uid) { mutableStateOf<String?>(null) }
+
+    BackHandler(enabled = selectedProfileUserId != null) {
+        selectedProfileUserId = null
+    }
 
     LaunchedEffect(feed.publishSuccessToken) {
         if (feed.publishSuccessToken > 0L) draft = ""
+    }
+    LaunchedEffect(uid, selectedProfileUserId) {
+        if (uid != null && selectedProfileUserId != null) {
+            selectedProfileUserId?.let(viewModel::openPublicProfileDetail)
+        } else {
+            viewModel.closePublicProfileDetail()
+        }
+    }
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.closePublicProfileDetail() }
     }
 
     Column(
@@ -132,22 +152,41 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Icon(Icons.Default.DynamicFeed, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Column(Modifier.weight(1f)) {
-                Text("Adora Social", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text("Publicaciones separadas de tu grupo privado", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            IconButton(
-                onClick = {
-                    if (mode == PublicSocialMode.SAVED) viewModel.retrySavedPublicPosts()
-                    else viewModel.retryPublicSocial()
-                },
-                enabled = uid != null
-            ) {
-                Icon(Icons.Default.Refresh, contentDescription = "Actualizar")
+            if (selectedProfileUserId != null) {
+                IconButton(
+                    onClick = { selectedProfileUserId = null },
+                    modifier = Modifier.testTag("public_profile_back")
+                ) {
+                    Icon(Icons.Default.ArrowBack, contentDescription = "Volver a publicaciones")
+                }
+                Column(Modifier.weight(1f)) {
+                    val visibleName = profileDetail.profile?.username
+                        ?: profileDetail.posts.firstOrNull()?.authorName
+                    Text(visibleName?.let { "@$it" } ?: "Perfil público", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text("Publicaciones recientes", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                IconButton(onClick = viewModel::retryPublicProfileDetail, enabled = uid != null) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Actualizar perfil")
+                }
+            } else {
+                Icon(Icons.Default.DynamicFeed, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f)) {
+                    Text("Adora Social", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Text("Publicaciones separadas de tu grupo privado", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                IconButton(
+                    onClick = {
+                        if (mode == PublicSocialMode.SAVED) viewModel.retrySavedPublicPosts()
+                        else viewModel.retryPublicSocial()
+                    },
+                    enabled = uid != null
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Actualizar")
+                }
             }
         }
 
+        if (selectedProfileUserId == null) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -180,9 +219,72 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                 }
             }
         }
+        }
 
         if (uid == null) {
             SocialInfoCard("Inicia sesión desde Inicio para ver publicaciones y descubrir perfiles públicos.")
+        } else if (selectedProfileUserId != null) {
+            when (profileDetail.status) {
+                PublicProfileDetailStatus.CLOSED,
+                PublicProfileDetailStatus.LOADING -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+                PublicProfileDetailStatus.READY,
+                PublicProfileDetailStatus.EMPTY,
+                PublicProfileDetailStatus.ERROR -> LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    item("public_profile_detail_header") {
+                        PublicProfileDetailHeader(
+                            profile = profileDetail.profile,
+                            fallbackPost = profileDetail.posts.firstOrNull(),
+                            isOwnProfile = profileDetail.profile?.userId == activeUid ||
+                                (profileDetail.profile == null && selectedProfileUserId == activeUid),
+                            isFollowing = profileDetail.profile?.userId?.let { it in followingIds } == true,
+                            isBusy = profileDetail.profile?.userId?.let { it in search.busyUserIds } == true,
+                            notice = profileDetail.notice,
+                            actionMessage = profileDetail.actionMessage,
+                            onFollowChanged = viewModel::setFollowing
+                        )
+                    }
+                    if (profileDetail.status == PublicProfileDetailStatus.ERROR) {
+                        item("public_profile_detail_error") {
+                            RetrySocialMessage(
+                                profileDetail.message ?: "No se pudo cargar este perfil público.",
+                                viewModel::retryPublicProfileDetail
+                            )
+                        }
+                    }
+                    if (profileDetail.status == PublicProfileDetailStatus.EMPTY) {
+                        item("public_profile_detail_empty") {
+                            SocialInfoCard("No hay publicaciones públicas recientes que mostrar.")
+                        }
+                    }
+                    items(profileDetail.posts, key = { it.id }) { post ->
+                        PublicPostCard(
+                            post = post,
+                            isOwnPost = post.authorId == activeUid,
+                            isDeleting = post.id in feed.deletingPostIds,
+                            likeState = postLikeStates[post.id],
+                            saveState = postSaveStates[post.id],
+                            onLoadSave = { viewModel.loadPublicPostSaved(post.id) },
+                            onToggleSave = { viewModel.togglePublicPostSaved(post.id) },
+                            commentsState = postCommentStates[post.id],
+                            currentUid = activeUid,
+                            canComment = activeUid?.let { ownProfile?.belongsTo(it) } == true,
+                            accountKey = activeUid,
+                            onLoadLike = { viewModel.loadPublicPostLike(post.id) },
+                            onToggleLike = { viewModel.togglePublicPostLike(post.id) },
+                            onDelete = { viewModel.deletePublicPost(post.id) },
+                            onEdit = { viewModel.beginEditPublicPost(post) },
+                            onReportPost = {
+                                viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
+                            },
+                            commentActions = publicPostCommentActions(viewModel, post.id),
+                            onOpenProfile = { selectedProfileUserId = it }
+                        )
+                    }
+                }
+            }
         } else if (mode == PublicSocialMode.SAVED) {
             SavedPostsList(
                 state = savedPosts,
@@ -205,7 +307,8 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                 postCommentStates = postCommentStates,
                 canComment = activeUid?.let { ownProfile?.belongsTo(it) } == true,
                 commentActionsForPost = { postId -> publicPostCommentActions(viewModel, postId) },
-                onEdit = { viewModel.beginEditPublicPost(it) }
+                onEdit = { viewModel.beginEditPublicPost(it) },
+                onOpenProfile = { selectedProfileUserId = it }
             )
         } else if (mode == PublicSocialMode.DISCOVER) {
             DiscoverProfiles(
@@ -216,7 +319,8 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                 isSearching = search.isSearching,
                 message = search.message,
                 onQueryChanged = viewModel::searchPublicProfiles,
-                onFollowChanged = viewModel::setFollowing
+                onFollowChanged = viewModel::setFollowing,
+                onOpenProfile = { selectedProfileUserId = it }
             )
         } else {
             if (ownProfile == null) {
@@ -288,7 +392,8 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                             onReportPost = {
                                 viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
                             },
-                            commentActions = publicPostCommentActions(viewModel, post.id)
+                            commentActions = publicPostCommentActions(viewModel, post.id),
+                            onOpenProfile = { selectedProfileUserId = it }
                         )
                     }
                 }
@@ -319,7 +424,8 @@ private fun ColumnScope.DiscoverProfiles(
     isSearching: Boolean,
     message: String?,
     onQueryChanged: (String) -> Unit,
-    onFollowChanged: (PublicProfile, Boolean) -> Unit
+    onFollowChanged: (PublicProfile, Boolean) -> Unit,
+    onOpenProfile: (String) -> Unit
 ) {
     OutlinedTextField(
         value = query,
@@ -345,7 +451,8 @@ private fun ColumnScope.DiscoverProfiles(
                     profile = profile,
                     isFollowing = profile.userId in followingIds,
                     isBusy = profile.userId in busyUserIds,
-                    onFollowChanged = { onFollowChanged(profile, profile.userId !in followingIds) }
+                    onFollowChanged = { onFollowChanged(profile, profile.userId !in followingIds) },
+                    onOpenProfile = { onOpenProfile(profile.userId) }
                 )
             }
         }
@@ -355,11 +462,12 @@ private fun ColumnScope.DiscoverProfiles(
 }
 
 @Composable
-private fun PublicProfileCard(
+internal fun PublicProfileCard(
     profile: PublicProfile,
     isFollowing: Boolean,
     isBusy: Boolean,
-    onFollowChanged: () -> Unit
+    onFollowChanged: () -> Unit,
+    onOpenProfile: (() -> Unit)? = null
 ) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
         Row(
@@ -367,8 +475,19 @@ private fun PublicProfileCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            PublicAvatar(profile.username, profile.avatarUrl)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            PublicAvatar(
+                profile.username,
+                profile.avatarUrl,
+                modifier = Modifier.clickable(enabled = onOpenProfile != null) { onOpenProfile?.invoke() }
+            )
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clickable(enabled = onOpenProfile != null) { onOpenProfile?.invoke() }
+                    .testTag("public_profile_open_${profile.userId}")
+                    .semantics { contentDescription = "Abrir perfil de @${profile.username}" },
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
                 Text("@${profile.username}", fontWeight = FontWeight.SemiBold)
                 if (profile.bio.isNotBlank()) Text(profile.bio, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -382,6 +501,52 @@ private fun PublicProfileCard(
                 if (isBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 else Text(if (isFollowing) "Siguiendo" else "Seguir")
             }
+        }
+    }
+}
+
+@Composable
+private fun PublicProfileDetailHeader(
+    profile: PublicProfile?,
+    fallbackPost: PublicPost?,
+    isOwnProfile: Boolean,
+    isFollowing: Boolean,
+    isBusy: Boolean,
+    notice: String?,
+    actionMessage: String?,
+    onFollowChanged: (PublicProfile, Boolean) -> Unit
+) {
+    val name = profile?.username ?: fallbackPost?.authorName ?: "Perfil público"
+    val avatarUrl = profile?.avatarUrl ?: fallbackPost?.authorAvatarUrl.orEmpty()
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+        Column(
+            Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                PublicAvatar(name, avatarUrl)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("@$name", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    profile?.bio?.takeIf { it.isNotBlank() }?.let { bio ->
+                        Text(bio, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            if (profile != null && !isOwnProfile) {
+                Button(
+                    onClick = { onFollowChanged(profile, !isFollowing) },
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth().testTag("public_profile_detail_follow").semantics {
+                        contentDescription = if (isFollowing) "Dejar de seguir a @$name" else "Seguir a @$name"
+                    }
+                ) {
+                    if (isBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Text(if (isFollowing) "Siguiendo" else "Seguir")
+                }
+            }
+            Text("Publicaciones recientes · se muestran hasta 60", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            actionMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }
@@ -404,7 +569,8 @@ internal fun PublicPostCard(
     commentsState: PublicPostCommentsState? = null,
     currentUid: String? = null,
     canComment: Boolean = false,
-    commentActions: PublicPostCommentActions? = null
+    commentActions: PublicPostCommentActions? = null,
+    onOpenProfile: ((String) -> Unit)? = null
 ) {
     // A feed refresh can clear like state while LazyColumn retains this keyed card.
     // Re-run only when state becomes absent, not on loading/ready/error transitions.
@@ -414,8 +580,18 @@ internal fun PublicPostCard(
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                PublicAvatar(post.authorName, post.authorAvatarUrl)
-                Column(Modifier.weight(1f)) {
+                PublicAvatar(
+                    post.authorName,
+                    post.authorAvatarUrl,
+                    modifier = Modifier.clickable(enabled = onOpenProfile != null) { onOpenProfile?.invoke(post.authorId) }
+                )
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .clickable(enabled = onOpenProfile != null) { onOpenProfile?.invoke(post.authorId) }
+                        .testTag("public_post_author_${post.id}")
+                        .semantics { contentDescription = "Abrir perfil de @${post.authorName}" }
+                ) {
                     Text("@${post.authorName}", fontWeight = FontWeight.SemiBold)
                     val date = post.createdAt?.toDate()?.let { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(it) }
                     Text(date ?: "Ahora", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -889,7 +1065,8 @@ internal fun ColumnScope.SavedPostsList(
     postCommentStates: Map<String, PublicPostCommentsState> = emptyMap(),
     canComment: Boolean = false,
     commentActionsForPost: (String) -> PublicPostCommentActions? = { null },
-    onEdit: (PublicPost) -> Unit = {}
+    onEdit: (PublicPost) -> Unit = {},
+    onOpenProfile: (String) -> Unit = {}
 ) {
     when (state.status) {
         SavedPostsStatus.LOADING -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
@@ -928,7 +1105,8 @@ internal fun ColumnScope.SavedPostsList(
                         onReportPost = { onReportPost(post.id) },
                         commentsState = postCommentStates[post.id],
                         canComment = canComment,
-                        commentActions = commentActionsForPost(post.id)
+                        commentActions = commentActionsForPost(post.id),
+                        onOpenProfile = onOpenProfile
                     )
                 }
             }
@@ -1011,9 +1189,9 @@ private fun PublicPostLikeControl(
 }
 
 @Composable
-private fun PublicAvatar(name: String, avatarUrl: String) {
+private fun PublicAvatar(name: String, avatarUrl: String, modifier: Modifier = Modifier) {
     Box(
-        modifier = Modifier.size(42.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
+        modifier = modifier.size(42.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
         contentAlignment = Alignment.Center
     ) {
         if (avatarUrl.startsWith("https://", ignoreCase = true)) {

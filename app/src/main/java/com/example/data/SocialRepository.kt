@@ -17,7 +17,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emptyFlow
@@ -1694,6 +1696,33 @@ class SocialRepository(
         }
     }
 
+    suspend fun getDiscoverablePublicProfile(
+        targetUserId: String,
+        viewerUserId: String = requireUserId()
+    ): Result<PublicProfile?> {
+        val cleanViewerId = requireValidSocialDocumentId(viewerUserId, "La cuenta no es válida")
+        val cleanTargetId = requireValidSocialDocumentId(targetUserId, "El perfil no es válido")
+        return try {
+            check(requireUserId() == cleanViewerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val snapshot = db.collection(PUBLIC_PROFILES_COLLECTION)
+                .document(cleanTargetId)
+                .get(Source.SERVER)
+                .await()
+            check(requireUserId() == cleanViewerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            if (!snapshot.exists()) {
+                check(cleanTargetId == cleanViewerId) { "Este perfil público no está disponible" }
+                Result.success(null)
+            } else {
+                Result.success(snapshot.toValidPublicCommentProfile(cleanTargetId))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "$PUBLIC_PROFILES_COLLECTION/$cleanTargetId")
+            Result.failure(e)
+        }
+    }
+
     fun observeFollowing(userId: String = requireUserId()): Flow<List<FollowingEntry>> {
         val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
         check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
@@ -1762,6 +1791,7 @@ class SocialRepository(
         return PublicFeedIndex.fromStoredFields(id, authorId, values)
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun observePublicFeed(
         authorIds: List<String>,
         pageSize: Int = PUBLIC_FEED_PAGE_SIZE
@@ -1771,9 +1801,18 @@ class SocialRepository(
         val authors = authorIds.map { requireValidSocialDocumentId(it, "El autor no es válido") }.distinct()
         if (authors.isEmpty()) return flowOf(emptyList())
         val indexFlows = authors.map { authorId ->
-            db.collection(PUBLIC_FEED_INDEXES_COLLECTION)
-                .document(authorId)
-                .snapshots()
+            callbackFlow {
+                val registration = db.collection(PUBLIC_FEED_INDEXES_COLLECTION)
+                    .document(authorId)
+                    .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+                        if (error != null) {
+                            close(error)
+                        } else if (snapshot != null && !snapshot.metadata.hasPendingWrites()) {
+                            trySend(snapshot)
+                        }
+                    }
+                awaitClose { registration.remove() }
+            }
                 .map { snapshot ->
                     snapshot.toPublicFeedIndexOrNull(authorId)
                 }

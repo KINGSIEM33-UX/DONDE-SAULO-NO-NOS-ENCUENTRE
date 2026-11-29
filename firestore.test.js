@@ -2728,6 +2728,58 @@ test("Public text posts use an independent public collection with strict author 
   );
 });
 
+test("A live public-feed listener stays authorized when its missing index is created", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const indexRef = aliceDb.collection("public_feed_indexes").doc(ALICE_UID);
+  let resolveMissing;
+  let resolveCreated;
+  let listenerError = null;
+  const missingSnapshotPromise = new Promise((resolve) => { resolveMissing = resolve; });
+  const createdSnapshotPromise = new Promise((resolve) => { resolveCreated = resolve; });
+  const unsubscribe = indexRef.onSnapshot(
+    { includeMetadataChanges: true },
+    (snapshot) => {
+      if (!snapshot.exists && !snapshot.metadata.fromCache) resolveMissing(snapshot);
+      if (snapshot.exists && !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) {
+        resolveCreated(snapshot);
+      }
+    },
+    (error) => {
+      listenerError = error;
+      resolveMissing(null);
+      resolveCreated(null);
+    }
+  );
+  const waitFor = async (promise, description) => {
+    let timeout;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error(description)), 5000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+
+  try {
+    const missingSnapshot = await waitFor(missingSnapshotPromise, "The missing-index snapshot did not arrive");
+    assert.ok(missingSnapshot);
+    assert.equal(missingSnapshot.exists, false);
+
+    await assertSucceeds(indexRef.set(validPublicFeedIndexPayload(ALICE_UID, [PUBLIC_POST_ID])));
+    const createdSnapshot = await waitFor(createdSnapshotPromise, "The created-index snapshot did not arrive");
+    assert.ok(createdSnapshot);
+    assert.equal(listenerError, null);
+    assert.deepEqual(createdSnapshot.get("postIds"), [PUBLIC_POST_ID]);
+    assert.ok(createdSnapshot.get("updatedAt") instanceof firebase.firestore.Timestamp);
+  } finally {
+    unsubscribe();
+  }
+});
+
 test("Public post edits are author-only, text-only, bounded, server-timestamped and preserve feed identity", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();

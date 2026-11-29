@@ -57,6 +57,8 @@ import com.example.data.PublicContentReportState
 import com.example.data.PublicContentReportSubmission
 import com.example.data.PublicContentReportTarget
 import com.example.data.PublicProfile
+import com.example.data.PublicProfileDetailState
+import com.example.data.PublicProfileDetailStatus
 import com.example.data.PublicProfileSearchState
 import com.example.data.mergePublicPostCommentPages
 import com.example.data.RecentChapter
@@ -187,6 +189,7 @@ class MainViewModel(
     val publicPostCommentsStates = MutableStateFlow<Map<String, PublicPostCommentsState>>(emptyMap())
     val publicContentReportState = MutableStateFlow(PublicContentReportState())
     val publicProfileSearchState = MutableStateFlow(PublicProfileSearchState())
+    val publicProfileDetailState = MutableStateFlow(PublicProfileDetailState())
     val groupPostCommentsStates = MutableStateFlow<Map<String, GroupPostCommentsState>>(emptyMap())
     val currentGroupRole = MutableStateFlow<GroupRole?>(null)
     val inviteActionFeedback = MutableStateFlow<String?>(null)
@@ -209,6 +212,8 @@ class MainViewModel(
     private var followingJob: Job? = null
     private var publicFeedJob: Job? = null
     private var publicProfileSearchJob: Job? = null
+    private var publicProfileDetailJob: Job? = null
+    private var publicProfileDetailSessionGeneration = 0L
     private val publicSocialActionJobs = mutableSetOf<Job>()
     private val publicPostLikeJobs = mutableMapOf<String, Job>()
     private var publicPostLikeSessionGeneration = 0L
@@ -1491,6 +1496,7 @@ class MainViewModel(
         followingJob?.cancel()
         publicFeedJob?.cancel()
         publicProfileSearchJob?.cancel()
+        publicProfileDetailJob?.cancel()
         publicSocialActionJobs.toList().forEach { it.cancel() }
         publicSocialActionJobs.clear()
         profileJob = null
@@ -1505,12 +1511,15 @@ class MainViewModel(
         followingJob = null
         publicFeedJob = null
         publicProfileSearchJob = null
+        publicProfileDetailJob = null
+        publicProfileDetailSessionGeneration++
         groupFeedObservedScope = null
         clearGroupFeedPagination()
         groupFeedState.value = GroupFeedState(status = GroupFeedStatus.SIGNED_OUT)
         publicProfile.value = null
         publicProfileActionMessage.value = null
         isUpdatingPublicProfile.value = false
+        publicProfileDetailState.value = PublicProfileDetailState()
         followingEntries.value = emptyList()
         publicFeedState.value = PublicFeedState(status = PublicFeedStatus.SIGNED_OUT)
         publicProfileSearchState.value = PublicProfileSearchState()
@@ -1578,14 +1587,11 @@ class MainViewModel(
         postId: String,
         sessionGeneration: Long
     ): Boolean {
-        val isInFeed = publicFeedState.value.posts.any { it.id == postId && it.isValidPublicPost() }
-        val isInSavedPosts = savedPostsState.value.items.any { item ->
-            item.postId == postId && item.post?.isValidPublicPost() == true
-        }
+        val isAvailable = activePublicPost(postId) != null
         return currentUserId.value == uid &&
             socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
             publicPostLikeSessionGeneration == sessionGeneration &&
-            (isInFeed || isInSavedPosts) &&
+            isAvailable &&
             postId !in publicFeedState.value.deletingPostIds
     }
 
@@ -1783,6 +1789,131 @@ class MainViewModel(
         }
     }
 
+    fun openPublicProfileDetail(targetUserId: String) {
+        val cleanTargetId = targetUserId.trim()
+        val uid = currentUserId.value
+        val repo = socialRepository
+        val previousPosts = publicProfileDetailState.value.posts
+        publicProfileDetailSessionGeneration++
+        val generation = publicProfileDetailSessionGeneration
+        publicProfileDetailJob?.cancel()
+        publicProfileDetailJob = null
+        publicProfileDetailState.value = PublicProfileDetailState(
+            targetUserId = cleanTargetId.takeIf { it.matches(Regex("^[a-zA-Z0-9_-]{1,128}$")) },
+            status = PublicProfileDetailStatus.LOADING
+        )
+        releaseDetachedPublicProfilePosts(previousPosts)
+        invalidateUnavailablePublicPostConversation()
+
+        if (uid == null || repo == null || socialSyncState.value.origin != DataOrigin.CLOUD_REAL) {
+            publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                status = PublicProfileDetailStatus.ERROR,
+                message = "Inicia sesión para ver perfiles públicos."
+            )
+            return
+        }
+        if (!cleanTargetId.matches(Regex("^[a-zA-Z0-9_-]{1,128}$"))) {
+            publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                status = PublicProfileDetailStatus.ERROR,
+                message = "Este perfil público no está disponible."
+            )
+            return
+        }
+
+        val detailJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val profileResult = repo.getDiscoverablePublicProfile(cleanTargetId, uid)
+                if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@launch
+                if (profileResult.isFailure) {
+                    publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                        status = PublicProfileDetailStatus.ERROR,
+                        message = "Este perfil público no está disponible o no se pudo cargar."
+                    )
+                    return@launch
+                }
+                val profile = profileResult.getOrNull()
+                if (profile == null && cleanTargetId != uid) {
+                    publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                        status = PublicProfileDetailStatus.ERROR,
+                        message = "Este perfil público ya no está disponible."
+                    )
+                    return@launch
+                }
+                val notice = if (profile == null) {
+                    "Tu perfil público está desactivado. Las publicaciones anteriores siguen siendo públicas."
+                } else {
+                    null
+                }
+                publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                    profile = profile,
+                    notice = notice
+                )
+
+                repo.observePublicFeed(listOf(cleanTargetId)).collect { posts ->
+                    if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@collect
+                    val validPosts = posts.filter { it.authorId == cleanTargetId && it.isValidPublicPost() }
+                    val current = publicProfileDetailState.value
+                    val detachedPosts = current.posts.filterNot { old -> validPosts.any { it.id == old.id } }
+                    publicProfileDetailState.value = current.copy(
+                        status = if (validPosts.isEmpty()) PublicProfileDetailStatus.EMPTY else PublicProfileDetailStatus.READY,
+                        posts = validPosts,
+                        message = null
+                    )
+                    releaseDetachedPublicProfilePosts(detachedPosts)
+                    invalidateUnavailablePublicPostConversation()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("MainViewModel", "Public profile detail observer error: ${error.message}")
+                if (isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) {
+                    publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                        status = PublicProfileDetailStatus.ERROR,
+                        message = "No se pudieron cargar las publicaciones públicas. Comprueba la conexión y vuelve a intentarlo."
+                    )
+                }
+            } finally {
+                if (publicProfileDetailJob === coroutineContext[Job]) publicProfileDetailJob = null
+            }
+        }
+        publicProfileDetailJob = detailJob
+        detailJob.start()
+    }
+
+    fun retryPublicProfileDetail() {
+        publicProfileDetailState.value.targetUserId?.let(::openPublicProfileDetail)
+    }
+
+    fun closePublicProfileDetail() {
+        val previousPosts = publicProfileDetailState.value.posts
+        publicProfileDetailSessionGeneration++
+        publicProfileDetailJob?.cancel()
+        publicProfileDetailJob = null
+        publicProfileDetailState.value = PublicProfileDetailState()
+        releaseDetachedPublicProfilePosts(previousPosts)
+        invalidateUnavailablePublicPostConversation()
+    }
+
+    private fun isCurrentPublicProfileDetailScope(uid: String, targetUserId: String, generation: Long): Boolean =
+        currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicProfileDetailSessionGeneration == generation &&
+            publicProfileDetailState.value.targetUserId == targetUserId
+
+    private fun releaseDetachedPublicProfilePosts(posts: List<PublicPost>) {
+        posts.forEach { post ->
+            val isInFollowing = publicFeedState.value.posts.any { it.id == post.id && it.isValidPublicPost() }
+            val isInSavedPosts = savedPostsState.value.items.any { item ->
+                item.postId == post.id && item.post?.isValidPublicPost() == true
+            }
+            if (!isInFollowing && !isInSavedPosts) {
+                publicPostLikeJobs.remove(post.id)?.cancel()
+                publicPostLikeStates.value = publicPostLikeStates.value - post.id
+                publicPostSaveJobs.remove(post.id)?.cancel()
+                publicPostSaveStates.value = publicPostSaveStates.value - post.id
+            }
+        }
+    }
+
     fun setFollowing(profile: PublicProfile, shouldFollow: Boolean) {
         val uid = currentUserId.value
         val repo = socialRepository
@@ -1799,21 +1930,32 @@ class MainViewModel(
             busyUserIds = publicProfileSearchState.value.busyUserIds + targetId,
             message = null
         )
+        if (publicProfileDetailState.value.targetUserId == targetId) {
+            publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = null)
+        }
         launchPublicSocialAction(uid, onUnexpectedFailure = {
+            val message = "No se pudo actualizar el seguimiento: ${it.localizedMessage ?: "error inesperado"}"
             publicProfileSearchState.value = publicProfileSearchState.value.copy(
                 busyUserIds = publicProfileSearchState.value.busyUserIds - targetId,
-                message = "No se pudo actualizar el seguimiento: ${it.localizedMessage ?: "error inesperado"}"
+                message = message
             )
+            if (publicProfileDetailState.value.targetUserId == targetId) {
+                publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = message)
+            }
         }) {
             val result = repo.setFollowing(targetId, shouldFollow, uid)
             if (currentUserId.value == uid) {
+                val message = result.fold(
+                    onSuccess = { if (shouldFollow) "Ahora sigues a @${profile.username}." else "Has dejado de seguir a @${profile.username}." },
+                    onFailure = { "No se pudo actualizar el seguimiento: ${it.localizedMessage ?: "perfil no disponible"}" }
+                )
                 publicProfileSearchState.value = publicProfileSearchState.value.copy(
                     busyUserIds = publicProfileSearchState.value.busyUserIds - targetId,
-                    message = result.fold(
-                        onSuccess = { if (shouldFollow) "Ahora sigues a @${profile.username}." else "Has dejado de seguir a @${profile.username}." },
-                        onFailure = { "No se pudo actualizar el seguimiento: ${it.localizedMessage ?: "perfil no disponible"}" }
-                    )
+                    message = message
                 )
+                if (publicProfileDetailState.value.targetUserId == targetId) {
+                    publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = message)
+                }
             }
         }
     }
@@ -1927,6 +2069,9 @@ class MainViewModel(
                                 if (item.postId == postId && item.post != null) item.copy(post = updatedPost) else item
                             }
                         )
+                        publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                            posts = publicProfileDetailState.value.posts.map { if (it.id == postId) updatedPost else it }
+                        )
                         clearPublicPostEditStateIfCurrent(postId, state.sessionGeneration)
                     }
                 },
@@ -1981,6 +2126,12 @@ class MainViewModel(
         val repo = socialRepository
         if (uid == null || repo == null) return
         if (postId in publicFeedState.value.deletingPostIds) return
+        val detailGeneration = publicProfileDetailSessionGeneration.takeIf {
+            publicProfileDetailState.value.posts.any { post -> post.id == postId }
+        }
+        if (detailGeneration != null) {
+            publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = null)
+        }
         if (postId in publicPostCommentsStates.value) stopPublicPostComments(clearState = true)
         publicPostSaveJobs.remove(postId)?.cancel()
         publicPostSaveStates.value = publicPostSaveStates.value - postId
@@ -1994,6 +2145,11 @@ class MainViewModel(
                 deletingPostIds = publicFeedState.value.deletingPostIds - postId,
                 actionMessage = "No se pudo borrar la publicación: ${it.localizedMessage ?: "error inesperado"}"
             )
+            if (detailGeneration != null && publicProfileDetailSessionGeneration == detailGeneration) {
+                publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                    actionMessage = "No se pudo borrar la publicación. Vuelve a intentarlo."
+                )
+            }
         }) {
             val result = repo.deletePublicPost(postId, uid)
             if (currentUserId.value == uid) {
@@ -2002,6 +2158,21 @@ class MainViewModel(
                         items = savedPostsState.value.items.map { item ->
                             if (item.postId == postId) item.copy(post = null) else item
                         }
+                    )
+                    val detail = publicProfileDetailState.value
+                    if (detail.posts.any { it.id == postId }) {
+                        val remainingProfilePosts = detail.posts.filterNot { it.id == postId }
+                        publicProfileDetailState.value = detail.copy(
+                            status = if (remainingProfilePosts.isEmpty()) PublicProfileDetailStatus.EMPTY else detail.status,
+                            posts = remainingProfilePosts
+                        )
+                    }
+                    invalidateUnavailablePublicPostConversation()
+                }
+                if (detailGeneration != null && publicProfileDetailSessionGeneration == detailGeneration) {
+                    publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                        actionMessage = if (result.isSuccess) "Publicación eliminada."
+                        else "No se pudo borrar la publicación. Vuelve a intentarlo."
                     )
                 }
                 publicFeedState.value = publicFeedState.value.copy(
@@ -2479,6 +2650,9 @@ class MainViewModel(
     private fun activePublicPost(postId: String): PublicPost? {
         if (postId in publicFeedState.value.deletingPostIds) return null
         publicFeedState.value.posts.firstOrNull { it.id == postId && it.isValidPublicPost() }?.let { return it }
+        publicProfileDetailState.value.posts.firstOrNull {
+            it.id == postId && it.authorId == publicProfileDetailState.value.targetUserId && it.isValidPublicPost()
+        }?.let { return it }
         return savedPostsState.value.items.firstOrNull { item ->
             item.post?.let { post -> item.postId == postId && post.id == postId && post.isValidPublicPost() } == true
         }?.post
