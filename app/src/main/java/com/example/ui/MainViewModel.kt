@@ -214,6 +214,8 @@ class MainViewModel(
     private var publicPostSaveSessionGeneration = 0L
     private var savedPostsObserverJob: Job? = null
     private var savedPostsLoadMoreJob: Job? = null
+    private val savedPostsActionJobs = mutableSetOf<Job>()
+    private var savedPostsLifecycleGeneration = 0L
     private var savedPostsObservedScope: String? = null
     private var savedPostsRecentPageIds: List<String> = emptyList()
     private var savedPostsHasLoadedOlderPage = false
@@ -1537,6 +1539,7 @@ class MainViewModel(
         publicPostCommentsOlder = emptyList()
         publicPostCommentsHasStartedPagination = false
         if (clearState) publicPostCommentsStates.value = emptyMap()
+        invalidateUnavailablePublicContentReport()
     }
 
     private fun isCurrentPublicPostCommentsScope(
@@ -1552,8 +1555,7 @@ class MainViewModel(
             socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
             publicPostCommentsSessionGeneration == sessionGeneration &&
             publicPostCommentsObservedScope == expectedScope &&
-            publicFeedState.value.posts.any { it.id == postId && it.isValidPublicPost() } &&
-            postId !in publicFeedState.value.deletingPostIds &&
+            activePublicPost(postId) != null &&
             parent?.id.orEmpty() == parentCommentId &&
             (parent == null || (parent.parentCommentId.isEmpty() && parent.belongsToConversation(postId, "")))
     }
@@ -1564,6 +1566,7 @@ class MainViewModel(
     ) {
         val current = publicPostCommentsStates.value[postId] ?: return
         publicPostCommentsStates.value = publicPostCommentsStates.value + (postId to transform(current))
+        invalidateUnavailablePublicContentReport()
     }
 
     private fun isCurrentPublicPostLikeScope(
@@ -1626,7 +1629,9 @@ class MainViewModel(
         val repo = socialRepository ?: return
         publicFeedJob?.cancel()
         if (currentUserId.value != uid) return
-        stopPublicPostComments(clearState = true)
+        if (publicPostCommentsStates.value.keys.none { activePublicPost(it) != null }) {
+            stopPublicPostComments(clearState = true)
+        }
         val authors = (followedIds + uid).distinct()
         if (publicFeedObservedAuthors != authors) {
             clearPublicPostLikeStates()
@@ -1648,21 +1653,13 @@ class MainViewModel(
                             posts = emptyList(),
                             message = "No se pudo cargar el feed público. Comprueba la conexión y vuelve a intentarlo."
                         )
-                        stopPublicPostComments(clearState = true)
+                        invalidateUnavailablePublicPostConversation()
                     }
                 }
                 .collect { posts ->
                     if (currentUserId.value == uid) {
                         val validPosts = posts.filter { it.isValidPublicPost() }
                         val previous = publicFeedState.value
-                        val removedPostIds = previous.posts.map { it.id }.toSet() - validPosts.map { it.id }.toSet()
-                        if (removedPostIds.isNotEmpty()) {
-                            savedPostsState.value = savedPostsState.value.copy(
-                                items = savedPostsState.value.items.map { item ->
-                                    if (item.postId in removedPostIds) item.copy(post = null) else item
-                                }
-                            )
-                        }
                         if (previous.posts.map { it.id }.toSet() != validPosts.map { it.id }.toSet()) {
                             clearPublicPostLikeStates()
                             clearPublicPostSaveStates()
@@ -1672,10 +1669,7 @@ class MainViewModel(
                             posts = validPosts,
                             message = null
                         )
-                        val activePostId = publicPostCommentsStates.value.keys.firstOrNull()
-                        if (activePostId != null && validPosts.none { it.id == activePostId }) {
-                            stopPublicPostComments(clearState = true)
-                        }
+                        invalidateUnavailablePublicPostConversation()
                     }
                 }
         }
@@ -1889,9 +1883,11 @@ class MainViewModel(
 
     fun openPublicContentReport(target: PublicContentReportTarget) {
         val uid = currentUserId.value ?: return
+        if (publicContentReportState.value.isSubmitting) return
         if (socialSyncState.value.origin != DataOrigin.CLOUD_REAL ||
             !target.isValid() || !isReportablePublicContentTarget(target, uid)
         ) return
+        publicContentReportSessionGeneration++
         publicContentReportState.value = PublicContentReportState(target = target)
     }
 
@@ -1940,32 +1936,33 @@ class MainViewModel(
                 Log.w("MainViewModel", "Unexpected public-content report failure: ${error.message}")
             }
         ) {
-            val result = repo.submitPublicContentReport(target, reason, uid)
-            if (isCurrentPublicContentReportScope(uid, target, sessionGeneration)) {
-                result.fold(
-                    onSuccess = { submission ->
-                        publicContentReportState.value = publicContentReportState.value.copy(
-                            isSubmitting = false,
-                            submission = submission,
-                            errorMessage = null
-                        )
-                    },
-                    onFailure = {
-                        publicContentReportState.value = publicContentReportState.value.copy(
-                            isSubmitting = false,
-                            errorMessage = "No se pudo guardar el reporte. Comprueba la conexión e inténtalo de nuevo."
-                        )
-                    }
-                )
+            try {
+                val result = repo.submitPublicContentReport(target, reason, uid)
+                if (isCurrentPublicContentReportScope(uid, target, sessionGeneration)) {
+                    result.fold(
+                        onSuccess = { submission ->
+                            publicContentReportState.value = publicContentReportState.value.copy(
+                                isSubmitting = false,
+                                submission = submission,
+                                errorMessage = null
+                            )
+                        },
+                        onFailure = {
+                            publicContentReportState.value = publicContentReportState.value.copy(
+                                isSubmitting = false,
+                                errorMessage = "No se pudo guardar el reporte. Comprueba la conexión e inténtalo de nuevo."
+                            )
+                        }
+                    )
+                }
+            } finally {
+                clearUnavailablePublicContentReportIfCurrent(target, sessionGeneration)
             }
         }
     }
 
     private fun isReportablePublicContentTarget(target: PublicContentReportTarget, uid: String): Boolean {
-        val post = publicFeedState.value.posts.firstOrNull {
-            it.id == target.postId && it.isValidPublicPost()
-        } ?: return false
-        if (target.postId in publicFeedState.value.deletingPostIds) return false
+        val post = activePublicPost(target.postId) ?: return false
         val commentId = target.commentId ?: return post.authorId != uid
         val state = publicPostCommentsStates.value[target.postId] ?: return false
         if (state.status != PublicPostCommentsStatus.READY) return false
@@ -1989,7 +1986,21 @@ class MainViewModel(
     ): Boolean = currentUserId.value == uid &&
         socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
         publicContentReportSessionGeneration == sessionGeneration &&
-        publicContentReportState.value.target == target
+        publicContentReportState.value.target == target &&
+        isReportablePublicContentTarget(target, uid)
+
+    private fun clearUnavailablePublicContentReportIfCurrent(
+        target: PublicContentReportTarget,
+        sessionGeneration: Long
+    ) {
+        val uid = currentUserId.value ?: return
+        if (publicContentReportSessionGeneration == sessionGeneration &&
+            publicContentReportState.value.target == target &&
+            !isReportablePublicContentTarget(target, uid)
+        ) {
+            clearPublicContentReportState()
+        }
+    }
 
     fun retryPublicSocial() {
         val uid = currentUserId.value ?: return
@@ -2011,21 +2022,28 @@ class MainViewModel(
     }
 
     private fun stopSavedPostsObserver() {
+        savedPostsLifecycleGeneration++
         savedPostsObserverJob?.cancel()
         savedPostsObserverJob = null
         savedPostsLoadMoreJob?.cancel()
         savedPostsLoadMoreJob = null
+        savedPostsActionJobs.toList().forEach { it.cancel() }
+        savedPostsActionJobs.clear()
         savedPostsObservedScope = null
         savedPostsRecentPageIds = emptyList()
         savedPostsHasLoadedOlderPage = false
         savedPostsState.value = SavedPostsState()
+        invalidateUnavailablePublicPostConversation()
     }
 
     private fun startSavedPostsObserver(uid: String) {
         val repo = socialRepository ?: return
-        val scope = "saved::$uid"
-        if (savedPostsObservedScope == scope && savedPostsObserverJob?.isActive == true) return
+        if (savedPostsObserverJob?.isActive == true &&
+            savedPostsObservedScope?.startsWith("saved::$uid::") == true
+        ) return
         stopSavedPostsObserver()
+        val lifecycleGeneration = savedPostsLifecycleGeneration
+        val scope = "saved::$uid::$lifecycleGeneration"
         savedPostsObservedScope = scope
         savedPostsState.value = SavedPostsState(status = SavedPostsStatus.LOADING)
         savedPostsObserverJob = viewModelScope.launch {
@@ -2036,6 +2054,7 @@ class MainViewModel(
                             status = SavedPostsStatus.ERROR,
                             message = "No se pudieron cargar tus guardados. Vuelve a intentarlo."
                         )
+                        invalidateUnavailablePublicPostConversation()
                     }
                 }
                 .collect { page ->
@@ -2054,6 +2073,7 @@ class MainViewModel(
                     }
                     savedPostsRecentPageIds = merge.recentPageIds
                     savedPostsState.value = merge.state
+                    invalidateUnavailablePublicPostConversation()
                 }
         }
     }
@@ -2071,25 +2091,31 @@ class MainViewModel(
         val cursor = state.cursor ?: return
         if (state.status != SavedPostsStatus.READY || !state.hasMore || state.isLoadingMore) return
         val scope = savedPostsObservedScope ?: return
+        val lifecycleGeneration = savedPostsLifecycleGeneration
         if (savedPostsLoadMoreJob?.isActive == true) return
         savedPostsState.value = state.copy(isLoadingMore = true, message = null)
         savedPostsLoadMoreJob = viewModelScope.launch {
-            val result = repo.fetchOlderSavedPublicPostsPage(cursor, SavedPostsPaging.PAGE_SIZE)
-            if (currentUserId.value != uid || savedPostsObservedScope != scope || savedPostsState.value.cursor !== cursor) return@launch
-            result.onSuccess { page ->
-                val merged = (savedPostsState.value.items + page.items).distinctBy { it.postId }
-                savedPostsHasLoadedOlderPage = true
-                savedPostsState.value = savedPostsState.value.copy(
-                    status = if (merged.isEmpty()) SavedPostsStatus.EMPTY else SavedPostsStatus.READY,
-                    items = merged,
-                    cursor = page.nextCursor,
-                    hasMore = page.hasMore,
-                    isLoadingMore = false
-                )
-            }.onFailure {
-                savedPostsState.value = savedPostsState.value.copy(isLoadingMore = false, message = "No se pudieron cargar más guardados.")
+            try {
+                val result = repo.fetchOlderSavedPublicPostsPage(cursor, SavedPostsPaging.PAGE_SIZE)
+                if (currentUserId.value != uid || savedPostsLifecycleGeneration != lifecycleGeneration ||
+                    savedPostsObservedScope != scope || savedPostsState.value.cursor !== cursor
+                ) return@launch
+                result.onSuccess { page ->
+                    val merged = (savedPostsState.value.items + page.items).distinctBy { it.postId }
+                    savedPostsHasLoadedOlderPage = true
+                    savedPostsState.value = savedPostsState.value.copy(
+                        status = if (merged.isEmpty()) SavedPostsStatus.EMPTY else SavedPostsStatus.READY,
+                        items = merged,
+                        cursor = page.nextCursor,
+                        hasMore = page.hasMore,
+                        isLoadingMore = false
+                    )
+                }.onFailure {
+                    savedPostsState.value = savedPostsState.value.copy(isLoadingMore = false, message = "No se pudieron cargar más guardados.")
+                }
+            } finally {
+                if (savedPostsLoadMoreJob === coroutineContext[Job]) savedPostsLoadMoreJob = null
             }
-            savedPostsLoadMoreJob = null
         }
     }
 
@@ -2097,24 +2123,34 @@ class MainViewModel(
         val uid = currentUserId.value ?: return
         val repo = socialRepository ?: return
         val scope = savedPostsObservedScope ?: return
-        viewModelScope.launch {
-            val result = repo.setOwnPublicPostSaved(postId, false)
-            if (currentUserId.value != uid || savedPostsObservedScope != scope) return@launch
-            result.onSuccess {
-                val remaining = savedPostsState.value.items.filterNot { it.postId == postId }
-                publicPostSaveStates.value[postId]?.let { saveState ->
-                    publicPostSaveStates.value = publicPostSaveStates.value +
-                        (postId to saveState.copy(status = PublicPostSaveStatus.READY, isSaved = false, isSaving = false, message = null))
+        val lifecycleGeneration = savedPostsLifecycleGeneration
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repo.setOwnPublicPostSaved(postId, false)
+                if (currentUserId.value != uid || savedPostsLifecycleGeneration != lifecycleGeneration ||
+                    savedPostsObservedScope != scope
+                ) return@launch
+                result.onSuccess {
+                    val remaining = savedPostsState.value.items.filterNot { it.postId == postId }
+                    publicPostSaveStates.value[postId]?.let { saveState ->
+                        publicPostSaveStates.value = publicPostSaveStates.value +
+                            (postId to saveState.copy(status = PublicPostSaveStatus.READY, isSaved = false, isSaving = false, message = null))
+                    }
+                    savedPostsState.value = savedPostsState.value.copy(
+                        status = if (remaining.isEmpty()) SavedPostsStatus.EMPTY else SavedPostsStatus.READY,
+                        items = remaining,
+                        message = null
+                    )
+                    invalidateUnavailablePublicPostConversation()
+                }.onFailure {
+                    savedPostsState.value = savedPostsState.value.copy(message = "No se pudo quitar este guardado.")
                 }
-                savedPostsState.value = savedPostsState.value.copy(
-                    status = if (remaining.isEmpty()) SavedPostsStatus.EMPTY else SavedPostsStatus.READY,
-                    items = remaining,
-                    message = null
-                )
-            }.onFailure {
-                savedPostsState.value = savedPostsState.value.copy(message = "No se pudo quitar este guardado.")
+            } finally {
+                savedPostsActionJobs.remove(coroutineContext[Job])
             }
         }
+        savedPostsActionJobs += job
+        job.start()
     }
 
     fun loadPublicPostSaved(postId: String) {
@@ -2287,9 +2323,33 @@ class MainViewModel(
         if (postId in publicPostCommentsStates.value) stopPublicPostComments(clearState = true)
     }
 
+    private fun invalidateUnavailablePublicPostConversation() {
+        val activePostId = publicPostCommentsStates.value.keys.firstOrNull()
+        if (activePostId != null && activePublicPost(activePostId) == null) {
+            stopPublicPostComments(clearState = true)
+        }
+        val target = publicContentReportState.value.target
+        val uid = currentUserId.value
+        if (target != null && (uid == null || !isReportablePublicContentTarget(target, uid))) {
+            clearPublicContentReportState()
+        }
+    }
+    private fun invalidateUnavailablePublicContentReport() {
+        val target = publicContentReportState.value.target ?: return
+        val uid = currentUserId.value
+        if (uid == null || !isReportablePublicContentTarget(target, uid)) {
+            clearPublicContentReportState()
+        }
+    }
+    private fun activePublicPost(postId: String): PublicPost? {
+        if (postId in publicFeedState.value.deletingPostIds) return null
+        publicFeedState.value.posts.firstOrNull { it.id == postId && it.isValidPublicPost() }?.let { return it }
+        return savedPostsState.value.items.firstOrNull { item ->
+            item.post?.let { post -> item.postId == postId && post.id == postId && post.isValidPublicPost() } == true
+        }?.post
+    }
     private fun isPublicPostAvailableForComments(postId: String): Boolean =
-        publicFeedState.value.posts.any { it.id == postId && it.isValidPublicPost() } &&
-            postId !in publicFeedState.value.deletingPostIds
+        activePublicPost(postId) != null
 
     fun openPublicPostCommentThread(postId: String, rootComment: PublicPostComment) {
         val uid = currentUserId.value ?: return
@@ -2339,6 +2399,7 @@ class MainViewModel(
                 message = null
             )
         )
+        invalidateUnavailablePublicContentReport()
         val repo = socialRepository
         if (repo == null) {
             updatePublicPostCommentsState(postId) {
@@ -2383,6 +2444,7 @@ class MainViewModel(
                             message = null
                         )
                     )
+                    invalidateUnavailablePublicContentReport()
                 }
         }
     }

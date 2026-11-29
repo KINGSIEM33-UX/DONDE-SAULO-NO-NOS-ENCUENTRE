@@ -72,6 +72,31 @@ import java.text.DateFormat
 
 private enum class PublicSocialMode { FOLLOWING, DISCOVER, SAVED }
 
+private fun publicPostCommentActions(viewModel: MainViewModel, postId: String): PublicPostCommentActions =
+    PublicPostCommentActions(
+        toggle = { viewModel.togglePublicPostComments(postId) },
+        retry = { viewModel.retryPublicPostComments(postId) },
+        loadMore = { viewModel.loadMorePublicPostComments(postId) },
+        openThread = { viewModel.openPublicPostCommentThread(postId, it) },
+        returnToRoot = { viewModel.returnToPublicPostComments(postId) },
+        draftChanged = { viewModel.updatePublicPostCommentDraft(postId, it) },
+        publish = { viewModel.publishPublicPostComment(postId) },
+        beginEdit = { viewModel.beginEditPublicPostComment(postId, it) },
+        editDraftChanged = { viewModel.updatePublicPostCommentEditDraft(postId, it) },
+        cancelEdit = { viewModel.cancelEditPublicPostComment(postId) },
+        saveEdit = { viewModel.saveEditPublicPostComment(postId, it) },
+        softDelete = { viewModel.softDeletePublicPostComment(postId, it) },
+        report = { comment ->
+            viewModel.openPublicContentReport(
+                PublicContentReportTarget.comment(
+                    postId = comment.postId,
+                    commentId = comment.id,
+                    parentCommentId = comment.parentCommentId
+                )
+            )
+        }
+    )
+
 @Composable
 fun PublicSocialScreen(viewModel: MainViewModel) {
     val uid by viewModel.currentUserId.collectAsStateWithLifecycle()
@@ -173,7 +198,10 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                 onDelete = viewModel::deletePublicPost,
                 onReportPost = { postId ->
                     viewModel.openPublicContentReport(PublicContentReportTarget.post(postId))
-                }
+                },
+                postCommentStates = postCommentStates,
+                canComment = activeUid?.let { ownProfile?.belongsTo(it) } == true,
+                commentActionsForPost = { postId -> publicPostCommentActions(viewModel, postId) }
             )
         } else if (mode == PublicSocialMode.DISCOVER) {
             DiscoverProfiles(
@@ -255,29 +283,7 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                             onReportPost = {
                                 viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
                             },
-                            commentActions = PublicPostCommentActions(
-                                toggle = { viewModel.togglePublicPostComments(post.id) },
-                                retry = { viewModel.retryPublicPostComments(post.id) },
-                                loadMore = { viewModel.loadMorePublicPostComments(post.id) },
-                                openThread = { viewModel.openPublicPostCommentThread(post.id, it) },
-                                returnToRoot = { viewModel.returnToPublicPostComments(post.id) },
-                                draftChanged = { viewModel.updatePublicPostCommentDraft(post.id, it) },
-                                publish = { viewModel.publishPublicPostComment(post.id) },
-                                beginEdit = { viewModel.beginEditPublicPostComment(post.id, it) },
-                                editDraftChanged = { viewModel.updatePublicPostCommentEditDraft(post.id, it) },
-                                cancelEdit = { viewModel.cancelEditPublicPostComment(post.id) },
-                                saveEdit = { viewModel.saveEditPublicPostComment(post.id, it) },
-                                softDelete = { viewModel.softDeletePublicPostComment(post.id, it) },
-                                report = { comment ->
-                                    viewModel.openPublicContentReport(
-                                        PublicContentReportTarget.comment(
-                                            postId = comment.postId,
-                                            commentId = comment.id,
-                                            parentCommentId = comment.parentCommentId
-                                        )
-                                    )
-                                }
-                            )
+                            commentActions = publicPostCommentActions(viewModel, post.id)
                         )
                     }
                 }
@@ -800,7 +806,10 @@ internal fun ColumnScope.SavedPostsList(
     onLoadSave: (String) -> Unit,
     onToggleSave: (String) -> Unit,
     onDelete: (String) -> Unit,
-    onReportPost: (String) -> Unit
+    onReportPost: (String) -> Unit,
+    postCommentStates: Map<String, PublicPostCommentsState> = emptyMap(),
+    canComment: Boolean = false,
+    commentActionsForPost: (String) -> PublicPostCommentActions? = { null }
 ) {
     when (state.status) {
         SavedPostsStatus.LOADING -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
@@ -836,7 +845,9 @@ internal fun ColumnScope.SavedPostsList(
                         onToggleLike = { onToggleLike(post.id) },
                         onDelete = { onDelete(post.id) },
                         onReportPost = { onReportPost(post.id) },
-                        commentActions = null
+                        commentsState = postCommentStates[post.id],
+                        canComment = canComment,
+                        commentActions = commentActionsForPost(post.id)
                     )
                 }
             }

@@ -4,15 +4,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import com.example.data.PublicPost
+import com.example.data.PublicPostComment
+import com.example.data.PublicPostCommentsState
+import com.example.data.PublicPostCommentsStatus
 import com.example.data.SavedPostItem
 import com.example.data.SavedPostsState
 import com.example.data.SavedPostsStatus
@@ -86,13 +88,33 @@ class PublicPostSaveUiTest {
     }
 
     @Test
-    fun savedForeignPostReportsAndOmitsUnavailableComments() {
+    fun savedForeignPostReportsAndOffersCommentsAndReports() {
         val reportedPostId = AtomicReference<String?>(null)
+        val reportedCommentId = AtomicReference<String?>(null)
+        val commentsState = mutableStateOf<PublicPostCommentsState?>(null)
         val post = PublicPost(
             id = "public_post_${"b".repeat(32)}",
             authorId = "author_123",
             authorName = "Autora",
             text = "Publicación pública guardada"
+        )
+        val comment = PublicPostComment(
+            id = "public_comment_${"c".repeat(32)}",
+            postId = post.id,
+            authorId = "author_123",
+            authorName = "Autora",
+            text = "Comentario guardado"
+        )
+        val commentActions = PublicPostCommentActions(
+            toggle = {
+                commentsState.value = PublicPostCommentsState(
+                    status = PublicPostCommentsStatus.READY,
+                    comments = listOf(comment)
+                )
+            }, retry = {}, loadMore = {}, openThread = {}, returnToRoot = {},
+            draftChanged = {}, publish = {}, beginEdit = {}, editDraftChanged = {},
+            cancelEdit = {}, saveEdit = {}, softDelete = {},
+            report = { reportedCommentId.set(it.id) }
         )
 
         composeTestRule.setContent {
@@ -116,7 +138,10 @@ class PublicPostSaveUiTest {
                         onLoadSave = {},
                         onToggleSave = {},
                         onDelete = {},
-                        onReportPost = { reportedPostId.set(it) }
+                        onReportPost = { reportedPostId.set(it) },
+                        postCommentStates = commentsState.value?.let { mapOf(post.id to it) } ?: emptyMap(),
+                        canComment = true,
+                        commentActionsForPost = { commentActions }
                     )
                 }
             }
@@ -124,7 +149,9 @@ class PublicPostSaveUiTest {
 
         composeTestRule.onNodeWithTag("report_public_post_${post.id}").performClick()
         composeTestRule.runOnIdle { assertThat(reportedPostId.get()).isEqualTo(post.id) }
-        composeTestRule.onAllNodesWithTag("public_post_comments_toggle_${post.id}").assertCountEquals(0)
+        composeTestRule.onNodeWithTag("public_post_comments_toggle_${post.id}").performScrollTo().assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithTag("report_public_comment_${comment.id}").performScrollTo().assertIsDisplayed().performClick()
+        composeTestRule.runOnIdle { assertThat(reportedCommentId.get()).isEqualTo(comment.id) }
     }
 
     @Test
