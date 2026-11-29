@@ -2301,6 +2301,21 @@ function validPublicPostPayload(authorId, authorName, overrides = {}) {
   };
 }
 
+function validPublicPostLikePayload(userId, postId, overrides = {}) {
+  return {
+    schemaVersion: 1,
+    userId,
+    postId,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function validPublicPostTombstonePayload(postId, overrides = {}) {
+  return { postId, ...overrides };
+}
+
 test("Public profile projection is opt-in, allowlisted, searchable only when public, and never opens private /users", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
@@ -2621,5 +2636,185 @@ test("Public text posts use an independent public collection with strict author 
   );
   await assertFails(bobDb.collection("public_posts").doc(PUBLIC_POST_ID).update({ text: "edited by another user" }));
   await assertFails(eveDb.collection("public_posts").doc(PUBLIC_POST_ID).delete());
-  await assertSucceeds(postRef.delete());
+  const tombstoneRef = aliceDb.collection("public_post_tombstones").doc(PUBLIC_POST_ID);
+  await assertFails(tombstoneRef.get());
+  await assertFails(tombstoneRef.set(validPublicPostTombstonePayload(PUBLIC_POST_ID)));
+  await assertFails(
+    bobDb.collection("public_post_tombstones").doc(PUBLIC_POST_ID).set(
+      validPublicPostTombstonePayload(PUBLIC_POST_ID)
+    )
+  );
+  await assertFails(
+    aliceDb.collection("public_post_tombstones").doc("public_post_" + "0".repeat(32)).set(
+      validPublicPostTombstonePayload("public_post_" + "0".repeat(32))
+    )
+  );
+  await assertFails(
+    aliceDb.collection("public_post_tombstones").doc(PUBLIC_POST_ID).set(
+      validPublicPostTombstonePayload(PUBLIC_POST_ID, { forged: true })
+    )
+  );
+  await assertFails(tombstoneRef.update({ postId: PUBLIC_POST_ID }));
+  await assertFails(tombstoneRef.delete());
+  await assertFails(postRef.delete());
+
+  const deleteBatch = aliceDb.batch();
+  deleteBatch.delete(postRef);
+  deleteBatch.set(tombstoneRef, validPublicPostTombstonePayload(PUBLIC_POST_ID));
+  await assertSucceeds(deleteBatch.commit());
+  await assertFails(postRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+  const newPostId = "public_post_" + "1".repeat(32);
+  await assertSucceeds(
+    aliceDb.collection("public_posts").doc(newPostId).set(validPublicPostPayload(ALICE_UID, "Alice"))
+  );
+});
+
+test("Public post likes are exact, owner-only markers bound to a valid live parent", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  const postRef = aliceDb.collection("public_posts").doc(PUBLIC_POST_ID);
+  const aliceLikeRef = postRef.collection("likes").doc(ALICE_UID);
+  const bobLikeRef = bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("likes").doc(BOB_UID);
+
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).set(
+    validPrivateUserProfilePayload(ALICE_UID, "Alice")
+  ));
+  const profileBatch = aliceDb.batch();
+  profileBatch.set(
+    aliceDb.collection("public_profiles").doc(ALICE_UID),
+    validPublicProfilePayload(ALICE_UID, "Alice")
+  );
+  profileBatch.set(
+    aliceDb.collection("public_profile_handles").doc("alice"),
+    validPublicProfileHandlePayload(ALICE_UID, "Alice")
+  );
+  await assertSucceeds(profileBatch.commit());
+  await assertSucceeds(postRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+
+  const missingAliceLike = await assertSucceeds(aliceLikeRef.get());
+  assert.equal(missingAliceLike.exists, false);
+  const missingBobLike = await assertSucceeds(bobLikeRef.get());
+  assert.equal(missingBobLike.exists, false);
+  await assertFails(anonymousDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("likes").doc(ALICE_UID).get());
+  await assertFails(bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("likes").doc(ALICE_UID).get());
+  await assertFails(postRef.collection("likes").get());
+
+  await assertSucceeds(aliceLikeRef.set(validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID)));
+  await assertSucceeds(aliceLikeRef.get());
+  await assertFails(bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("likes").doc(ALICE_UID).get());
+  await assertFails(aliceLikeRef.update({ updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertFails(bobLikeRef.set(validPublicPostLikePayload(BOB_UID, PUBLIC_POST_ID, {
+    postId: "public_post_" + "f".repeat(32),
+  })));
+  await assertSucceeds(bobLikeRef.set(validPublicPostLikePayload(BOB_UID, PUBLIC_POST_ID)));
+  await assertSucceeds(bobLikeRef.delete());
+  await assertSucceeds(aliceLikeRef.delete());
+
+  const malformedLikeAttempts = [
+    { ...validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID), extraPrivateField: "secret" },
+    { ...validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID), userId: BOB_UID },
+    { ...validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID), postId: "not-a-public-post" },
+    { ...validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID), schemaVersion: 2 },
+    { ...validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID), createdAt: new Date(0) },
+    { ...validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID), updatedAt: new Date(0) },
+  ];
+  for (const payload of malformedLikeAttempts) {
+    await assertFails(aliceLikeRef.set(payload));
+  }
+  await assertFails(
+    aliceDb.collection("public_posts").doc(PUBLIC_POST_ID).collection("likes")
+      .doc("not a uid").set(validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID))
+  );
+  await assertFails(
+    eveDb.collection("public_posts").doc(PUBLIC_POST_ID).collection("likes")
+      .doc(ALICE_UID).set(validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID))
+  );
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("public_posts").doc(MALFORMED_PUBLIC_POST_ID).set(
+      validPublicPostPayload(ALICE_UID, "Alice", { extraPrivateField: "not public" })
+    );
+    await db.collection("public_posts").doc(MALFORMED_PUBLIC_POST_ID).collection("likes")
+      .doc(ALICE_UID).set({
+        ...validPublicPostLikePayload(ALICE_UID, MALFORMED_PUBLIC_POST_ID),
+        createdAt: new Date(0),
+        updatedAt: new Date(0),
+      });
+  });
+  await assertFails(aliceDb.collection("public_posts").doc(MALFORMED_PUBLIC_POST_ID)
+    .collection("likes").doc(ALICE_UID).set(validPublicPostLikePayload(ALICE_UID, MALFORMED_PUBLIC_POST_ID)));
+
+  await assertSucceeds(aliceLikeRef.set(validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID)));
+  const tombstoneRef = aliceDb.collection("public_post_tombstones").doc(PUBLIC_POST_ID);
+  const deleteBatch = aliceDb.batch();
+  deleteBatch.delete(postRef);
+  deleteBatch.set(tombstoneRef, validPublicPostTombstonePayload(PUBLIC_POST_ID));
+  await assertSucceeds(deleteBatch.commit());
+  await assertFails(aliceLikeRef.get());
+  await assertFails(aliceLikeRef.delete());
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const orphan = await ctx.firestore().collection("public_posts").doc(PUBLIC_POST_ID)
+      .collection("likes").doc(ALICE_UID).get();
+    assert.equal(orphan.exists, true);
+  });
+});
+
+test("Public post deletion racing a like leaves no readable orphan and permanently blocks concurrent ID reuse", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).set(
+    validPrivateUserProfilePayload(ALICE_UID, "Alice")
+  ));
+  const profileBatch = aliceDb.batch();
+  profileBatch.set(
+    aliceDb.collection("public_profiles").doc(ALICE_UID),
+    validPublicProfilePayload(ALICE_UID, "Alice")
+  );
+  profileBatch.set(
+    aliceDb.collection("public_profile_handles").doc("alice"),
+    validPublicProfileHandlePayload(ALICE_UID, "Alice")
+  );
+  await assertSucceeds(profileBatch.commit());
+
+  const postRef = aliceDb.collection("public_posts").doc(PUBLIC_POST_ID);
+  const bobPostRef = bobDb.collection("public_posts").doc(PUBLIC_POST_ID);
+  const bobLikeRef = bobPostRef.collection("likes").doc(BOB_UID);
+  const tombstoneRef = aliceDb.collection("public_post_tombstones").doc(PUBLIC_POST_ID);
+  await assertSucceeds(postRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+  const deleteBatch = aliceDb.batch();
+  deleteBatch.delete(postRef);
+  deleteBatch.set(tombstoneRef, validPublicPostTombstonePayload(PUBLIC_POST_ID));
+
+  const [deleteResult, likeResult] = await Promise.allSettled([
+    deleteBatch.commit(),
+    bobDb.runTransaction(async (transaction) => {
+      const currentPost = await transaction.get(bobPostRef);
+      assert.equal(currentPost.exists, true, "The like transaction must read its live parent");
+      transaction.set(bobLikeRef, validPublicPostLikePayload(BOB_UID, PUBLIC_POST_ID));
+    }),
+  ]);
+  assert.equal(deleteResult.status, "fulfilled");
+
+  const recreationResults = await Promise.allSettled([
+    postRef.set(validPublicPostPayload(ALICE_UID, "Alice")),
+    postRef.set(validPublicPostPayload(ALICE_UID, "Alice")),
+  ]);
+  assert.equal(recreationResults.filter((result) => result.status === "fulfilled").length, 0);
+  assert.equal(recreationResults.filter((result) => result.status === "rejected").length, 2);
+  await assertFails(bobLikeRef.get());
+  await assertFails(bobLikeRef.delete());
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    assert.equal((await db.collection("public_posts").doc(PUBLIC_POST_ID).get()).exists, false);
+    assert.equal((await db.collection("public_post_tombstones").doc(PUBLIC_POST_ID).get()).exists, true);
+    const orphan = await db.collection("public_posts").doc(PUBLIC_POST_ID).collection("likes").doc(BOB_UID).get();
+    assert.equal(orphan.exists, likeResult.status === "fulfilled");
+  });
 });

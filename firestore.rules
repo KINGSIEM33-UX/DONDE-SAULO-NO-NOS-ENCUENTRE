@@ -799,6 +799,24 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidPublicPostLike(data, postId, uid) {
+      return data.keys().hasAll(['schemaVersion', 'userId', 'postId', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['schemaVersion', 'userId', 'postId', 'createdAt', 'updatedAt']) &&
+             isValidPublicPostId(postId) && isValidId(uid) &&
+             data.schemaVersion == 1 &&
+             data.userId is string && data.userId == uid &&
+             data.postId is string && data.postId == postId &&
+             data.createdAt is timestamp && data.updatedAt is timestamp &&
+             data.createdAt == data.updatedAt;
+    }
+
+    function isValidPublicPostTombstone(data, postId) {
+      return data.keys().hasAll(['postId']) &&
+             data.keys().hasOnly(['postId']) &&
+             isValidPublicPostId(postId) &&
+             data.postId is string && data.postId == postId;
+    }
+
     function publicPostAuthorSnapshotMatches(data) {
       let profilePath = /databases/$(database)/documents/public_profiles/$(data.authorId);
       return hasPrivateUserProfile(data.authorId) && exists(profilePath) &&
@@ -944,16 +962,67 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Public-post tombstones are permanent write-time guards. Clients cannot read,
+    // enumerate, mutate, or delete them; creation is coupled to deleting the
+    // requester's existing valid post in the same atomic operation.
+    match /public_post_tombstones/{postId} {
+      allow get, list: if false;
+      allow create: if isSignedIn() &&
+                       isValidPublicPostTombstone(incoming(), postId) &&
+                       isValidPublicPostId(postId) &&
+                       exists(/databases/$(database)/documents/public_posts/$(postId)) &&
+                       isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
+                       get(/databases/$(database)/documents/public_posts/$(postId)).data.authorId == request.auth.uid &&
+                       !existsAfter(/databases/$(database)/documents/public_posts/$(postId));
+      allow update, delete: if false;
+    }
+
     match /public_posts/{postId} {
       allow get: if isSignedIn() && isValidPublicPost(existing(), postId);
       allow list: if false;
       allow create: if isSignedIn() && isValidPublicPost(incoming(), postId) &&
+                       !exists(/databases/$(database)/documents/public_post_tombstones/$(postId)) &&
                        incoming().authorId == request.auth.uid &&
                        publicPostAuthorSnapshotMatches(incoming()) &&
                        incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if false;
       allow delete: if isSignedIn() && isValidPublicPost(existing(), postId) &&
-                       existing().authorId == request.auth.uid;
+                       existing().authorId == request.auth.uid &&
+                       existsAfter(/databases/$(database)/documents/public_post_tombstones/$(postId)) &&
+                       isValidPublicPostTombstone(
+                         getAfter(/databases/$(database)/documents/public_post_tombstones/$(postId)).data,
+                         postId
+                       );
+      match /likes/{uid} {
+        // Likes are private owner-scoped markers. Rechecking the parent on every
+        // operation makes orphaned subcollection documents inaccessible after
+        // Firestore deletes the public post (subcollections do not cascade).
+        allow get: if isSignedIn() &&
+                      isValidPublicPostId(postId) && isValidId(uid) &&
+                      uid == request.auth.uid &&
+                      isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
+                      resource == null;
+        allow get: if isSignedIn() &&
+                      isValidPublicPostId(postId) && isValidId(uid) &&
+                      uid == request.auth.uid &&
+                      isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
+                      resource != null &&
+                      isValidPublicPostLike(existing(), postId, uid);
+        allow list: if false;
+        allow create: if isSignedIn() &&
+                         isValidPublicPostId(postId) && isValidId(uid) &&
+                         uid == request.auth.uid &&
+                         isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
+                         isValidPublicPostLike(incoming(), postId, uid) &&
+                         incoming().createdAt == request.time &&
+                         incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isSignedIn() &&
+                         isValidPublicPostId(postId) && isValidId(uid) &&
+                         uid == request.auth.uid &&
+                         isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
+                         isValidPublicPostLike(existing(), postId, uid);
+      }
     }
 
     // 2. Outing Validation Blueprint (kept compatible with upcoming AI Studio content-creation rules)

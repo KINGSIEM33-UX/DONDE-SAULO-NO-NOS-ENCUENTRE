@@ -585,6 +585,105 @@ class SocialRepository(
         }
     }
 
+    suspend fun getOwnPublicPostLike(postId: String): Result<Boolean> {
+        val cleanPostId = postId.trim()
+        return try {
+            require(cleanPostId.matches(Regex("^public_post_[a-f0-9]{32}$"))) {
+                "La publicación pública no es válida"
+            }
+            val uid = requireUserId()
+            require(uid.matches(Regex("^[a-zA-Z0-9_-]{1,128}$"))) {
+                "La cuenta autenticada no es válida"
+            }
+            val reactionSnapshot = db.collection(PUBLIC_POSTS_COLLECTION)
+                .document(cleanPostId)
+                .collection(PUBLIC_POST_LIKES_SUBCOLLECTION)
+                .document(uid)
+                .get(Source.SERVER)
+                .await()
+            if (!reactionSnapshot.exists()) {
+                Result.success(false)
+            } else {
+                val reaction = reactionSnapshot.toObject(
+                    PublicPostLike::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ) ?: error("La reacción pública no es válida")
+                check(reaction.matchesOwnerAndPost(uid, cleanPostId)) {
+                    "La reacción no corresponde a tu cuenta o publicación"
+                }
+                check(reaction.createdAt != null && reaction.updatedAt != null) {
+                    "La reacción pública no tiene marcas temporales válidas"
+                }
+                Result.success(true)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, null)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setOwnPublicPostLike(postId: String, liked: Boolean): Result<Unit> {
+        val cleanPostId = postId.trim()
+        return try {
+            require(cleanPostId.matches(Regex("^public_post_[a-f0-9]{32}$"))) {
+                "La publicación pública no es válida"
+            }
+            val uid = requireUserId()
+            require(uid.matches(Regex("^[a-zA-Z0-9_-]{1,128}$"))) {
+                "La cuenta autenticada no es válida"
+            }
+            val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
+            val reactionRef = postRef.collection(PUBLIC_POST_LIKES_SUBCOLLECTION).document(uid)
+            db.runTransaction { transaction ->
+                val postSnapshot = transaction.get(postRef)
+                val reactionSnapshot = transaction.get(reactionRef)
+                val post = postSnapshot.toObject(
+                    PublicPost::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+                check(postSnapshot.exists() && post != null && post.id == cleanPostId && post.isValidPublicPost()) {
+                    "La publicación pública no es válida"
+                }
+                if (liked) {
+                    if (!reactionSnapshot.exists()) {
+                        transaction.set(reactionRef, PublicPostLike().toCreateMap(uid, cleanPostId))
+                    } else {
+                        val reaction = reactionSnapshot.toObject(
+                            PublicPostLike::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        ) ?: error("La reacción pública no es válida")
+                        check(reaction.matchesOwnerAndPost(uid, cleanPostId)) {
+                            "La reacción no corresponde a tu cuenta o publicación"
+                        }
+                        check(reaction.createdAt != null && reaction.updatedAt != null) {
+                            "La reacción pública no tiene marcas temporales válidas"
+                        }
+                    }
+                } else if (reactionSnapshot.exists()) {
+                    val reaction = reactionSnapshot.toObject(
+                        PublicPostLike::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ) ?: error("La reacción pública no es válida")
+                    check(reaction.matchesOwnerAndPost(uid, cleanPostId)) {
+                        "La reacción no corresponde a tu cuenta o publicación"
+                    }
+                    check(reaction.createdAt != null && reaction.updatedAt != null) {
+                        "La reacción pública no tiene marcas temporales válidas"
+                    }
+                    transaction.delete(reactionRef)
+                }
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, null)
+            Result.failure(e)
+        }
+    }
+
     fun observeGroupPostComments(
         postId: String,
         groupId: String,
@@ -1238,6 +1337,7 @@ class SocialRepository(
             val cleanPostId = requireValidSocialDocumentId(postId, "La publicación no es válida")
             check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
             val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
+            val tombstoneRef = db.collection(PUBLIC_POST_TOMBSTONES_COLLECTION).document(cleanPostId)
             val feedIndexRef = db.collection(PUBLIC_FEED_INDEXES_COLLECTION).document(cleanUserId)
             db.runTransaction { tx ->
                 val snapshot = tx.get(postRef)
@@ -1255,6 +1355,7 @@ class SocialRepository(
                         ?: error("El índice del feed público no es válido")
                 } else null
                 tx.delete(postRef)
+                tx.set(tombstoneRef, mapOf("postId" to cleanPostId))
                 if (feedIndex != null) {
                     tx.set(
                         feedIndexRef,
@@ -1730,13 +1831,13 @@ class SocialRepository(
 
     private fun requireValidSocialDocumentId(value: String, message: String): String {
         val cleanValue = value.trim()
-        require(cleanValue.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$"))) { message }
+        require(cleanValue.matches(Regex("^[a-zA-Z0-9_-]{1,128}$"))) { message }
         return cleanValue
     }
 
     private fun requireValidSocialParentId(value: String): String {
         val cleanValue = value.trim()
-        require(cleanValue.isEmpty() || cleanValue.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$"))) {
+        require(cleanValue.isEmpty() || cleanValue.matches(Regex("^[a-zA-Z0-9_-]{1,128}$"))) {
             "El comentario al que respondes no es válido"
         }
         return cleanValue
@@ -1761,6 +1862,8 @@ class SocialRepository(
         const val SOCIAL_GRAPH_COLLECTION = "social_graph"
         const val FOLLOWING_SUBCOLLECTION = "following"
         const val PUBLIC_POSTS_COLLECTION = "public_posts"
+        const val PUBLIC_POST_TOMBSTONES_COLLECTION = "public_post_tombstones"
+        const val PUBLIC_POST_LIKES_SUBCOLLECTION = "likes"
         const val PUBLIC_FEED_INDEXES_COLLECTION = "public_feed_indexes"
         const val PUBLIC_PROFILE_SEARCH_LIMIT = 20
         const val PUBLIC_FEED_PAGE_SIZE = 20

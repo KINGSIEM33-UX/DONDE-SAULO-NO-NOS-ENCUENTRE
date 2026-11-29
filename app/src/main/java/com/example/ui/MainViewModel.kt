@@ -103,6 +103,15 @@ enum class AppWorld {
     WORLD_2_BIBLE
 }
 
+enum class PublicPostLikeStatus { LOADING, READY, ERROR }
+
+data class PublicPostLikeState(
+    val status: PublicPostLikeStatus = PublicPostLikeStatus.LOADING,
+    val isLiked: Boolean = false,
+    val isSaving: Boolean = false,
+    val message: String? = null
+)
+
 class MainViewModel(
     private val repository: Repository,
     private val socialRepository: SocialRepository? = repository.firestore?.let { SocialRepository(it) }
@@ -147,6 +156,7 @@ class MainViewModel(
     val isUpdatingPublicProfile = MutableStateFlow(false)
     val followingEntries = MutableStateFlow<List<FollowingEntry>>(emptyList())
     val publicFeedState = MutableStateFlow(PublicFeedState())
+    val publicPostLikeStates = MutableStateFlow<Map<String, PublicPostLikeState>>(emptyMap())
     val publicProfileSearchState = MutableStateFlow(PublicProfileSearchState())
     val groupPostCommentsStates = MutableStateFlow<Map<String, GroupPostCommentsState>>(emptyMap())
     val currentGroupRole = MutableStateFlow<GroupRole?>(null)
@@ -171,6 +181,9 @@ class MainViewModel(
     private var publicFeedJob: Job? = null
     private var publicProfileSearchJob: Job? = null
     private val publicSocialActionJobs = mutableSetOf<Job>()
+    private val publicPostLikeJobs = mutableMapOf<String, Job>()
+    private var publicPostLikeSessionGeneration = 0L
+    private var publicFeedObservedAuthors: List<String>? = null
     private val groupPostLikeJobs = mutableMapOf<String, Job>()
     private var groupPostCommentsObserverJob: Job? = null
     private var groupPostCommentsLoadMoreJob: Job? = null
@@ -1409,6 +1422,7 @@ class MainViewModel(
     }
 
     private fun stopCloudObservers() {
+        clearPublicPostLikeStates()
         resetGroupOutingRsvpObserver()
         profileJob?.cancel()
         groupJob?.cancel()
@@ -1446,6 +1460,26 @@ class MainViewModel(
         followingEntries.value = emptyList()
         publicFeedState.value = PublicFeedState(status = PublicFeedStatus.SIGNED_OUT)
         publicProfileSearchState.value = PublicProfileSearchState()
+        publicFeedObservedAuthors = null
+    }
+
+    private fun clearPublicPostLikeStates() {
+        publicPostLikeSessionGeneration++
+        publicPostLikeJobs.values.toList().forEach { it.cancel() }
+        publicPostLikeJobs.clear()
+        publicPostLikeStates.value = emptyMap()
+    }
+
+    private fun isCurrentPublicPostLikeScope(
+        uid: String,
+        postId: String,
+        sessionGeneration: Long
+    ): Boolean {
+        return currentUserId.value == uid &&
+            socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicPostLikeSessionGeneration == sessionGeneration &&
+            publicFeedState.value.posts.any { it.id == postId && it.isValidPublicPost() } &&
+            postId !in publicFeedState.value.deletingPostIds
     }
 
     private fun startPublicSocialObservers(uid: String) {
@@ -1491,12 +1525,16 @@ class MainViewModel(
         val repo = socialRepository ?: return
         publicFeedJob?.cancel()
         if (currentUserId.value != uid) return
+        val authors = (followedIds + uid).distinct()
+        if (publicFeedObservedAuthors != authors) {
+            clearPublicPostLikeStates()
+            publicFeedObservedAuthors = authors
+        }
         publicFeedState.value = publicFeedState.value.copy(
             status = PublicFeedStatus.LOADING,
             posts = emptyList(),
             message = null
         )
-        val authors = (followedIds + uid).distinct()
         publicFeedJob = viewModelScope.launch {
             flow { emitAll(repo.observePublicFeed(authors)) }
                 .catch { error ->
@@ -1511,10 +1549,14 @@ class MainViewModel(
                 }
                 .collect { posts ->
                     if (currentUserId.value == uid) {
+                        val validPosts = posts.filter { it.isValidPublicPost() }
                         val previous = publicFeedState.value
+                        if (previous.posts.map { it.id }.toSet() != validPosts.map { it.id }.toSet()) {
+                            clearPublicPostLikeStates()
+                        }
                         publicFeedState.value = previous.copy(
-                            status = if (posts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
-                            posts = posts,
+                            status = if (validPosts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
+                            posts = validPosts,
                             message = null
                         )
                     }
@@ -1720,10 +1762,100 @@ class MainViewModel(
 
     fun retryPublicSocial() {
         val uid = currentUserId.value ?: return
+        clearPublicPostLikeStates()
         publicProfileJob?.cancel()
         followingJob?.cancel()
         publicFeedJob?.cancel()
         startPublicSocialObservers(uid)
+    }
+
+    fun loadPublicPostLike(postId: String) {
+        val uid = currentUserId.value ?: return
+        val repo = socialRepository ?: run {
+            publicPostLikeStates.value = publicPostLikeStates.value + (
+                postId to PublicPostLikeState(
+                    status = PublicPostLikeStatus.ERROR,
+                    message = "No se pudo comprobar tu reacción. Toca para reintentar."
+                )
+            )
+            return
+        }
+        val sessionGeneration = publicPostLikeSessionGeneration
+        if (!isCurrentPublicPostLikeScope(uid, postId, sessionGeneration)) return
+        val existing = publicPostLikeStates.value[postId]
+        if (existing != null && existing.status != PublicPostLikeStatus.ERROR) return
+        if (publicPostLikeJobs[postId]?.isActive == true) return
+
+        publicPostLikeStates.value = publicPostLikeStates.value + (
+            postId to PublicPostLikeState(
+                status = PublicPostLikeStatus.LOADING,
+                isLiked = existing?.isLiked ?: false
+            )
+        )
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repo.getOwnPublicPostLike(postId)
+                if (!isCurrentPublicPostLikeScope(uid, postId, sessionGeneration)) return@launch
+                publicPostLikeStates.value = publicPostLikeStates.value + (
+                    postId to result.fold(
+                        onSuccess = { liked -> PublicPostLikeState(PublicPostLikeStatus.READY, isLiked = liked) },
+                        onFailure = {
+                            Log.w("MainViewModel", "Public post like read error: ${it::class.simpleName ?: "Unknown"}")
+                            PublicPostLikeState(
+                                status = PublicPostLikeStatus.ERROR,
+                                isLiked = existing?.isLiked ?: false,
+                                message = "No se pudo comprobar tu reacción. Toca para reintentar."
+                            )
+                        }
+                    )
+                )
+            } finally {
+                if (publicPostLikeJobs[postId] === coroutineContext[Job]) publicPostLikeJobs.remove(postId)
+            }
+        }
+        publicPostLikeJobs[postId] = job
+        job.start()
+    }
+
+    fun togglePublicPostLike(postId: String) {
+        val uid = currentUserId.value ?: return
+        val sessionGeneration = publicPostLikeSessionGeneration
+        if (!isCurrentPublicPostLikeScope(uid, postId, sessionGeneration)) return
+        val previous = publicPostLikeStates.value[postId] ?: return
+        if (previous.status == PublicPostLikeStatus.ERROR) {
+            loadPublicPostLike(postId)
+            return
+        }
+        if (previous.status != PublicPostLikeStatus.READY || previous.isSaving) return
+        val repo = socialRepository ?: return
+        val shouldLike = !previous.isLiked
+        publicPostLikeStates.value = publicPostLikeStates.value + (
+            postId to previous.copy(isSaving = true, message = null)
+        )
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repo.setOwnPublicPostLike(postId, shouldLike)
+                if (!isCurrentPublicPostLikeScope(uid, postId, sessionGeneration)) return@launch
+                publicPostLikeStates.value = publicPostLikeStates.value + (
+                    postId to result.fold(
+                        onSuccess = { PublicPostLikeState(PublicPostLikeStatus.READY, isLiked = shouldLike) },
+                        onFailure = {
+                            Log.w("MainViewModel", "Public post like write error: ${it::class.simpleName ?: "Unknown"}")
+                            PublicPostLikeState(
+                                status = PublicPostLikeStatus.ERROR,
+                                isLiked = previous.isLiked,
+                                message = "No se pudo guardar tu reacción. Toca para reintentar."
+                            )
+                        }
+                    )
+                )
+            } finally {
+                if (publicPostLikeJobs[postId] === coroutineContext[Job]) publicPostLikeJobs.remove(postId)
+            }
+        }
+        publicPostLikeJobs[postId]?.cancel()
+        publicPostLikeJobs[postId] = job
+        job.start()
     }
 
     // --- World Switching & Navigation ---

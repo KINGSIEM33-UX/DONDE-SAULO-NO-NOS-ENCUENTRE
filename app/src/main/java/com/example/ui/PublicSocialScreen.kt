@@ -63,6 +63,7 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
     val ownProfile by viewModel.publicProfile.collectAsStateWithLifecycle()
     val following by viewModel.followingEntries.collectAsStateWithLifecycle()
     val feed by viewModel.publicFeedState.collectAsStateWithLifecycle()
+    val postLikeStates by viewModel.publicPostLikeStates.collectAsStateWithLifecycle()
     val search by viewModel.publicProfileSearchState.collectAsStateWithLifecycle()
     val profileMessage by viewModel.publicProfileActionMessage.collectAsStateWithLifecycle()
     val followingIds = remember(following) { following.map { it.followedId }.toSet() }
@@ -185,6 +186,10 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                             post = post,
                             isOwnPost = post.authorId == uid,
                             isDeleting = post.id in feed.deletingPostIds,
+                            likeState = postLikeStates[post.id],
+                            accountKey = uid,
+                            onLoadLike = { viewModel.loadPublicPostLike(post.id) },
+                            onToggleLike = { viewModel.togglePublicPostLike(post.id) },
                             onDelete = { viewModel.deletePublicPost(post.id) }
                         )
                     }
@@ -271,12 +276,21 @@ private fun PublicProfileCard(
 }
 
 @Composable
-private fun PublicPostCard(
+internal fun PublicPostCard(
     post: PublicPost,
     isOwnPost: Boolean,
     isDeleting: Boolean,
+    likeState: PublicPostLikeState?,
+    accountKey: String?,
+    onLoadLike: () -> Unit,
+    onToggleLike: () -> Unit,
     onDelete: () -> Unit
 ) {
+    // A feed refresh can clear like state while LazyColumn retains this keyed card.
+    // Re-run only when state becomes absent, not on loading/ready/error transitions.
+    LaunchedEffect(accountKey, post.id, likeState == null) {
+        if (likeState == null) onLoadLike()
+    }
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -297,6 +311,51 @@ private fun PublicPostCard(
                 }
             }
             Text(post.text, style = MaterialTheme.typography.bodyLarge)
+            PublicPostLikeControl(
+                state = likeState,
+                onClick = onToggleLike,
+                onRetry = onLoadLike
+            )
+        }
+    }
+}
+
+@Composable
+private fun PublicPostLikeControl(
+    state: PublicPostLikeState?,
+    onClick: () -> Unit,
+    onRetry: () -> Unit
+) {
+    val isBusy = state == null || state.status == PublicPostLikeStatus.LOADING || state.isSaving
+    val isLiked = state?.isLiked == true
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        OutlinedButton(
+            onClick = onClick,
+            enabled = !isBusy,
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics {
+                    contentDescription = if (isLiked) "Te gusta esta publicación pública" else "Me gusta esta publicación pública"
+                }
+        ) {
+            if (isBusy) {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.size(8.dp))
+                Text(if (state?.isSaving == true) "Guardando…" else "Comprobando…")
+            } else {
+                Text(if (isLiked) "Te gusta" else "Me gusta")
+            }
+        }
+        if (state?.status == PublicPostLikeStatus.ERROR) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    state.message ?: "No se pudo cargar tu reacción.",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                TextButton(onClick = onRetry) { Text("Reintentar") }
+            }
         }
     }
 }

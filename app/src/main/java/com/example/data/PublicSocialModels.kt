@@ -178,6 +178,42 @@ data class PublicPost(
     }
 }
 
+@IgnoreExtraProperties
+data class PublicPostLike(
+    @DocumentId val id: String = "",
+    val schemaVersion: Long = CURRENT_SCHEMA_VERSION,
+    val userId: String = "",
+    val postId: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun matchesOwnerAndPost(expectedUserId: String, expectedPostId: String): Boolean {
+        val cleanUserId = expectedUserId.trim()
+        val cleanPostId = expectedPostId.trim()
+        return isValidSocialId(cleanUserId) && isValidPublicPostId(cleanPostId) &&
+            schemaVersion == CURRENT_SCHEMA_VERSION &&
+            id == cleanUserId && userId == cleanUserId && postId == cleanPostId
+    }
+
+    fun toCreateMap(authenticatedUserId: String, postId: String): Map<String, Any> {
+        val uid = authenticatedUserId.trim()
+        val cleanPostId = postId.trim()
+        require(isValidSocialId(uid)) { "La cuenta autenticada no es válida" }
+        require(isValidPublicPostId(cleanPostId)) { "La publicación pública no es válida" }
+        return mapOf(
+            "schemaVersion" to CURRENT_SCHEMA_VERSION,
+            "userId" to uid,
+            "postId" to cleanPostId,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1L
+    }
+}
+
 data class FollowedAccount(
     val userId: String,
     val username: String,
