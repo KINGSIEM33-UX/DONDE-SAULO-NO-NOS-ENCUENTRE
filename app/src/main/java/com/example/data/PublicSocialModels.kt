@@ -132,6 +132,64 @@ data class FollowingEntry(
     }
 }
 
+data class PublicFeedPreferences(
+    val viewerId: String,
+    val mutedAuthorIds: Set<String>
+) {
+    companion object {
+        const val DOCUMENT_ID = "public"
+        const val CURRENT_SCHEMA_VERSION = 1L
+        const val MAX_MUTED_PUBLIC_AUTHORS = 20
+        private val STORED_FIELDS = setOf("schemaVersion", "viewerId", "mutedAuthorIds", "updatedAt")
+
+        fun fromStoredFields(
+            documentId: String,
+            viewerId: String,
+            fields: Map<String, Any?>
+        ): PublicFeedPreferences {
+            val cleanViewerId = viewerId.trim()
+            require(documentId == DOCUMENT_ID && isValidSocialId(cleanViewerId)) {
+                "Las preferencias del feed público no son válidas"
+            }
+            require(fields.keys == STORED_FIELDS) { "Las preferencias del feed público tienen campos no válidos" }
+            require(fields["schemaVersion"] == CURRENT_SCHEMA_VERSION) {
+                "La versión de las preferencias del feed público no es válida"
+            }
+            require(fields["viewerId"] == cleanViewerId) { "Las preferencias no pertenecen a esta cuenta" }
+            require(fields["updatedAt"] is Timestamp) { "La fecha de preferencias no es válida" }
+
+            val rawMutedIds = fields["mutedAuthorIds"] as? List<*>
+                ?: error("La lista de cuentas silenciadas no es válida")
+            require(rawMutedIds.size <= MAX_MUTED_PUBLIC_AUTHORS) {
+                "La lista de cuentas silenciadas supera el límite permitido"
+            }
+            val mutedIds = rawMutedIds.filterIsInstance<String>()
+            require(mutedIds.size == rawMutedIds.size && mutedIds.all {
+                isValidSocialId(it) && it != cleanViewerId
+            }) { "La lista de cuentas silenciadas contiene IDs no válidos" }
+            require(mutedIds.distinct().size == mutedIds.size) {
+                "La lista de cuentas silenciadas contiene duplicados"
+            }
+            return PublicFeedPreferences(cleanViewerId, mutedIds.toSet())
+        }
+
+        fun toWriteMap(viewerId: String, mutedAuthorIds: Set<String>): Map<String, Any> {
+            val cleanViewerId = viewerId.trim()
+            val cleanMutedIds = mutedAuthorIds.map { it.trim() }.toSet()
+            require(isValidSocialId(cleanViewerId) && cleanMutedIds.size <= MAX_MUTED_PUBLIC_AUTHORS &&
+                cleanMutedIds.all { isValidSocialId(it) && it != cleanViewerId }) {
+                "Las preferencias del feed público no son válidas"
+            }
+            return mapOf(
+                "schemaVersion" to CURRENT_SCHEMA_VERSION,
+                "viewerId" to cleanViewerId,
+                "mutedAuthorIds" to cleanMutedIds.sorted(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        }
+    }
+}
+
 @IgnoreExtraProperties
 data class PublicPost(
     @DocumentId val id: String = "",
@@ -439,6 +497,15 @@ data class PublicFeedIndex(
 
 enum class PublicFeedStatus { SIGNED_OUT, LOADING, READY, EMPTY, ERROR }
 
+enum class PublicFeedPreferencesStatus { SIGNED_OUT, LOADING, READY, ERROR }
+
+data class PublicFeedPreferencesState(
+    val status: PublicFeedPreferencesStatus = PublicFeedPreferencesStatus.SIGNED_OUT,
+    val mutedAuthorIds: Set<String> = emptySet(),
+    val busyAuthorIds: Set<String> = emptySet(),
+    val message: String? = null
+)
+
 data class PublicFeedState(
     val status: PublicFeedStatus = PublicFeedStatus.SIGNED_OUT,
     val posts: List<PublicPost> = emptyList(),
@@ -454,6 +521,19 @@ data class PublicFeedState(
 object PublicFollowingFeedPaging {
     const val PAGE_SIZE = 20
     const val MAX_SNAPSHOT_POSTS = PublicFeedIndex.MAX_POST_IDS
+}
+
+internal fun effectivePublicFeedAuthors(
+    viewerId: String,
+    followedIds: List<String>,
+    mutedAuthorIds: Set<String>
+): List<String> {
+    val cleanViewerId = viewerId.trim()
+    require(isValidSocialId(cleanViewerId)) { "La cuenta no es válida" }
+    val mutedIds = mutedAuthorIds.filter { it != cleanViewerId && isValidSocialId(it) }.toSet()
+    val followedAuthors = followedIds.map(String::trim)
+        .filter { isValidSocialId(it) && it != cleanViewerId && it !in mutedIds }
+    return (followedAuthors + cleanViewerId).distinct()
 }
 
 internal val publicPostNewestFirstComparator: Comparator<PublicPost> =

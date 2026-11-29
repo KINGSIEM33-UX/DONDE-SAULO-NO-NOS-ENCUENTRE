@@ -1745,6 +1745,39 @@ class SocialRepository(
             }
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun observePublicFeedPreferences(viewerId: String = requireUserId()): Flow<PublicFeedPreferences> {
+        val cleanViewerId = requireValidSocialDocumentId(viewerId, "La cuenta no es válida")
+        check(requireUserId() == cleanViewerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+        val preferencesRef = db.collection(SOCIAL_GRAPH_COLLECTION)
+            .document(cleanViewerId)
+            .collection(FEED_PREFERENCES_SUBCOLLECTION)
+            .document(PublicFeedPreferences.DOCUMENT_ID)
+        return callbackFlow {
+            val registration = preferencesRef.addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                } else if (snapshot != null && !snapshot.metadata.hasPendingWrites()) {
+                    try {
+                        check(requireUserId() == cleanViewerId) {
+                            "La cuenta autenticada cambió; vuelve a intentarlo"
+                        }
+                        val preferences = if (!snapshot.exists()) {
+                            PublicFeedPreferences(cleanViewerId, emptySet())
+                        } else {
+                            val fields = snapshot.data ?: error("Las preferencias del feed público no contienen datos")
+                            PublicFeedPreferences.fromStoredFields(snapshot.id, cleanViewerId, fields)
+                        }
+                        trySend(preferences)
+                    } catch (exception: Exception) {
+                        close(exception)
+                    }
+                }
+            }
+            awaitClose { registration.remove() }
+        }
+    }
+
     suspend fun setFollowing(
         followedUserId: String,
         shouldFollow: Boolean,
@@ -1781,6 +1814,54 @@ class SocialRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, if (shouldFollow) OperationType.CREATE else OperationType.DELETE, "$SOCIAL_GRAPH_COLLECTION/$userId/$FOLLOWING_SUBCOLLECTION/$followedUserId")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setPublicAuthorMuted(
+        targetUserId: String,
+        shouldMute: Boolean,
+        viewerId: String = requireUserId()
+    ): Result<Unit> {
+        val path = "$SOCIAL_GRAPH_COLLECTION/$viewerId/$FEED_PREFERENCES_SUBCOLLECTION/${PublicFeedPreferences.DOCUMENT_ID}"
+        return try {
+            val cleanViewerId = requireValidSocialDocumentId(viewerId, "La cuenta no es válida")
+            val cleanTargetId = requireValidSocialDocumentId(targetUserId, "El perfil no es válido")
+            check(requireUserId() == cleanViewerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            require(cleanViewerId != cleanTargetId) { "No puedes silenciar tu propia cuenta" }
+            val preferencesRef = db.collection(SOCIAL_GRAPH_COLLECTION)
+                .document(cleanViewerId)
+                .collection(FEED_PREFERENCES_SUBCOLLECTION)
+                .document(PublicFeedPreferences.DOCUMENT_ID)
+            db.runTransaction { transaction ->
+                val snapshot = transaction.get(preferencesRef)
+                val current = if (snapshot.exists()) {
+                    val fields = snapshot.data ?: error("Las preferencias del feed público no contienen datos")
+                    PublicFeedPreferences.fromStoredFields(snapshot.id, cleanViewerId, fields)
+                } else {
+                    PublicFeedPreferences(cleanViewerId, emptySet())
+                }
+                val updatedIds = if (shouldMute) {
+                    if (cleanTargetId !in current.mutedAuthorIds) {
+                        require(current.mutedAuthorIds.size < PublicFeedPreferences.MAX_MUTED_PUBLIC_AUTHORS) {
+                            "Has alcanzado el límite de ${PublicFeedPreferences.MAX_MUTED_PUBLIC_AUTHORS} cuentas silenciadas"
+                        }
+                    }
+                    current.mutedAuthorIds + cleanTargetId
+                } else {
+                    current.mutedAuthorIds - cleanTargetId
+                }
+                transaction.set(
+                    preferencesRef,
+                    PublicFeedPreferences.toWriteMap(cleanViewerId, updatedIds)
+                )
+            }.await()
+            check(requireUserId() == cleanViewerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
             Result.failure(e)
         }
     }
@@ -2457,6 +2538,7 @@ class SocialRepository(
         const val PUBLIC_PROFILE_HANDLES_COLLECTION = "public_profile_handles"
         const val SOCIAL_GRAPH_COLLECTION = "social_graph"
         const val FOLLOWING_SUBCOLLECTION = "following"
+        const val FEED_PREFERENCES_SUBCOLLECTION = "feed_preferences"
         const val PUBLIC_POSTS_COLLECTION = "public_posts"
         const val PUBLIC_POST_TOMBSTONES_COLLECTION = "public_post_tombstones"
         const val PUBLIC_POST_LIKES_SUBCOLLECTION = "likes"

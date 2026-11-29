@@ -41,6 +41,9 @@ import com.example.data.OutingStory
 import com.example.data.FollowingEntry
 import com.example.data.PublicFeedState
 import com.example.data.PublicFeedStatus
+import com.example.data.PublicFeedPreferencesState
+import com.example.data.PublicFeedPreferencesStatus
+import com.example.data.PublicFeedPreferences
 import com.example.data.PublicFollowingFeedPaging
 import com.example.data.PublicPostEditState
 import com.example.data.SavedPostsPaging
@@ -61,6 +64,7 @@ import com.example.data.PublicProfile
 import com.example.data.PublicProfileDetailState
 import com.example.data.PublicProfileDetailStatus
 import com.example.data.PublicProfileSearchState
+import com.example.data.effectivePublicFeedAuthors
 import com.example.data.mergePublicPostCommentPages
 import com.example.data.publicPostNewestFirstComparator
 import com.example.data.RecentChapter
@@ -85,6 +89,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
@@ -142,7 +147,8 @@ data class PublicPostLikeState(
 
 class MainViewModel(
     private val repository: Repository,
-    private val socialRepository: SocialRepository? = repository.firestore?.let { SocialRepository(it) }
+    private val socialRepository: SocialRepository? = repository.firestore?.let { SocialRepository(it) },
+    private val publicFeedPreferencesObserver: ((String) -> Flow<PublicFeedPreferences>)? = null
 ) : ViewModel() {
 
     private companion object {
@@ -184,6 +190,7 @@ class MainViewModel(
     val isUpdatingPublicProfile = MutableStateFlow(false)
     val followingEntries = MutableStateFlow<List<FollowingEntry>>(emptyList())
     val publicFeedState = MutableStateFlow(PublicFeedState())
+    val publicFeedPreferencesState = MutableStateFlow(PublicFeedPreferencesState())
     val publicPostEditState = MutableStateFlow(PublicPostEditState())
     val publicPostLikeStates = MutableStateFlow<Map<String, PublicPostLikeState>>(emptyMap())
     val publicPostSaveStates = MutableStateFlow<Map<String, PublicPostSaveState>>(emptyMap())
@@ -241,6 +248,7 @@ class MainViewModel(
     private var publicPostEditSessionGeneration = 0L
     private var publicFeedObservedAuthors: List<String>? = null
     private var publicFeedObserverGeneration = 0L
+    private var publicFeedPreferencesSessionGeneration = 0L
     private var publicFeedCandidateSnapshot: List<PublicPost> = emptyList()
     private var publicFeedLatestSnapshot: List<PublicPost> = emptyList()
     private var publicFeedVisiblePostCount = 0
@@ -1506,6 +1514,7 @@ class MainViewModel(
         publicFeedJob?.cancel()
         publicProfileSearchJob?.cancel()
         publicProfileDetailJob?.cancel()
+        publicFeedPreferencesSessionGeneration++
         publicSocialActionJobs.toList().forEach { it.cancel() }
         publicSocialActionJobs.clear()
         profileJob = null
@@ -1533,6 +1542,7 @@ class MainViewModel(
         publicProfileDetailState.value = PublicProfileDetailState()
         followingEntries.value = emptyList()
         publicFeedState.value = PublicFeedState(status = PublicFeedStatus.SIGNED_OUT)
+        publicFeedPreferencesState.value = PublicFeedPreferencesState()
         publicProfileSearchState.value = PublicProfileSearchState()
         publicFeedObservedAuthors = null
     }
@@ -1617,6 +1627,10 @@ class MainViewModel(
 
     private fun startPublicSocialObservers(uid: String) {
         val repo = socialRepository ?: return
+        val preferencesGeneration = ++publicFeedPreferencesSessionGeneration
+        publicFeedPreferencesState.value = PublicFeedPreferencesState(status = PublicFeedPreferencesStatus.LOADING)
+        followingEntries.value = emptyList()
+        publicFeedState.value = PublicFeedState(status = PublicFeedStatus.LOADING)
         publicProfileJob = viewModelScope.launch {
             flow { emitAll(repo.observePublicProfile(uid)) }
                 .catch { error ->
@@ -1635,37 +1649,73 @@ class MainViewModel(
         }
         startSavedPostsObserver(uid)
         followingJob = viewModelScope.launch {
-            flow { emitAll(repo.observeFollowing(uid)) }
-                .catch { error ->
-                    Log.w("MainViewModel", "Following observer error: ${error.message}")
-                    if (currentUserId.value == uid) {
-                        followingEntries.value = emptyList()
-                        publicFeedJob?.cancel()
-                        publicFeedJob = null
-                        publicFeedObserverGeneration++
-                        publicFeedObservedAuthors = null
-                        clearPublicFollowingFeedPagination(clearDeletedPostIds = false)
-                        clearPublicPostLikeStates()
-                        clearPublicPostSaveStates()
-                        publicFeedState.value = PublicFeedState(
-                            status = PublicFeedStatus.ERROR,
-                            message = "No se pudo cargar tu lista de seguidos. Revisa la conexión y vuelve a intentarlo."
-                        )
-                    }
+            combine(
+                flow { emitAll(repo.observeFollowing(uid)) },
+                flow {
+                    emitAll(
+                        publicFeedPreferencesObserver?.invoke(uid)
+                            ?: repo.observePublicFeedPreferences(uid)
+                    )
                 }
-                .collect { entries ->
-                    if (currentUserId.value == uid) {
-                        followingEntries.value = entries.filter { it.belongsTo(uid, it.followedId) }
-                        startPublicFeedObserver(uid, followingEntries.value.map { it.followedId })
+            ) { entries, preferences -> entries to preferences }
+                .catch { error ->
+                    Log.w("MainViewModel", "Following/preferences observer error: ${error.message}")
+                    failPublicFeedPreferencesSession(uid, preferencesGeneration)
+                }
+                .collect { (entries, preferences) ->
+                    if (!isCurrentPublicFeedPreferencesSession(uid, preferencesGeneration)) return@collect
+                    if (preferences.viewerId != uid) {
+                        failPublicFeedPreferencesSession(uid, preferencesGeneration)
+                        return@collect
                     }
+                    val validEntries = entries.filter { it.belongsTo(uid, it.followedId) }
+                    followingEntries.value = validEntries
+                    publicFeedPreferencesState.value = publicFeedPreferencesState.value.copy(
+                        status = PublicFeedPreferencesStatus.READY,
+                        mutedAuthorIds = preferences.mutedAuthorIds
+                    )
+                    startPublicFeedObserver(
+                        uid,
+                        validEntries.map { it.followedId },
+                        preferences.mutedAuthorIds
+                    )
                 }
         }
     }
 
-    private fun startPublicFeedObserver(uid: String, followedIds: List<String>, forceRestart: Boolean = false) {
+    private fun isCurrentPublicFeedPreferencesSession(uid: String, generation: Long): Boolean =
+        currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicFeedPreferencesSessionGeneration == generation
+
+    private fun failPublicFeedPreferencesSession(uid: String, generation: Long) {
+        if (!isCurrentPublicFeedPreferencesSession(uid, generation)) return
+        val message = "No se pudieron cargar tus seguidos y preferencias privadas. El feed se ha pausado para no mostrar cuentas silenciadas. Revisa la conexión y vuelve a intentarlo."
+        followingEntries.value = emptyList()
+        publicFeedPreferencesState.value = PublicFeedPreferencesState(
+            status = PublicFeedPreferencesStatus.ERROR,
+            message = message
+        )
+        publicFeedJob?.cancel()
+        publicFeedJob = null
+        publicFeedObserverGeneration++
+        publicFeedObservedAuthors = null
+        clearPublicFollowingFeedPagination(clearDeletedPostIds = false)
+        clearPublicPostLikeStates()
+        clearPublicPostSaveStates()
+        publicFeedState.value = PublicFeedState(status = PublicFeedStatus.ERROR, message = message)
+    }
+
+    private fun startPublicFeedObserver(
+        uid: String,
+        followedIds: List<String>,
+        mutedAuthorIds: Set<String>,
+        forceRestart: Boolean = false
+    ) {
         val repo = socialRepository ?: return
-        if (currentUserId.value != uid || socialSyncState.value.origin != DataOrigin.CLOUD_REAL) return
-        val authors = (followedIds + uid).distinct()
+        if (currentUserId.value != uid || socialSyncState.value.origin != DataOrigin.CLOUD_REAL ||
+            publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY
+        ) return
+        val authors = effectivePublicFeedAuthors(uid, followedIds, mutedAuthorIds)
         val sameScope = publicFeedObservedAuthors == authors
         if (sameScope && publicFeedJob?.isActive == true && !forceRestart) return
         publicFeedJob?.cancel()
@@ -1780,7 +1830,13 @@ class MainViewModel(
 
     private fun isCurrentPublicFeedScope(uid: String, authors: List<String>, generation: Long): Boolean =
         currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
-            publicFeedObserverGeneration == generation && publicFeedObservedAuthors == authors
+            publicFeedPreferencesState.value.status == PublicFeedPreferencesStatus.READY &&
+            publicFeedObserverGeneration == generation && publicFeedObservedAuthors == authors &&
+            authors == effectivePublicFeedAuthors(
+                uid,
+                followingEntries.value.map { it.followedId },
+                publicFeedPreferencesState.value.mutedAuthorIds
+            )
 
     private fun replacePublicFollowingFeedPost(post: PublicPost) {
         publicFeedCandidateSnapshot = publicFeedCandidateSnapshot.map { if (it.id == post.id) post else it }
@@ -1808,7 +1864,12 @@ class MainViewModel(
     fun loadMorePublicFollowingPosts() {
         val uid = currentUserId.value ?: return
         val authors = publicFeedObservedAuthors ?: return
-        val expectedAuthors = (followingEntries.value.map { it.followedId } + uid).distinct()
+        if (publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY) return
+        val expectedAuthors = effectivePublicFeedAuthors(
+            uid,
+            followingEntries.value.map { it.followedId },
+            publicFeedPreferencesState.value.mutedAuthorIds
+        )
         if (authors != expectedAuthors ||
             !isCurrentPublicFeedScope(uid, authors, publicFeedObserverGeneration) ||
             publicFeedState.value.status != PublicFeedStatus.READY ||
@@ -1836,11 +1897,13 @@ class MainViewModel(
         ) return
         val authors = publicFeedObservedAuthors ?: return
         val followedIds = followingEntries.value.map { it.followedId }
-        if (authors != (followedIds + uid).distinct() ||
+        val mutedAuthorIds = publicFeedPreferencesState.value.mutedAuthorIds
+        if (publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY ||
+            authors != effectivePublicFeedAuthors(uid, followedIds, mutedAuthorIds) ||
             !isCurrentPublicFeedScope(uid, authors, publicFeedObserverGeneration)
         ) return
         publicFeedAdoptNextSnapshotOnCollect = true
-        startPublicFeedObserver(uid, followedIds, forceRestart = true)
+        startPublicFeedObserver(uid, followedIds, mutedAuthorIds, forceRestart = true)
     }
 
     private fun launchPublicSocialAction(
@@ -2069,6 +2132,70 @@ class MainViewModel(
                 publicPostSaveJobs.remove(post.id)?.cancel()
                 publicPostSaveStates.value = publicPostSaveStates.value - post.id
             }
+        }
+    }
+
+    fun setPublicAuthorMuted(targetUserId: String, targetName: String, shouldMute: Boolean) {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        val targetId = targetUserId.trim()
+        val cleanName = targetName.trim().take(60).ifBlank { "esta cuenta" }
+        val currentPreferences = publicFeedPreferencesState.value
+        if (uid == null || repo == null || socialSyncState.value.origin != DataOrigin.CLOUD_REAL) {
+            publicFeedPreferencesState.value = currentPreferences.copy(
+                message = "Inicia sesión para cambiar las cuentas silenciadas."
+            )
+            return
+        }
+        if (currentPreferences.status != PublicFeedPreferencesStatus.READY) {
+            publicFeedPreferencesState.value = currentPreferences.copy(
+                message = "Las preferencias privadas todavía no están disponibles; el feed sigue pausado."
+            )
+            return
+        }
+        if (!targetId.matches(Regex("^[a-zA-Z0-9_-]{1,128}$")) || targetId == uid) return
+        if ((targetId in currentPreferences.mutedAuthorIds) == shouldMute ||
+            targetId in currentPreferences.busyAuthorIds
+        ) return
+
+        val preferencesGeneration = publicFeedPreferencesSessionGeneration
+        publicFeedPreferencesState.value = currentPreferences.copy(
+            busyAuthorIds = currentPreferences.busyAuthorIds + targetId,
+            message = null
+        )
+        if (publicProfileDetailState.value.targetUserId == targetId) {
+            publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = null)
+        }
+        fun finish(message: String) {
+            if (!isCurrentPublicFeedPreferencesSession(uid, preferencesGeneration) ||
+                publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY
+            ) return
+            publicFeedPreferencesState.value = publicFeedPreferencesState.value.copy(
+                busyAuthorIds = publicFeedPreferencesState.value.busyAuthorIds - targetId,
+                message = message
+            )
+            if (publicProfileDetailState.value.targetUserId == targetId) {
+                publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = message)
+            }
+        }
+        launchPublicSocialAction(uid, onUnexpectedFailure = { error ->
+            finish("No se pudo actualizar la lista de cuentas silenciadas: ${error.localizedMessage ?: "error inesperado"}")
+        }) {
+            val result = repo.setPublicAuthorMuted(targetId, shouldMute, uid)
+            if (!isCurrentPublicFeedPreferencesSession(uid, preferencesGeneration)) return@launchPublicSocialAction
+            val message = result.fold(
+                onSuccess = {
+                    if (shouldMute) {
+                        "$cleanName se ha silenciado solo en tu feed Siguiendo. No se ha bloqueado y sus publicaciones siguen disponibles en su perfil y en otras secciones."
+                    } else {
+                        "$cleanName vuelve a aparecer en tu feed Siguiendo cuando lo sigues."
+                    }
+                },
+                onFailure = { error ->
+                    "No se pudo ${if (shouldMute) "silenciar" else "quitar el silencio a"} $cleanName: ${error.localizedMessage ?: "error de conexión o permisos"}"
+                }
+            )
+            finish(message)
         }
     }
 

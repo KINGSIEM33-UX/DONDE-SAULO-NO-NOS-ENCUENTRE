@@ -2622,6 +2622,78 @@ test("Following edges are private to the follower and require an active differen
   }));
 });
 
+test("Public feed preferences are private, owner-only, exact, and non-deletable", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  const alicePreferences = aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("feed_preferences").doc("public");
+  const bobPreferences = bobDb.collection("social_graph").doc(ALICE_UID)
+    .collection("feed_preferences").doc("public");
+  const anonymousPreferences = anonymousDb.collection("social_graph").doc(ALICE_UID)
+    .collection("feed_preferences").doc("public");
+  const makePayload = (viewerId, mutedAuthorIds = [], overrides = {}) => ({
+    schemaVersion: 1,
+    viewerId,
+    mutedAuthorIds,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  });
+
+  await assertSucceeds(alicePreferences.get());
+  await assertFails(bobPreferences.get());
+  await assertFails(eveDb.collection("social_graph").doc(ALICE_UID)
+    .collection("feed_preferences").doc("public").get());
+  await assertFails(anonymousPreferences.get());
+  await assertFails(aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("feed_preferences").doc("other").get());
+  await assertFails(aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("feed_preferences").get());
+
+  await assertSucceeds(alicePreferences.set(makePayload(ALICE_UID)));
+  await assertSucceeds(alicePreferences.set(makePayload(ALICE_UID, [BOB_UID, CAROL_UID])));
+  const stored = await assertSucceeds(alicePreferences.get());
+  assert.deepEqual(stored.get("mutedAuthorIds"), [BOB_UID, CAROL_UID]);
+  const maximumAllowedAuthors = Array.from({ length: 20 }, (_, index) => `author_${index}`);
+  await assertSucceeds(alicePreferences.set(makePayload(ALICE_UID, maximumAllowedAuthors)));
+  await assertSucceeds(alicePreferences.set(makePayload(ALICE_UID, [BOB_UID, CAROL_UID])));
+
+  await assertFails(alicePreferences.set(makePayload(ALICE_UID, [ALICE_UID])));
+  await assertFails(alicePreferences.set(makePayload(ALICE_UID, [BOB_UID, BOB_UID])));
+  await assertFails(alicePreferences.set(makePayload(ALICE_UID, ["bad/id"])));
+  await assertFails(alicePreferences.set(makePayload(ALICE_UID, [42])));
+  await assertFails(alicePreferences.set(makePayload(ALICE_UID, [BOB_UID, 42, CAROL_UID])));
+  await assertFails(alicePreferences.set(makePayload(ALICE_UID, "not-a-list")));
+  const tooManyAuthors = Array.from({ length: 21 }, (_, index) => `author_${index}`);
+  await assertFails(alicePreferences.set(makePayload(ALICE_UID, tooManyAuthors)));
+  await assertFails(alicePreferences.set(makePayload(ALICE_UID, [BOB_UID], { extra: "private" })));
+  await assertFails(alicePreferences.set(makePayload(BOB_UID, [CAROL_UID])));
+  await assertFails(alicePreferences.set(makePayload(ALICE_UID, [BOB_UID], { schemaVersion: 2 })));
+  await assertFails(alicePreferences.set({
+    ...makePayload(ALICE_UID, [BOB_UID]),
+    updatedAt: new Date("2020-01-01T00:00:00.000Z"),
+  }));
+  await assertFails(alicePreferences.delete());
+
+  await assertFails(bobDb.collection("social_graph").doc(ALICE_UID)
+    .collection("feed_preferences").doc("public").set(makePayload(ALICE_UID, [CAROL_UID])));
+  await assertFails(eveDb.collection("social_graph").doc(ALICE_UID)
+    .collection("feed_preferences").doc("public").set(makePayload(ALICE_UID)));
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("social_graph").doc(ALICE_UID)
+      .collection("feed_preferences").doc("public").set({
+        schemaVersion: 1,
+        viewerId: ALICE_UID,
+        mutedAuthorIds: [BOB_UID],
+        updatedAt: new Date(),
+        unexpected: true,
+      });
+  });
+  await assertFails(alicePreferences.get());
+});
+
 test("Public text posts use an independent public collection with strict author and payload boundaries", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();

@@ -780,6 +780,48 @@ service cloud.firestore {
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
+    function isValidPublicFeedAuthorIdsChunk0(ids) {
+      return (ids.size() <= 0 || ids[0] is string) &&
+             (ids.size() <= 1 || ids[1] is string) &&
+             (ids.size() <= 2 || ids[2] is string) &&
+             (ids.size() <= 3 || ids[3] is string) &&
+             (ids.size() <= 4 || ids[4] is string) &&
+             (ids.size() <= 5 || ids[5] is string) &&
+             (ids.size() <= 6 || ids[6] is string) &&
+             (ids.size() <= 7 || ids[7] is string) &&
+             (ids.size() <= 8 || ids[8] is string) &&
+             (ids.size() <= 9 || ids[9] is string);
+    }
+
+    function isValidPublicFeedAuthorIdsChunk1(ids) {
+      return (ids.size() <= 10 || ids[10] is string) &&
+             (ids.size() <= 11 || ids[11] is string) &&
+             (ids.size() <= 12 || ids[12] is string) &&
+             (ids.size() <= 13 || ids[13] is string) &&
+             (ids.size() <= 14 || ids[14] is string) &&
+             (ids.size() <= 15 || ids[15] is string) &&
+             (ids.size() <= 16 || ids[16] is string) &&
+             (ids.size() <= 17 || ids[17] is string) &&
+             (ids.size() <= 18 || ids[18] is string) &&
+             (ids.size() <= 19 || ids[19] is string);
+    }
+
+    function isValidPublicFeedAuthorIds(ids) {
+      return ids is list && ids.size() <= 20 &&
+             ids.join(',').matches('^([a-zA-Z0-9_\\-]{1,128}(,[a-zA-Z0-9_\\-]{1,128}){0,19})?$') &&
+             ids.toSet().size() == ids.size() &&
+             isValidPublicFeedAuthorIdsChunk0(ids) && isValidPublicFeedAuthorIdsChunk1(ids);
+    }
+
+    function isValidPublicFeedPreferences(data, viewerId) {
+      return data.keys().hasAll(['schemaVersion', 'viewerId', 'mutedAuthorIds', 'updatedAt']) &&
+             data.keys().hasOnly(['schemaVersion', 'viewerId', 'mutedAuthorIds', 'updatedAt']) &&
+             isValidId(viewerId) && data.schemaVersion == 1 && data.viewerId == viewerId &&
+             isValidPublicFeedAuthorIds(data.mutedAuthorIds) &&
+             !data.mutedAuthorIds.hasAny([viewerId]) &&
+             data.updatedAt is timestamp;
+    }
+
     // Reads validate stored shape; create/edit rules below bind write timestamps to request.time.
     function isValidPublicPost(data, postId) {
       return data.keys().hasAll([
@@ -1120,6 +1162,26 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(followerId) && isValidId(followedId) &&
                        request.auth.uid == followerId &&
                        isValidFollowingEntry(existing(), followerId, followedId);
+    }
+
+    match /social_graph/{viewerId}/feed_preferences/{preferenceId} {
+      allow get: if isSignedIn() && isValidId(viewerId) && request.auth.uid == viewerId &&
+                    preferenceId == 'public' &&
+                    (resource == null || isValidPublicFeedPreferences(existing(), viewerId));
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(viewerId) && request.auth.uid == viewerId &&
+                       preferenceId == 'public' &&
+                       isValidPublicFeedPreferences(incoming(), viewerId) &&
+                       incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(viewerId) && request.auth.uid == viewerId &&
+                       preferenceId == 'public' &&
+                       isValidPublicFeedPreferences(existing(), viewerId) &&
+                       isValidPublicFeedPreferences(incoming(), viewerId) &&
+                       incoming().schemaVersion == existing().schemaVersion &&
+                       incoming().viewerId == existing().viewerId &&
+                       incoming().updatedAt == request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['mutedAuthorIds', 'updatedAt']);
+      allow delete: if false;
     }
 
     match /public_feed_indexes/{authorId} {

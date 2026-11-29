@@ -245,4 +245,98 @@ class PublicSocialModelsTest {
         assertThat(PublicFollowingFeedPaging.PAGE_SIZE).isEqualTo(20)
         assertThat(PublicFollowingFeedPaging.MAX_SNAPSHOT_POSTS).isEqualTo(60)
     }
+
+    @Test
+    fun publicFeedPreferencesHaveAnExactPrivatePayloadAndRoundTrip() {
+        val payload = PublicFeedPreferences.toWriteMap("alice_123", setOf("carol_789", "bob_456"))
+
+        assertThat(payload.keys).containsExactly("schemaVersion", "viewerId", "mutedAuthorIds", "updatedAt")
+        assertThat(payload["schemaVersion"]).isEqualTo(PublicFeedPreferences.CURRENT_SCHEMA_VERSION)
+        assertThat(payload["viewerId"]).isEqualTo("alice_123")
+        assertThat(payload["mutedAuthorIds"]).isEqualTo(listOf("bob_456", "carol_789"))
+        assertThat(payload["updatedAt"]).isInstanceOf(com.google.firebase.firestore.FieldValue::class.java)
+
+        val stored = payload + ("updatedAt" to Timestamp(10, 0))
+        val parsed = PublicFeedPreferences.fromStoredFields("public", "alice_123", stored)
+        assertThat(parsed.viewerId).isEqualTo("alice_123")
+        assertThat(parsed.mutedAuthorIds).containsExactly("bob_456", "carol_789")
+        assertThat(PublicFeedPreferences.fromStoredFields(
+            "public",
+            "alice_123",
+            PublicFeedPreferences.toWriteMap("alice_123", emptySet()) + ("updatedAt" to Timestamp(11, 0))
+        ).mutedAuthorIds).isEmpty()
+    }
+
+    @Test
+    fun publicFeedPreferencesRejectMalformedOwnerIdsListsAndTimestamps() {
+        val valid = mapOf(
+            "schemaVersion" to PublicFeedPreferences.CURRENT_SCHEMA_VERSION,
+            "viewerId" to "alice_123",
+            "mutedAuthorIds" to listOf("bob_456"),
+            "updatedAt" to Timestamp(10, 0)
+        )
+
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.fromStoredFields("wrong", "alice_123", valid)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.fromStoredFields("public", "alice_123", valid + ("extra" to true))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.fromStoredFields("public", "alice_123", valid + ("viewerId" to "bob_456"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.fromStoredFields("public", "alice_123", valid + ("schemaVersion" to 1.5))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.fromStoredFields("public", "alice_123", valid + ("updatedAt" to "not-a-timestamp"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.fromStoredFields("public", "alice_123", valid + ("mutedAuthorIds" to listOf("bob_456", "bob_456")))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.fromStoredFields("public", "alice_123", valid + ("mutedAuthorIds" to listOf("alice_123")))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.fromStoredFields("public", "alice_123", valid + ("mutedAuthorIds" to listOf("bad/id")))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.fromStoredFields("public", "alice_123", valid + ("mutedAuthorIds" to listOf("bob_456", 42)))
+        }
+        val maximumAllowedIds = (0 until PublicFeedPreferences.MAX_MUTED_PUBLIC_AUTHORS)
+            .map { "author_${it.toString().padStart(3, '0')}" }
+        val maximumPayload = PublicFeedPreferences.toWriteMap("alice_123", maximumAllowedIds.toSet())
+        assertThat(PublicFeedPreferences.fromStoredFields(
+            "public",
+            "alice_123",
+            maximumPayload + ("updatedAt" to Timestamp(12, 0))
+        ).mutedAuthorIds).hasSize(PublicFeedPreferences.MAX_MUTED_PUBLIC_AUTHORS)
+        val oversized = (0..PublicFeedPreferences.MAX_MUTED_PUBLIC_AUTHORS)
+            .map { "author_${it.toString().padStart(3, '0')}" }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.fromStoredFields("public", "alice_123", valid + ("mutedAuthorIds" to oversized))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.toWriteMap("alice_123", oversized.toSet())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.toWriteMap("alice_123", setOf("alice_123"))
+        }
+    }
+
+    @Test
+    fun effectiveFollowingFeedAuthorsExcludeMutedAccountsButAlwaysIncludeViewer() {
+        val authors = effectivePublicFeedAuthors(
+            viewerId = "alice_123",
+            followedIds = listOf("bob_456", "carol_789", "bob_456", "alice_123", "bad/id"),
+            mutedAuthorIds = setOf("bob_456", "alice_123", "bad/id")
+        )
+
+        assertThat(authors).containsExactly("carol_789", "alice_123").inOrder()
+        assertThat(effectivePublicFeedAuthors("alice_123", emptyList(), emptySet()))
+            .containsExactly("alice_123")
+        assertThrows(IllegalArgumentException::class.java) {
+            effectivePublicFeedAuthors("bad/id", emptyList(), emptySet())
+        }
+    }
 }

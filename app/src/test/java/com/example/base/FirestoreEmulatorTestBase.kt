@@ -33,8 +33,9 @@ abstract class FirestoreEmulatorTestBase {
     @Before
     open fun setUpFirebase() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val resId = context.resources.getIdentifier("firestore_database_id", "string", context.packageName)
-        databaseId = if (resId != 0) context.getString(resId) else "demo-database"
+        // The Firestore Emulator implicitly creates unknown named databases with open Rules.
+        // Keep integration tests on the configured default database, which loads firestore.rules.
+        databaseId = "(default)"
         val (firestoreHost, firestorePort) = parseEmulatorEndpoint(
             "FIRESTORE_EMULATOR_HOST",
             "127.0.0.1:8086"
@@ -53,7 +54,7 @@ abstract class FirestoreEmulatorTestBase {
                     .setApiKey("fake-api-key-for-emulator")
                     .build()
             )
-            val newFirestore = FirebaseFirestore.getInstance(newApp, databaseId)
+            val newFirestore = FirebaseFirestore.getInstance(newApp)
             newFirestore.useEmulator(firestoreHost, firestorePort)
             newFirestore.firestoreSettings = FirebaseFirestoreSettings.Builder()
                 .setLocalCacheSettings(MemoryCacheSettings.newBuilder().build())
@@ -66,7 +67,10 @@ abstract class FirestoreEmulatorTestBase {
             FirebaseApp.getInstance()
         }
 
-        firestore = FirebaseFirestore.getInstance(app, databaseId)
+        check(app.options.projectId == PROJECT_ID) {
+            "Firestore integration tests must use the isolated emulator project $PROJECT_ID"
+        }
+        firestore = FirebaseFirestore.getInstance(app)
         auth = FirebaseAuth.getInstance(app)
     }
 

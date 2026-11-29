@@ -64,6 +64,9 @@ import com.example.data.PublicContentReportReason
 import com.example.data.PublicContentReportState
 import com.example.data.PublicContentReportSubmission
 import com.example.data.PublicContentReportTarget
+import com.example.data.FollowingEntry
+import com.example.data.PublicFeedPreferencesState
+import com.example.data.PublicFeedPreferencesStatus
 import com.example.data.PublicFeedStatus
 import com.example.data.PublicPost
 import com.example.data.PublicPostComment
@@ -133,6 +136,7 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
     val ownProfile by viewModel.publicProfile.collectAsStateWithLifecycle()
     val following by viewModel.followingEntries.collectAsStateWithLifecycle()
     val feed by viewModel.publicFeedState.collectAsStateWithLifecycle()
+    val feedPreferences by viewModel.publicFeedPreferencesState.collectAsStateWithLifecycle()
     val postLikeStates by viewModel.publicPostLikeStates.collectAsStateWithLifecycle()
     val postSaveStates by viewModel.publicPostSaveStates.collectAsStateWithLifecycle()
     val savedPosts by viewModel.savedPostsState.collectAsStateWithLifecycle()
@@ -265,9 +269,15 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                                 (profileDetail.profile == null && selectedProfileUserId == activeUid),
                             isFollowing = profileDetail.profile?.userId?.let { it in followingIds } == true,
                             isBusy = profileDetail.profile?.userId?.let { it in search.busyUserIds } == true,
+                            isMuted = selectedProfileUserId?.let { it in feedPreferences.mutedAuthorIds } == true,
+                            isMuteBusy = selectedProfileUserId?.let { it in feedPreferences.busyAuthorIds } == true,
+                            isMuteEnabled = feedPreferences.status == PublicFeedPreferencesStatus.READY,
                             notice = profileDetail.notice,
                             actionMessage = profileDetail.actionMessage,
-                            onFollowChanged = viewModel::setFollowing
+                            onFollowChanged = viewModel::setFollowing,
+                            onMuteChanged = { targetId, name, shouldMute ->
+                                viewModel.setPublicAuthorMuted(targetId, name, shouldMute)
+                            }
                         )
                     }
                     if (profileDetail.status == PublicProfileDetailStatus.ERROR) {
@@ -383,6 +393,13 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                 }
             }
 
+            if (mode == PublicSocialMode.FOLLOWING) {
+                MutedPublicAccountsSection(
+                    following = following,
+                    state = feedPreferences,
+                    onUnmute = { targetId, name -> viewModel.setPublicAuthorMuted(targetId, name, false) }
+                )
+            }
             feed.actionMessage?.let { SocialInfoCard(it) }
             if (mode == PublicSocialMode.FOLLOWING) {
                 NewerPublicFollowingPostsButton(
@@ -552,15 +569,108 @@ internal fun PublicProfileCard(
 }
 
 @Composable
-private fun PublicProfileDetailHeader(
+internal fun MutedPublicAccountsSection(
+    following: List<FollowingEntry>,
+    state: PublicFeedPreferencesState,
+    onUnmute: (String, String) -> Unit
+) {
+    var showManager by remember { mutableStateOf(false) }
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            TextButton(
+                onClick = { showManager = true },
+                enabled = state.status == PublicFeedPreferencesStatus.READY,
+                modifier = Modifier.testTag("public_muted_accounts_manage")
+            ) {
+                Text("Cuentas silenciadas (${state.mutedAuthorIds.size})")
+            }
+            Text(
+                "El silencio solo afecta al feed Siguiendo. No bloquea cuentas ni cambia la privacidad de sus publicaciones.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            state.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+    if (showManager) {
+        AlertDialog(
+            onDismissRequest = { showManager = false },
+            title = { Text("Cuentas silenciadas") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Solo se ocultan del feed Siguiendo. Puedes quitar el silencio aunque ya no sigas la cuenta.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    when (state.status) {
+                        PublicFeedPreferencesStatus.SIGNED_OUT -> Text("Inicia sesión para gestionar esta lista.")
+                        PublicFeedPreferencesStatus.LOADING -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+                        PublicFeedPreferencesStatus.ERROR -> Text(state.message ?: "No se pudo cargar la lista privada.")
+                        PublicFeedPreferencesStatus.READY -> {
+                            if (state.mutedAuthorIds.isEmpty()) {
+                                Text("No has silenciado ninguna cuenta.")
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    items(state.mutedAuthorIds.sorted(), key = { it }) { authorId ->
+                                        val entry = following.firstOrNull { it.followedId == authorId }
+                                        val name = entry?.followedUsername?.takeIf { it.isNotBlank() }
+                                            ?: "Cuenta no seguida"
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            PublicAvatar(name, entry?.followedAvatarUrl.orEmpty(), modifier = Modifier.size(36.dp))
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(if (entry == null) name else "@$name", fontWeight = FontWeight.SemiBold)
+                                                if (entry == null) {
+                                                    Text("ID: $authorId", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onUnmute(authorId, name) },
+                                                enabled = authorId !in state.busyAuthorIds,
+                                                modifier = Modifier.testTag("public_muted_author_$authorId")
+                                            ) {
+                                                if (authorId in state.busyAuthorIds) {
+                                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                                } else Text("Quitar silencio")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showManager = false }) { Text("Cerrar") }
+            }
+        )
+    }
+}
+
+@Composable
+internal fun PublicProfileDetailHeader(
     profile: PublicProfile?,
     fallbackPost: PublicPost?,
     isOwnProfile: Boolean,
     isFollowing: Boolean,
     isBusy: Boolean,
+    isMuted: Boolean,
+    isMuteBusy: Boolean,
+    isMuteEnabled: Boolean,
     notice: String?,
     actionMessage: String?,
-    onFollowChanged: (PublicProfile, Boolean) -> Unit
+    onFollowChanged: (PublicProfile, Boolean) -> Unit,
+    onMuteChanged: (String, String, Boolean) -> Unit
 ) {
     val name = profile?.username ?: fallbackPost?.authorName ?: "Perfil público"
     val avatarUrl = profile?.avatarUrl ?: fallbackPost?.authorAvatarUrl.orEmpty()
@@ -588,6 +698,23 @@ private fun PublicProfileDetailHeader(
                 ) {
                     if (isBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                     else Text(if (isFollowing) "Siguiendo" else "Seguir")
+                }
+                if (isFollowing || isMuted) {
+                    OutlinedButton(
+                        onClick = { onMuteChanged(profile.userId, name, !isMuted) },
+                        enabled = !isMuteBusy && isMuteEnabled,
+                        modifier = Modifier.fillMaxWidth().testTag("public_profile_detail_mute").semantics {
+                            contentDescription = if (isMuted) "Quitar silencio a @$name en el feed Siguiendo" else "Silenciar a @$name solo en el feed Siguiendo"
+                        }
+                    ) {
+                        if (isMuteBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        else Text(if (isMuted) "Quitar silencio" else "Silenciar en Siguiendo")
+                    }
+                    Text(
+                        "Esto solo oculta sus publicaciones del feed Siguiendo. No bloquea la cuenta ni cambia quién puede ver las publicaciones.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
             Text("Publicaciones recientes · se muestran hasta 60", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
