@@ -138,6 +138,122 @@ test('restricted writer refuses existing parents that are not private, existing 
   assert.throws(() => writeJsonRestricted(link, { changed: true }), /OUTPUT_EXISTS/); assert.throws(() => writeJsonRestricted(target, { changed: true }, { input: target }), /OUTPUT_EXISTS/); assert.equal(fs.readFileSync(target, 'utf8'), 'do-not-touch'); assert.equal(fs.statSync(root).mode & 0o777, 0o700);
 });
 
+test('restricted writer preserves a competing file when O_EXCL loses an injected race', () => {
+  const root = privateTempDir(); const out = path.join(root, 'raced.json'); const competingBytes = '{\"owner\":\"other\"}\n';
+  const originalOpenSync = fs.openSync;
+  let injected = false;
+  fs.openSync = function (...args) {
+    if (!injected && args[0] === out && (args[1] & fs.constants.O_EXCL)) {
+      injected = true;
+      fs.writeFileSync(out, competingBytes, { mode: 0o600, flag: 'wx' });
+      const error = new Error('injected EEXIST race'); error.code = 'EEXIST'; throw error;
+    }
+    return originalOpenSync.apply(this, args);
+  };
+  try {
+    assert.throws(() => writeJsonRestricted(out, { owner: 'this invocation' }), /OUTPUT_EXISTS/);
+  } finally {
+    fs.openSync = originalOpenSync;
+  }
+  assert.equal(injected, true);
+  assert.equal(fs.readFileSync(out, 'utf8'), competingBytes);
+});
+
+test('restricted writer does not delete a replacement after a failed write', () => {
+  const root = privateTempDir(); const out = path.join(root, 'report.json'); const moved = path.join(root, 'partial.json');
+  const originalWrite = fs.writeFileSync;
+  let injected = false;
+  fs.writeFileSync = function (...args) {
+    if (!injected && typeof args[0] === 'number') {
+      injected = true;
+      fs.renameSync(out, moved);
+      originalWrite.call(fs, out, 'other-owner', { mode: 0o600, flag: 'wx' });
+      throw new Error('injected write failure');
+    }
+    return originalWrite.apply(this, args);
+  };
+  try {
+    assert.throws(() => writeJsonRestricted(out, { ok: true }), /INVALID_PATH/);
+  } finally {
+    fs.writeFileSync = originalWrite;
+  }
+  assert.equal(injected, true);
+  assert.equal(fs.readFileSync(out, 'utf8'), 'other-owner');
+});
+
 test('source has no Firebase/Admin SDK, network, mutation, or migration disposition surface', () => {
   const source = fs.readFileSync(path.join(__dirname, 'legacy-migration.js'), 'utf8'); const forbiddenDependencies = new RegExp(['firebase', 'admin'].join('-') + '|@google-cloud/' + 'firestore|fetch\\s*\\(|' + 'http' + 's?:\\/\\/'); const forbiddenMutation = new RegExp('apply-emulator|confirm-emulator-write|firestore\\.(set|update|create|delete)\\s*\\('); assert.doesNotMatch(source, forbiddenDependencies); assert.doesNotMatch(source, forbiddenMutation); assert.equal(source.includes(forbiddenDisposition), false);
+});
+
+const { verifyPlan, parseCli } = require('./legacy-migration.js');
+const childProcess = require('node:child_process');
+
+function writeTempJson(dir, name, value) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, JSON.stringify(value));
+  return file;
+}
+
+test('verify-plan accepts only the exact recomputed non-executable zero-operation plan', () => {
+  const dir = privateTempDir();
+  const snapshotFile = writeTempJson(dir, 'snapshot.json', clean);
+  const planValue = plan(clean);
+  const planFile = writeTempJson(dir, 'plan.json', planValue);
+  const report = verifyPlan(snapshotFile, planFile);
+  assert.equal(report.verified, true);
+  assert.equal(report.integrityOnly, true);
+  assert.equal(report.readinessEvaluated, false);
+  assert.equal(report.approvalGranted, false);
+  assert.equal(report.recomputedPlanDigest, planValue.planDigest);
+  assert.match(report.statement, /integrity only/);
+  assert.match(report.statement, /not authentication/);
+  assert.equal(Object.isFrozen(report), true);
+});
+
+test('verify-plan rejects stale snapshots, changed issues, tampering, executable plans, and operations', () => {
+  const dir = privateTempDir();
+  const snapshotFile = writeTempJson(dir, 'snapshot.json', clean);
+  const original = plan(clean);
+  const cases = [
+    { name: 'stale', value: { ...original, sourceDigest: '0'.repeat(64) }, code: ISSUE.PLAN_MISMATCH },
+    { name: 'issue-change', value: { ...original, issueCodes: ['TAMPERED'] }, code: ISSUE.PLAN_MISMATCH },
+    { name: 'tampered-digest', value: { ...original, planDigest: 'f'.repeat(64) }, code: ISSUE.PLAN_MISMATCH },
+    { name: 'executable', value: { ...original, executable: true }, code: ISSUE.PLAN_EXECUTABLE },
+    { name: 'operation', value: { ...original, operations: [{ operation: 'delete', path: '/groups/x' }] }, code: ISSUE.PLAN_OPERATIONS },
+    { name: 'malformed', value: { executable: false, operations: [] }, code: ISSUE.PLAN_MISMATCH }
+  ];
+  for (const item of cases) {
+    const file = writeTempJson(dir, `${item.name}.json`, item.value);
+    assert.throws(() => verifyPlan(snapshotFile, file), new RegExp(item.code));
+  }
+});
+
+test('verify-plan rejects malformed, oversized, and symlinked plan inputs without following links', () => {
+  const dir = privateTempDir();
+  const snapshotFile = writeTempJson(dir, 'snapshot.json', clean);
+  const malformed = path.join(dir, 'malformed.json'); fs.writeFileSync(malformed, '{not-json');
+  assert.throws(() => verifyPlan(snapshotFile, malformed), /INVALID_PLAN/);
+  const oversized = path.join(dir, 'oversized.json'); fs.writeFileSync(oversized, '{"x":"' + 'x'.repeat(8 * 1024 * 1024) + '"}');
+  assert.throws(() => verifyPlan(snapshotFile, oversized), /PLAN_TOO_LARGE/);
+  const real = writeTempJson(dir, 'real.json', plan(clean));
+  const link = path.join(dir, 'plan-link.json'); fs.symlinkSync(real, link);
+  assert.throws(() => verifyPlan(snapshotFile, link), /INVALID_PATH/);
+});
+
+test('CLI contract is strict and verify-plan writes a private immutable integrity report', () => {
+  assert.throws(() => parseCli(['verify-plan', '--input', '/tmp/a', '--output', '/tmp/b']), /CLI_CONTRACT/);
+  assert.throws(() => parseCli(['plan', '--input', '/tmp/a', '--output', '/tmp/b', '--extra', 'x']), /CLI_CONTRACT/);
+  assert.throws(() => parseCli(['verify-plan', '--input', '/tmp/a', '--plan', '/tmp/p', '--plan', '/tmp/q', '--output', '/tmp/b']), /CLI_CONTRACT/);
+  const dir = privateTempDir();
+  const snapshot = writeTempJson(dir, 'snapshot.json', clean);
+  const planFile = writeTempJson(dir, 'plan.json', plan(clean));
+  const output = path.join(dir, 'verification.json');
+  const result = childProcess.spawnSync(process.execPath, [path.join(__dirname, 'legacy-migration.js'), 'verify-plan', '--input', snapshot, '--plan', planFile, '--output', output], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const written = JSON.parse(fs.readFileSync(output, 'utf8'));
+  assert.equal(written.mode, 'offline-integrity-only');
+  assert.equal(fs.statSync(output).mode & 0o777, 0o600);
+  const bad = childProcess.spawnSync(process.execPath, [path.join(__dirname, 'legacy-migration.js'), 'verify-plan', '--input', snapshot, '--plan', planFile, '--output', path.join(dir, 'bad.json'), '--unexpected'], { encoding: 'utf8' });
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /CLI_CONTRACT/);
 });

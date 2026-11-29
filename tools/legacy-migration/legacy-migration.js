@@ -16,7 +16,7 @@ const ISSUE = Object.freeze({
   RSV_PATH_MISMATCH: 'RSVP_PATH_MISMATCH', ORPHAN_RSVP: 'ORPHAN_RSVP', RSVP_CONFLICT: 'RSVP_CONFLICT',
   INVALID_RSVP: 'INVALID_RSVP', UNSUPPORTED_SHAPE: 'UNSUPPORTED_SHAPE', MISSING_GENERATION: 'MISSING_GENERATION',
   MEMBERSHIP_DUPLICATE: 'MEMBERSHIP_DUPLICATE', MEMBERSHIP_MISSING_DOC: 'MEMBERSHIP_MISSING_DOC', MEMBERSHIP_EXTRA_DOC: 'MEMBERSHIP_EXTRA_DOC',
-  OUTPUT_EXISTS: 'OUTPUT_EXISTS', INCOMPLETE_REPORT: 'INCOMPLETE_REPORT'
+  OUTPUT_EXISTS: 'OUTPUT_EXISTS', INCOMPLETE_REPORT: 'INCOMPLETE_REPORT', PLAN_TOO_LARGE: 'PLAN_TOO_LARGE', INVALID_PLAN: 'INVALID_PLAN', PLAN_EXECUTABLE: 'PLAN_EXECUTABLE', PLAN_OPERATIONS: 'PLAN_OPERATIONS', PLAN_MISMATCH: 'PLAN_MISMATCH', CLI_CONTRACT: 'CLI_CONTRACT'
 });
 const DISPOSITION = Object.freeze({ PRESERVE_UNTOUCHED: 'PRESERVE_UNTOUCHED', QUARANTINE: 'QUARANTINE', BLOCK_GROUP: 'BLOCK_GROUP' });
 const KNOWN_ROOTS = new Set(['groups', 'groups_id_registry', 'group_invites', 'outings', 'chat_messages', 'stories', 'group_posts']);
@@ -25,7 +25,7 @@ const PRIVATE_KEYS = /token|invite(code)?|credential|password|secret|accesskey|a
 const CONTENT_KEYS = /content|body|message|description|caption|text|title|name/i;
 const ROLES = new Set(['OWNER', 'ADMIN', 'MEMBER']);
 const RSVP_CHOICES = new Set(['YES', 'NO', 'MAYBE']);
-const LIMITS = Object.freeze({ inputBytes: 16 * 1024 * 1024, documents: 100000, fieldsPerDocument: 1000, nesting: 64, stringBytes: 1024 * 1024, arrayItems: 10000, mapFields: 10000 });
+const LIMITS = Object.freeze({ inputBytes: 16 * 1024 * 1024, planBytes: 8 * 1024 * 1024, documents: 100000, fieldsPerDocument: 1000, nesting: 64, stringBytes: 1024 * 1024, arrayItems: 10000, mapFields: 10000 });
 
 function fail(code, message) { const e = new Error(`${code}: ${message}`); e.code = code; throw e; }
 function isObject(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
@@ -150,9 +150,58 @@ function inventory(snapshotInput) {
   const report = { formatVersion: 2, toolVersion: TOOL_VERSION, mode: 'offline-read-only', sourceDigest: snapshot.digest, documentCount: snapshot.documents.length, documents: records.sort((a, b) => a.path.localeCompare(b.path)), issueCodes: [...new Set([...records.flatMap(r => r.issueCodes), ...globalIssues.map(x => x.code)])].sort(), redaction: { untrustedIdentifiers: 'opaque-hash', untrustedFieldNames: 'opaque-hash', rawValues: 'never emitted', safeSchemaKeys: [...SAFE_FIELDS].sort() }, complete: !globalIncomplete, execution: 'NO_EXECUTION' }; report.reportDigest = sha256(stableJson(report)); return report;
 }
 function plan(snapshotInput) { const snapshot = parseSnapshot(snapshotInput), inv = inventory(snapshot); const groups = inv.documents.filter(r => r.groupId).map(r => ({ groupId: r.groupId, classification: 'TENTATIVE', tentative: true, execution: 'NO_EXECUTION', disposition: inv.complete ? r.disposition : DISPOSITION.BLOCK_GROUP, issueCodes: r.issueCodes })).sort((a, b) => a.groupId.localeCompare(b.groupId)); const output = { formatVersion: 2, toolVersion: TOOL_VERSION, mode: 'analysis-only-unresolved', executable: false, sourceDigest: snapshot.digest, inventoryDigest: inv.reportDigest, groups, operations: [], conflicts: inv.documents.filter(r => r.issues.length).map(r => ({ path: r.path, issueCodes: r.issueCodes, disposition: r.disposition })), preconditions: { sourceDigest: snapshot.digest, noDeletes: true, noNetwork: true, noFirebaseAdminSdk: true, analysisOnly: true, operationsAreEmpty: true }, limitations: ['No mutation operation is emitted.', 'Every group is tentative and marked NO_EXECUTION.', 'Opaque hashes prevent identifiers, field names, path segments, and values from appearing in reports.', 'Node descriptor checks reduce but cannot eliminate TOCTOU races; this tool makes no race-proof security claim.'] }; output.planDigest = sha256(stableJson(output)); return output; }
+function readPlanFile(input) {
+  if (!path.isAbsolute(input)) fail(ISSUE.INVALID_PATH, 'plan path must be absolute');
+  let fd; try { fd = fs.openSync(input, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch { fail(ISSUE.INVALID_PATH, 'plan path is unavailable or symlinked'); }
+  try {
+    const opened = fs.fstatSync(fd); const named = fs.lstatSync(input);
+    if (!opened.isFile() || named.isSymbolicLink() || opened.dev !== named.dev || opened.ino !== named.ino) fail(ISSUE.INVALID_PATH, 'plan changed or is not a regular file');
+    if (opened.size > LIMITS.planBytes) fail(ISSUE.PLAN_TOO_LARGE, 'plan exceeds byte limit');
+    let raw; try { raw = JSON.parse(fs.readFileSync(fd, 'utf8')); } catch { fail(ISSUE.INVALID_PLAN, 'plan is not valid JSON'); }
+    if (!isObject(raw) || Array.isArray(raw)) fail(ISSUE.INVALID_PLAN, 'plan must be a JSON object');
+    return raw;
+  } finally { fs.closeSync(fd); }
+}
+function verifyPlan(snapshotInput, planInput) {
+  const supplied = typeof planInput === 'string' ? readPlanFile(planInput) : planInput;
+  if (!isObject(supplied) || Array.isArray(supplied)) fail(ISSUE.INVALID_PLAN, 'plan must be a JSON object');
+  if (supplied.executable !== false) fail(ISSUE.PLAN_EXECUTABLE, 'plan must explicitly be non-executable');
+  if (!Array.isArray(supplied.operations)) fail(ISSUE.INVALID_PLAN, 'plan operations must be an array');
+  if (supplied.operations.length !== 0) fail(ISSUE.PLAN_OPERATIONS, 'plan contains operations');
+  const recomputed = plan(snapshotInput);
+  if (stableJson(supplied) !== stableJson(recomputed)) fail(ISSUE.PLAN_MISMATCH, 'plan does not exactly match recomputation from supplied snapshot');
+  const report = {
+    formatVersion: 1,
+    toolVersion: TOOL_VERSION,
+    mode: 'offline-integrity-only',
+    verified: true,
+    integrityOnly: true,
+    readinessEvaluated: false,
+    approvalGranted: false,
+    recomputedPlanDigest: recomputed.planDigest,
+    sourceDigest: recomputed.sourceDigest,
+    statement: 'This verifies analysis-plan integrity only; it does not verify migration readiness or grant approval. Recomputation is not authentication or provenance.',
+    execution: 'NO_EXECUTION'
+  };
+  report.reportDigest = sha256(stableJson(report));
+  return Object.freeze(report);
+}
+function parseCli(argv) {
+  const mode = argv[0];
+  if (!['inventory', 'plan', 'verify-plan'].includes(mode)) fail(ISSUE.CLI_CONTRACT, 'unsupported command');
+  const allowed = mode === 'verify-plan' ? new Set(['--input', '--plan', '--output']) : new Set(['--input', '--output']);
+  const values = {};
+  for (let i = 1; i < argv.length; i += 2) {
+    const flag = argv[i];
+    if (!allowed.has(flag) || !argv[i + 1] || argv[i + 1].startsWith('--') || values[flag]) fail(ISSUE.CLI_CONTRACT, 'expected each option exactly once with a value');
+    values[flag] = argv[i + 1];
+  }
+  for (const flag of allowed) if (!values[flag]) fail(ISSUE.CLI_CONTRACT, `missing ${flag}`);
+  return { mode, input: values['--input'], plan: values['--plan'], output: values['--output'] };
+}
 function validateFsPath(file) { if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0')) fail(ISSUE.INVALID_PATH, 'output path must be absolute'); }
 function ensurePrivateDirectory(dir) { validateFsPath(dir); let stat; try { stat = fs.lstatSync(dir); } catch (e) { if (e.code !== 'ENOENT') fail(ISSUE.INVALID_PATH, 'output directory unavailable'); const parent = path.dirname(dir); ensurePrivateDirectory(parent); try { fs.mkdirSync(dir, { mode: 0o700 }); } catch { fail(ISSUE.INVALID_PATH, 'output directory could not be created'); } stat = fs.lstatSync(dir); } if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) fail(ISSUE.INVALID_PATH, 'output directory must be an existing private directory'); }
-function writeJsonRestricted(file, value, options = {}) { validateFsPath(file); ensurePrivateDirectory(path.dirname(file)); let existing; try { existing = fs.lstatSync(file); } catch (e) { if (e.code !== 'ENOENT') fail(ISSUE.INVALID_PATH, 'output path unavailable'); } if (existing) fail(existing.isSymbolicLink() ? ISSUE.OUTPUT_EXISTS : ISSUE.OUTPUT_EXISTS, 'refusing to overwrite existing output'); if (options.input && path.resolve(options.input) === path.resolve(file)) fail(ISSUE.INVALID_PATH, 'input and output must differ'); let fd; try { fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600); fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); } catch (e) { try { if (fd !== undefined) fs.closeSync(fd); fs.unlinkSync(file); } catch {} fail(e.code === 'EEXIST' ? ISSUE.OUTPUT_EXISTS : ISSUE.INVALID_PATH, 'output could not be created safely'); } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} } }
-function main(argv) { const [mode, ...args] = argv, inputAt = args.indexOf('--input'), outputAt = args.indexOf('--output'); if (!['inventory', 'plan'].includes(mode) || inputAt < 0 || !args[inputAt + 1] || outputAt < 0 || !args[outputAt + 1]) { console.error('Usage: legacy-migration.js inventory|plan --input SNAPSHOT.json --output REPORT.json'); process.exitCode = 2; return; } try { const result = mode === 'inventory' ? inventory(args[inputAt + 1]) : plan(args[inputAt + 1]); writeJsonRestricted(args[outputAt + 1], result, { input: args[inputAt + 1] }); console.log(`${mode} wrote report digest=${mode === 'inventory' ? result.reportDigest : result.planDigest}`); } catch (e) { console.error(e && e.code ? `${e.code}: operation failed` : 'operation failed'); process.exitCode = 1; } }
+function writeJsonRestricted(file, value, options = {}) { validateFsPath(file); ensurePrivateDirectory(path.dirname(file)); let existing; try { existing = fs.lstatSync(file); } catch (e) { if (e.code !== 'ENOENT') fail(ISSUE.INVALID_PATH, 'output path unavailable'); } if (existing) fail(existing.isSymbolicLink() ? ISSUE.OUTPUT_EXISTS : ISSUE.OUTPUT_EXISTS, 'refusing to overwrite existing output'); if (options.input && path.resolve(options.input) === path.resolve(file)) fail(ISSUE.INVALID_PATH, 'input and output must differ'); let fd; try { fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600); fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); } catch (e) { fail(e.code === 'EEXIST' ? ISSUE.OUTPUT_EXISTS : ISSUE.INVALID_PATH, 'output could not be created safely'); } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} } }
+function main(argv) { try { const cli = parseCli(argv); const result = cli.mode === 'inventory' ? inventory(cli.input) : cli.mode === 'plan' ? plan(cli.input) : verifyPlan(cli.input, cli.plan); writeJsonRestricted(cli.output, result, { input: cli.input }); console.log(`${cli.mode} wrote report digest=${cli.mode === 'inventory' ? result.reportDigest : cli.mode === 'plan' ? result.planDigest : result.reportDigest}`); } catch (e) { console.error(e && e.code ? `${e.code}: operation failed` : 'operation failed'); process.exitCode = e && e.code === ISSUE.CLI_CONTRACT ? 2 : 1; } }
 if (require.main === module) main(process.argv.slice(2));
-module.exports = { TOOL_VERSION, ISSUE, DISPOSITION, canonicalPath, typed, parseSnapshot, inventory, plan, stableJson, sha256, writeJsonRestricted };
+module.exports = { TOOL_VERSION, ISSUE, DISPOSITION, canonicalPath, typed, parseSnapshot, inventory, plan, verifyPlan, parseCli, stableJson, sha256, writeJsonRestricted };
