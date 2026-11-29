@@ -42,8 +42,14 @@ import com.example.data.FollowingEntry
 import com.example.data.PublicFeedState
 import com.example.data.PublicFeedStatus
 import com.example.data.PublicPost
+import com.example.data.PublicPostComment
+import com.example.data.PublicPostCommentCursor
+import com.example.data.PublicPostCommentsPaging
+import com.example.data.PublicPostCommentsState
+import com.example.data.PublicPostCommentsStatus
 import com.example.data.PublicProfile
 import com.example.data.PublicProfileSearchState
+import com.example.data.mergePublicPostCommentPages
 import com.example.data.RecentChapter
 import com.example.data.Repository
 import com.example.data.RsvpChoice
@@ -157,6 +163,7 @@ class MainViewModel(
     val followingEntries = MutableStateFlow<List<FollowingEntry>>(emptyList())
     val publicFeedState = MutableStateFlow(PublicFeedState())
     val publicPostLikeStates = MutableStateFlow<Map<String, PublicPostLikeState>>(emptyMap())
+    val publicPostCommentsStates = MutableStateFlow<Map<String, PublicPostCommentsState>>(emptyMap())
     val publicProfileSearchState = MutableStateFlow(PublicProfileSearchState())
     val groupPostCommentsStates = MutableStateFlow<Map<String, GroupPostCommentsState>>(emptyMap())
     val currentGroupRole = MutableStateFlow<GroupRole?>(null)
@@ -183,6 +190,15 @@ class MainViewModel(
     private val publicSocialActionJobs = mutableSetOf<Job>()
     private val publicPostLikeJobs = mutableMapOf<String, Job>()
     private var publicPostLikeSessionGeneration = 0L
+    private var publicPostCommentsObserverJob: Job? = null
+    private var publicPostCommentsLoadMoreJob: Job? = null
+    private val publicPostCommentsMutationJobs = mutableSetOf<Job>()
+    private var publicPostCommentsObservedScope: String? = null
+    private var publicPostCommentsSessionGeneration = 0L
+    private var publicPostCommentsOlderCursor: PublicPostCommentCursor? = null
+    private var publicPostCommentsRecent: List<PublicPostComment> = emptyList()
+    private var publicPostCommentsOlder: List<PublicPostComment> = emptyList()
+    private var publicPostCommentsHasStartedPagination = false
     private var publicFeedObservedAuthors: List<String>? = null
     private val groupPostLikeJobs = mutableMapOf<String, Job>()
     private var groupPostCommentsObserverJob: Job? = null
@@ -1422,6 +1438,7 @@ class MainViewModel(
     }
 
     private fun stopCloudObservers() {
+        stopPublicPostComments(clearState = true)
         clearPublicPostLikeStates()
         resetGroupOutingRsvpObserver()
         profileJob?.cancel()
@@ -1468,6 +1485,49 @@ class MainViewModel(
         publicPostLikeJobs.values.toList().forEach { it.cancel() }
         publicPostLikeJobs.clear()
         publicPostLikeStates.value = emptyMap()
+    }
+
+    private fun stopPublicPostComments(clearState: Boolean) {
+        publicPostCommentsSessionGeneration++
+        publicPostCommentsObserverJob?.cancel()
+        publicPostCommentsObserverJob = null
+        publicPostCommentsLoadMoreJob?.cancel()
+        publicPostCommentsLoadMoreJob = null
+        publicPostCommentsMutationJobs.toList().forEach { it.cancel() }
+        publicPostCommentsMutationJobs.clear()
+        publicPostCommentsObservedScope = null
+        publicPostCommentsOlderCursor = null
+        publicPostCommentsRecent = emptyList()
+        publicPostCommentsOlder = emptyList()
+        publicPostCommentsHasStartedPagination = false
+        if (clearState) publicPostCommentsStates.value = emptyMap()
+    }
+
+    private fun isCurrentPublicPostCommentsScope(
+        uid: String,
+        postId: String,
+        parentCommentId: String,
+        sessionGeneration: Long
+    ): Boolean {
+        val state = publicPostCommentsStates.value[postId] ?: return false
+        val expectedScope = "$uid::$postId::$parentCommentId"
+        val parent = state.parentComment
+        return currentUserId.value == uid &&
+            socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicPostCommentsSessionGeneration == sessionGeneration &&
+            publicPostCommentsObservedScope == expectedScope &&
+            publicFeedState.value.posts.any { it.id == postId && it.isValidPublicPost() } &&
+            postId !in publicFeedState.value.deletingPostIds &&
+            parent?.id.orEmpty() == parentCommentId &&
+            (parent == null || (parent.parentCommentId.isEmpty() && parent.belongsToConversation(postId, "")))
+    }
+
+    private fun updatePublicPostCommentsState(
+        postId: String,
+        transform: (PublicPostCommentsState) -> PublicPostCommentsState
+    ) {
+        val current = publicPostCommentsStates.value[postId] ?: return
+        publicPostCommentsStates.value = publicPostCommentsStates.value + (postId to transform(current))
     }
 
     private fun isCurrentPublicPostLikeScope(
@@ -1525,6 +1585,7 @@ class MainViewModel(
         val repo = socialRepository ?: return
         publicFeedJob?.cancel()
         if (currentUserId.value != uid) return
+        stopPublicPostComments(clearState = true)
         val authors = (followedIds + uid).distinct()
         if (publicFeedObservedAuthors != authors) {
             clearPublicPostLikeStates()
@@ -1545,6 +1606,7 @@ class MainViewModel(
                             posts = emptyList(),
                             message = "No se pudo cargar el feed público. Comprueba la conexión y vuelve a intentarlo."
                         )
+                        stopPublicPostComments(clearState = true)
                     }
                 }
                 .collect { posts ->
@@ -1559,6 +1621,10 @@ class MainViewModel(
                             posts = validPosts,
                             message = null
                         )
+                        val activePostId = publicPostCommentsStates.value.keys.firstOrNull()
+                        if (activePostId != null && validPosts.none { it.id == activePostId }) {
+                            stopPublicPostComments(clearState = true)
+                        }
                     }
                 }
         }
@@ -1737,6 +1803,7 @@ class MainViewModel(
         val repo = socialRepository
         if (uid == null || repo == null) return
         if (postId in publicFeedState.value.deletingPostIds) return
+        if (postId in publicPostCommentsStates.value) stopPublicPostComments(clearState = true)
         publicFeedState.value = publicFeedState.value.copy(
             deletingPostIds = publicFeedState.value.deletingPostIds + postId,
             actionMessage = null
@@ -1762,6 +1829,7 @@ class MainViewModel(
 
     fun retryPublicSocial() {
         val uid = currentUserId.value ?: return
+        stopPublicPostComments(clearState = true)
         clearPublicPostLikeStates()
         publicProfileJob?.cancel()
         followingJob?.cancel()
@@ -1856,6 +1924,372 @@ class MainViewModel(
         publicPostLikeJobs[postId]?.cancel()
         publicPostLikeJobs[postId] = job
         job.start()
+    }
+
+    fun togglePublicPostComments(postId: String) {
+        if (postId in publicPostCommentsStates.value) {
+            closePublicPostComments(postId)
+            return
+        }
+        val uid = currentUserId.value ?: return
+        if (!isPublicPostAvailableForComments(postId)) return
+        stopPublicPostComments(clearState = true)
+        publicPostCommentsStates.value = mapOf(postId to PublicPostCommentsState())
+        startPublicPostCommentsObserver(uid, postId, parentComment = null)
+    }
+
+    fun closePublicPostComments(postId: String) {
+        if (postId in publicPostCommentsStates.value) stopPublicPostComments(clearState = true)
+    }
+
+    private fun isPublicPostAvailableForComments(postId: String): Boolean =
+        publicFeedState.value.posts.any { it.id == postId && it.isValidPublicPost() } &&
+            postId !in publicFeedState.value.deletingPostIds
+
+    fun openPublicPostCommentThread(postId: String, rootComment: PublicPostComment) {
+        val uid = currentUserId.value ?: return
+        val state = publicPostCommentsStates.value[postId] ?: return
+        if (state.parentComment != null || rootComment.parentCommentId.isNotEmpty() ||
+            !rootComment.belongsToConversation(postId, "") ||
+            state.comments.none { it.id == rootComment.id } ||
+            !isPublicPostAvailableForComments(postId)
+        ) return
+        startPublicPostCommentsObserver(uid, postId, rootComment)
+    }
+
+    fun returnToPublicPostComments(postId: String) {
+        val uid = currentUserId.value ?: return
+        if (publicPostCommentsStates.value[postId]?.parentComment == null ||
+            !isPublicPostAvailableForComments(postId)
+        ) return
+        startPublicPostCommentsObserver(uid, postId, parentComment = null)
+    }
+
+    private fun startPublicPostCommentsObserver(
+        uid: String,
+        postId: String,
+        parentComment: PublicPostComment?
+    ) {
+        if (currentUserId.value != uid || !isPublicPostAvailableForComments(postId)) return
+        val parentCommentId = parentComment?.id.orEmpty()
+        val scope = "$uid::$postId::$parentCommentId"
+        stopPublicPostComments(clearState = false)
+        val sessionGeneration = publicPostCommentsSessionGeneration
+        publicPostCommentsObservedScope = scope
+        val previous = publicPostCommentsStates.value[postId] ?: PublicPostCommentsState()
+        publicPostCommentsStates.value = mapOf(
+            postId to previous.copy(
+                status = PublicPostCommentsStatus.LOADING,
+                parentComment = parentComment,
+                comments = emptyList(),
+                nextCursor = null,
+                hasMore = false,
+                isLoadingMore = false,
+                isPublishing = false,
+                deletingCommentIds = emptySet(),
+                draft = "",
+                editingCommentId = null,
+                editingDraft = "",
+                isSavingEdit = false,
+                message = null
+            )
+        )
+        val repo = socialRepository
+        if (repo == null) {
+            updatePublicPostCommentsState(postId) {
+                it.copy(
+                    status = PublicPostCommentsStatus.ERROR,
+                    message = "Firebase no está disponible para cargar los comentarios."
+                )
+            }
+            return
+        }
+        publicPostCommentsObserverJob = viewModelScope.launch {
+            repo.observePublicPostComments(postId, parentCommentId)
+                .catch { error ->
+                    if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) return@catch
+                    Log.w("MainViewModel", "Public post comments observer error: ${error::class.simpleName ?: "Unknown"}")
+                    updatePublicPostCommentsState(postId) {
+                        it.copy(
+                            status = PublicPostCommentsStatus.ERROR,
+                            isLoadingMore = false,
+                            message = "No se pudieron cargar los comentarios. Comprueba tu acceso y vuelve a intentarlo."
+                        )
+                    }
+                }
+                .collect { page ->
+                    if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) return@collect
+                    val previousRecent = publicPostCommentsRecent
+                    if (!publicPostCommentsHasStartedPagination) {
+                        publicPostCommentsOlderCursor = page.nextCursor
+                    } else {
+                        val visibleIds = page.comments.map { it.id }.toSet()
+                        val shiftedOut = previousRecent.filterNot { it.id in visibleIds }
+                        publicPostCommentsOlder = mergePublicPostCommentPages(shiftedOut, publicPostCommentsOlder)
+                    }
+                    publicPostCommentsRecent = page.comments
+                    val current = publicPostCommentsStates.value[postId] ?: return@collect
+                    publicPostCommentsStates.value = mapOf(
+                        postId to current.copy(
+                            status = PublicPostCommentsStatus.READY,
+                            comments = mergePublicPostCommentPages(publicPostCommentsRecent, publicPostCommentsOlder),
+                            nextCursor = publicPostCommentsOlderCursor,
+                            hasMore = if (publicPostCommentsHasStartedPagination) current.hasMore else page.hasMore,
+                            message = null
+                        )
+                    )
+                }
+        }
+    }
+
+    fun retryPublicPostComments(postId: String) {
+        val uid = currentUserId.value ?: return
+        val state = publicPostCommentsStates.value[postId] ?: return
+        if (state.status != PublicPostCommentsStatus.ERROR || !isPublicPostAvailableForComments(postId)) return
+        startPublicPostCommentsObserver(uid, postId, state.parentComment)
+    }
+
+    fun loadMorePublicPostComments(postId: String) {
+        val uid = currentUserId.value ?: return
+        val state = publicPostCommentsStates.value[postId] ?: return
+        val parentCommentId = state.parentComment?.id.orEmpty()
+        val cursor = publicPostCommentsOlderCursor ?: return
+        val repo = socialRepository ?: return
+        val sessionGeneration = publicPostCommentsSessionGeneration
+        if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration) ||
+            state.status != PublicPostCommentsStatus.READY || !state.hasMore || state.isLoadingMore
+        ) return
+        publicPostCommentsHasStartedPagination = true
+        publicPostCommentsStates.value = mapOf(postId to state.copy(isLoadingMore = true, message = null))
+        publicPostCommentsLoadMoreJob = viewModelScope.launch {
+            val result = repo.fetchOlderPublicPostCommentsPage(postId, parentCommentId, cursor)
+            if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration) ||
+                publicPostCommentsOlderCursor !== cursor
+            ) return@launch
+            result.onSuccess { page ->
+                publicPostCommentsOlder = mergePublicPostCommentPages(page.comments, publicPostCommentsOlder)
+                publicPostCommentsOlderCursor = page.nextCursor
+                updatePublicPostCommentsState(postId) {
+                    it.copy(
+                        comments = mergePublicPostCommentPages(publicPostCommentsRecent, publicPostCommentsOlder),
+                        nextCursor = page.nextCursor,
+                        hasMore = page.hasMore,
+                        isLoadingMore = false,
+                        message = null
+                    )
+                }
+            }.onFailure { error ->
+                Log.w("MainViewModel", "Public post comments pagination error: ${error::class.simpleName ?: "Unknown"}")
+                updatePublicPostCommentsState(postId) {
+                    it.copy(isLoadingMore = false, message = "No se pudieron cargar más comentarios. Vuelve a intentarlo.")
+                }
+            }
+            publicPostCommentsLoadMoreJob = null
+        }
+    }
+
+    fun updatePublicPostCommentDraft(postId: String, draft: String) {
+        val state = publicPostCommentsStates.value[postId] ?: return
+        if (state.status != PublicPostCommentsStatus.READY || state.isPublishing) return
+        updatePublicPostCommentsState(postId) {
+            it.copy(draft = draft.take(PublicPostCommentsPaging.MAX_TEXT_LENGTH), message = null)
+        }
+    }
+
+    fun publishPublicPostComment(postId: String) {
+        val uid = currentUserId.value ?: return
+        val state = publicPostCommentsStates.value[postId] ?: return
+        val parentComment = state.parentComment
+        val parentCommentId = parentComment?.id.orEmpty()
+        val text = state.draft.trim().take(PublicPostCommentsPaging.MAX_TEXT_LENGTH)
+        val repo = socialRepository
+        if (text.isBlank() || state.isPublishing || parentComment?.isDeleted == true || repo == null ||
+            !isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, publicPostCommentsSessionGeneration)
+        ) return
+        if (publicProfile.value?.belongsTo(uid) != true) {
+            updatePublicPostCommentsState(postId) {
+                it.copy(message = "Activa tu perfil público desde Inicio para publicar un comentario.")
+            }
+            return
+        }
+        updatePublicPostCommentsState(postId) { it.copy(isPublishing = true, message = null) }
+        val sessionGeneration = publicPostCommentsSessionGeneration
+        val mutationJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val result = repo.createPublicPostComment(
+                postId = postId,
+                text = text,
+                parentCommentId = parentCommentId,
+                userId = uid
+            )
+            if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) return@launch
+            result.onSuccess {
+                updatePublicPostCommentsState(postId) {
+                    it.copy(
+                        draft = "",
+                        isPublishing = false,
+                        message = null,
+                        publishSuccessToken = it.publishSuccessToken + 1L
+                    )
+                }
+            }.onFailure { error ->
+                Log.w("MainViewModel", "Public post comment write error: ${error::class.simpleName ?: "Unknown"}")
+                updatePublicPostCommentsState(postId) {
+                    it.copy(
+                        isPublishing = false,
+                        message = if (publicProfile.value?.belongsTo(uid) != true) {
+                            "Activa tu perfil público desde Inicio para publicar un comentario."
+                        } else "No se pudo publicar el comentario. Comprueba tu conexión y vuelve a intentarlo."
+                    )
+                }
+            }
+        }
+        publicPostCommentsMutationJobs += mutationJob
+        mutationJob.invokeOnCompletion { publicPostCommentsMutationJobs.remove(mutationJob) }
+        mutationJob.start()
+    }
+
+    private fun findPublicPostComment(state: PublicPostCommentsState, commentId: String): PublicPostComment? =
+        state.comments.firstOrNull { it.id == commentId } ?: state.parentComment?.takeIf { it.id == commentId }
+
+    private fun updateCachedPublicPostComment(
+        commentId: String,
+        transform: (PublicPostComment) -> PublicPostComment
+    ) {
+        publicPostCommentsRecent = publicPostCommentsRecent.map {
+            if (it.id == commentId) transform(it) else it
+        }
+        publicPostCommentsOlder = publicPostCommentsOlder.map {
+            if (it.id == commentId) transform(it) else it
+        }
+    }
+
+    fun beginEditPublicPostComment(postId: String, commentId: String) {
+        val uid = currentUserId.value ?: return
+        val state = publicPostCommentsStates.value[postId] ?: return
+        val comment = findPublicPostComment(state, commentId) ?: return
+        if (comment.authorId != uid || comment.isDeleted || state.isSavingEdit) return
+        updatePublicPostCommentsState(postId) {
+            it.copy(editingCommentId = commentId, editingDraft = comment.text, message = null)
+        }
+    }
+
+    fun updatePublicPostCommentEditDraft(postId: String, draft: String) {
+        val state = publicPostCommentsStates.value[postId] ?: return
+        if (state.editingCommentId == null || state.isSavingEdit) return
+        updatePublicPostCommentsState(postId) {
+            it.copy(editingDraft = draft.take(PublicPostCommentsPaging.MAX_TEXT_LENGTH))
+        }
+    }
+
+    fun cancelEditPublicPostComment(postId: String) {
+        val state = publicPostCommentsStates.value[postId] ?: return
+        if (state.isSavingEdit) return
+        updatePublicPostCommentsState(postId) {
+            it.copy(editingCommentId = null, editingDraft = "", message = null)
+        }
+    }
+
+    fun saveEditPublicPostComment(postId: String, commentId: String) {
+        val uid = currentUserId.value ?: return
+        val state = publicPostCommentsStates.value[postId] ?: return
+        val comment = findPublicPostComment(state, commentId) ?: return
+        val parentCommentId = state.parentComment?.id.orEmpty()
+        val text = state.editingDraft.trim().take(PublicPostCommentsPaging.MAX_TEXT_LENGTH)
+        val repo = socialRepository ?: return
+        val sessionGeneration = publicPostCommentsSessionGeneration
+        if (state.editingCommentId != commentId || state.isSavingEdit || text.isBlank() ||
+            comment.authorId != uid || comment.isDeleted ||
+            !isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)
+        ) return
+        updatePublicPostCommentsState(postId) { it.copy(isSavingEdit = true, message = null) }
+        val mutationJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val result = repo.editPublicPostComment(
+                postId = postId,
+                commentId = commentId,
+                parentCommentId = comment.parentCommentId,
+                text = text,
+                userId = uid
+            )
+            if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) return@launch
+            result.onSuccess {
+                updateCachedPublicPostComment(commentId) { existing ->
+                    if (existing.isDeleted) existing else existing.copy(text = text)
+                }
+                updatePublicPostCommentsState(postId) { current ->
+                    fun edited(existing: PublicPostComment): PublicPostComment =
+                        if (existing.isDeleted) existing else existing.copy(text = text)
+                    current.copy(
+                        comments = current.comments.map { if (it.id == commentId) edited(it) else it },
+                        parentComment = current.parentComment?.let { if (it.id == commentId) edited(it) else it },
+                        editingCommentId = null,
+                        editingDraft = "",
+                        isSavingEdit = false,
+                        message = null
+                    )
+                }
+            }.onFailure { error ->
+                Log.w("MainViewModel", "Public post comment edit error: ${error::class.simpleName ?: "Unknown"}")
+                updatePublicPostCommentsState(postId) {
+                    it.copy(isSavingEdit = false, message = "No se pudo editar el comentario. Vuelve a intentarlo.")
+                }
+            }
+        }
+        publicPostCommentsMutationJobs += mutationJob
+        mutationJob.invokeOnCompletion { publicPostCommentsMutationJobs.remove(mutationJob) }
+        mutationJob.start()
+    }
+
+    fun softDeletePublicPostComment(postId: String, commentId: String) {
+        val uid = currentUserId.value ?: return
+        val state = publicPostCommentsStates.value[postId] ?: return
+        val comment = findPublicPostComment(state, commentId) ?: return
+        val parentCommentId = state.parentComment?.id.orEmpty()
+        val repo = socialRepository ?: return
+        val sessionGeneration = publicPostCommentsSessionGeneration
+        if (comment.authorId != uid || comment.isDeleted || state.isSavingEdit ||
+            commentId in state.deletingCommentIds ||
+            !isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)
+        ) return
+        updatePublicPostCommentsState(postId) {
+            it.copy(deletingCommentIds = it.deletingCommentIds + commentId, message = null)
+        }
+        val mutationJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val result = repo.softDeletePublicPostComment(
+                postId = postId,
+                commentId = commentId,
+                parentCommentId = comment.parentCommentId,
+                userId = uid
+            )
+            if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) return@launch
+            result.onSuccess {
+                updateCachedPublicPostComment(commentId) { it.copy(text = "", isDeleted = true) }
+                updatePublicPostCommentsState(postId) { current ->
+                    current.copy(
+                        comments = current.comments.map {
+                            if (it.id == commentId) it.copy(text = "", isDeleted = true) else it
+                        },
+                        parentComment = current.parentComment?.let {
+                            if (it.id == commentId) it.copy(text = "", isDeleted = true) else it
+                        },
+                        deletingCommentIds = current.deletingCommentIds - commentId,
+                        editingCommentId = current.editingCommentId.takeUnless { it == commentId },
+                        editingDraft = if (current.editingCommentId == commentId) "" else current.editingDraft,
+                        message = null
+                    )
+                }
+            }.onFailure { error ->
+                Log.w("MainViewModel", "Public post comment delete error: ${error::class.simpleName ?: "Unknown"}")
+                updatePublicPostCommentsState(postId) {
+                    it.copy(
+                        deletingCommentIds = it.deletingCommentIds - commentId,
+                        message = "No se pudo retirar el comentario. Comprueba tu acceso y vuelve a intentarlo."
+                    )
+                }
+            }
+        }
+        publicPostCommentsMutationJobs += mutationJob
+        mutationJob.invokeOnCompletion { publicPostCommentsMutationJobs.remove(mutationJob) }
+        mutationJob.start()
     }
 
     // --- World Switching & Navigation ---

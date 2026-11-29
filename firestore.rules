@@ -817,6 +817,101 @@ service cloud.firestore {
              data.postId is string && data.postId == postId;
     }
 
+    function isValidPublicPostCommentId(commentId) {
+      return commentId is string && commentId.matches('^public_comment_[a-f0-9]{32}$');
+    }
+
+    function isValidPublicPostComment(data, postId, commentId, parentCommentId) {
+      return data.keys().hasAll([
+               'schemaVersion', 'postId', 'parentCommentId', 'authorId', 'authorName',
+               'authorAvatarUrl', 'text', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'schemaVersion', 'postId', 'parentCommentId', 'authorId', 'authorName',
+               'authorAvatarUrl', 'text', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidPublicPostId(postId) && isValidPublicPostCommentId(commentId) &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             data.postId is string && data.postId == postId &&
+             data.parentCommentId is string && data.parentCommentId == parentCommentId &&
+             (parentCommentId == '' || isValidPublicPostCommentId(parentCommentId)) &&
+             data.authorId is string && isValidId(data.authorId) &&
+             data.authorName is string && data.authorName.matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             isSafePublicAvatarUrl(data.authorAvatarUrl) &&
+             data.text is string && data.isDeleted is bool &&
+             ((data.isDeleted && data.text == '') ||
+              (!data.isDeleted && data.text.size() >= 1 && data.text.size() <= 1000)) &&
+             data.createdAt is timestamp && data.updatedAt is timestamp;
+    }
+
+    function publicPostCommentAuthorSnapshotMatches(data) {
+      let profilePath = /databases/$(database)/documents/public_profiles/$(data.authorId);
+      return hasPrivateUserProfile(data.authorId) && exists(profilePath) &&
+             isValidPublicProfile(get(profilePath).data, data.authorId) &&
+             data.authorName == get(profilePath).data.username &&
+             data.authorAvatarUrl == get(profilePath).data.avatarUrl;
+    }
+
+    function isCurrentPublicPostForComment(postId) {
+      let postPath = /databases/$(database)/documents/public_posts/$(postId);
+      return isValidPublicPostId(postId) && exists(postPath) &&
+             isValidPublicPost(get(postPath).data, postId);
+    }
+
+    function isValidStoredPublicPostCommentRoot(postId, parentCommentId) {
+      let parentPath = /databases/$(database)/documents/public_posts/$(postId)/public_comments/$(parentCommentId);
+      return isValidPublicPostCommentId(parentCommentId) && exists(parentPath) &&
+             isValidPublicPostComment(get(parentPath).data, postId, parentCommentId, '');
+    }
+
+    function isValidActivePublicPostCommentRoot(postId, parentCommentId) {
+      let parentPath = /databases/$(database)/documents/public_posts/$(postId)/public_comments/$(parentCommentId);
+      return isValidStoredPublicPostCommentRoot(postId, parentCommentId) &&
+             get(parentPath).data.isDeleted == false;
+    }
+
+    function isValidPublicPostCommentCreate(data, postId, commentId, parentCommentId) {
+      return isValidPublicPostComment(data, postId, commentId, parentCommentId) &&
+             data.authorId == request.auth.uid && data.isDeleted == false &&
+             publicPostCommentAuthorSnapshotMatches(data) &&
+             data.createdAt == request.time && data.updatedAt == request.time;
+    }
+
+    function isValidPublicPostCommentUpdate(data, oldData, postId, commentId, parentCommentId) {
+      let changed = data.diff(oldData).affectedKeys();
+      return isValidStoredPublicPostCommentForUpdate(oldData, postId, commentId, parentCommentId) &&
+             oldData.authorId == request.auth.uid && oldData.isDeleted == false &&
+             data.schemaVersion == oldData.schemaVersion &&
+             data.postId == oldData.postId && data.parentCommentId == oldData.parentCommentId &&
+             data.authorId == oldData.authorId && data.authorName == oldData.authorName &&
+             data.authorAvatarUrl == oldData.authorAvatarUrl &&
+             data.createdAt == oldData.createdAt && data.updatedAt == request.time &&
+             ((data.isDeleted == false && data.text is string &&
+               data.text.size() >= 1 && data.text.size() <= 1000 &&
+               changed.hasOnly(['text', 'updatedAt'])) ||
+              (data.isDeleted == true && data.text is string && data.text == '' &&
+               changed.hasOnly(['text', 'isDeleted', 'updatedAt'])));
+    }
+
+    function isValidStoredPublicPostCommentForUpdate(data, postId, commentId, parentCommentId) {
+      return data.keys().hasAll([
+               'schemaVersion', 'postId', 'parentCommentId', 'authorId', 'authorName',
+               'authorAvatarUrl', 'text', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'schemaVersion', 'postId', 'parentCommentId', 'authorId', 'authorName',
+               'authorAvatarUrl', 'text', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             data.postId == postId && data.parentCommentId == parentCommentId &&
+             data.authorId is string && isValidId(data.authorId) &&
+             isValidPublicPostCommentId(commentId) &&
+             data.authorName is string && data.authorName.matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             isSafePublicAvatarUrl(data.authorAvatarUrl) &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+             data.createdAt is timestamp && data.updatedAt is timestamp;
+    }
+
     function publicPostAuthorSnapshotMatches(data) {
       let profilePath = /databases/$(database)/documents/public_profiles/$(data.authorId);
       return hasPrivateUserProfile(data.authorId) && exists(profilePath) &&
@@ -1022,6 +1117,50 @@ service cloud.firestore {
                          uid == request.auth.uid &&
                          isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
                          isValidPublicPostLike(existing(), postId, uid);
+      }
+      match /public_comments/{commentId} {
+        // This collection is an explicitly public projection, never a place for
+        // private or imported records. Rules fully validate client writes and
+        // direct gets; queries cannot prove an exact key set. Privileged writers
+        // bypass rules and MUST validate the projection before writing it.
+        // The client parser is additional defense, not a confidentiality control.
+        allow get: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
+                      isValidPublicPostComment(existing(), postId, commentId, '');
+        allow list: if isSignedIn() && request.query.limit <= 21 &&
+                       isCurrentPublicPostForComment(postId) &&
+                       resource.data.schemaVersion == 1 &&
+                       resource.data.postId == postId &&
+                       resource.data.parentCommentId == '';
+        allow create: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
+                         isValidPublicPostCommentCreate(incoming(), postId, commentId, '');
+        allow update: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
+                         isValidPublicPostCommentUpdate(
+                           incoming(), existing(), postId, commentId, ''
+                         );
+        allow delete: if false;
+
+        match /public_replies/{replyId} {
+          allow get: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
+                        isValidStoredPublicPostCommentRoot(postId, commentId) &&
+                        isValidPublicPostComment(existing(), postId, replyId, commentId);
+          allow list: if isSignedIn() && request.query.limit <= 21 &&
+                         isCurrentPublicPostForComment(postId) &&
+                         isValidStoredPublicPostCommentRoot(postId, commentId) &&
+                         resource.data.schemaVersion == 1 &&
+                         resource.data.postId == postId &&
+                         resource.data.parentCommentId == commentId;
+          allow create: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
+                           isValidActivePublicPostCommentRoot(postId, commentId) &&
+                           isValidPublicPostCommentCreate(
+                             incoming(), postId, replyId, commentId
+                           );
+          allow update: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
+                           isValidStoredPublicPostCommentRoot(postId, commentId) &&
+                           isValidPublicPostCommentUpdate(
+                             incoming(), existing(), postId, replyId, commentId
+                           );
+          allow delete: if false;
+        }
       }
     }
 

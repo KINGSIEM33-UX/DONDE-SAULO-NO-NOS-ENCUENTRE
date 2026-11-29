@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DynamicFeed
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -52,6 +53,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.PublicFeedStatus
 import com.example.data.PublicPost
+import com.example.data.PublicPostComment
+import com.example.data.PublicPostCommentsPaging
+import com.example.data.PublicPostCommentsState
+import com.example.data.PublicPostCommentsStatus
 import com.example.data.PublicProfile
 import java.text.DateFormat
 
@@ -64,8 +69,10 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
     val following by viewModel.followingEntries.collectAsStateWithLifecycle()
     val feed by viewModel.publicFeedState.collectAsStateWithLifecycle()
     val postLikeStates by viewModel.publicPostLikeStates.collectAsStateWithLifecycle()
+    val postCommentStates by viewModel.publicPostCommentsStates.collectAsStateWithLifecycle()
     val search by viewModel.publicProfileSearchState.collectAsStateWithLifecycle()
     val profileMessage by viewModel.publicProfileActionMessage.collectAsStateWithLifecycle()
+    val activeUid = uid
     val followingIds = remember(following) { following.map { it.followedId }.toSet() }
 
     var mode by remember { mutableStateOf(PublicSocialMode.FOLLOWING) }
@@ -184,13 +191,30 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                     items(feed.posts, key = { it.id }) { post ->
                         PublicPostCard(
                             post = post,
-                            isOwnPost = post.authorId == uid,
+                            isOwnPost = post.authorId == activeUid,
                             isDeleting = post.id in feed.deletingPostIds,
                             likeState = postLikeStates[post.id],
-                            accountKey = uid,
+                            commentsState = postCommentStates[post.id],
+                            currentUid = activeUid,
+                            canComment = activeUid?.let { ownProfile?.belongsTo(it) } == true,
+                            accountKey = activeUid,
                             onLoadLike = { viewModel.loadPublicPostLike(post.id) },
                             onToggleLike = { viewModel.togglePublicPostLike(post.id) },
-                            onDelete = { viewModel.deletePublicPost(post.id) }
+                            onDelete = { viewModel.deletePublicPost(post.id) },
+                            commentActions = PublicPostCommentActions(
+                                toggle = { viewModel.togglePublicPostComments(post.id) },
+                                retry = { viewModel.retryPublicPostComments(post.id) },
+                                loadMore = { viewModel.loadMorePublicPostComments(post.id) },
+                                openThread = { viewModel.openPublicPostCommentThread(post.id, it) },
+                                returnToRoot = { viewModel.returnToPublicPostComments(post.id) },
+                                draftChanged = { viewModel.updatePublicPostCommentDraft(post.id, it) },
+                                publish = { viewModel.publishPublicPostComment(post.id) },
+                                beginEdit = { viewModel.beginEditPublicPostComment(post.id, it) },
+                                editDraftChanged = { viewModel.updatePublicPostCommentEditDraft(post.id, it) },
+                                cancelEdit = { viewModel.cancelEditPublicPostComment(post.id) },
+                                saveEdit = { viewModel.saveEditPublicPostComment(post.id, it) },
+                                softDelete = { viewModel.softDeletePublicPostComment(post.id, it) }
+                            )
                         )
                     }
                 }
@@ -284,7 +308,11 @@ internal fun PublicPostCard(
     accountKey: String?,
     onLoadLike: () -> Unit,
     onToggleLike: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    commentsState: PublicPostCommentsState? = null,
+    currentUid: String? = null,
+    canComment: Boolean = false,
+    commentActions: PublicPostCommentActions? = null
 ) {
     // A feed refresh can clear like state while LazyColumn retains this keyed card.
     // Re-run only when state becomes absent, not on loading/ready/error transitions.
@@ -316,6 +344,255 @@ internal fun PublicPostCard(
                 onClick = onToggleLike,
                 onRetry = onLoadLike
             )
+            TextButton(
+                onClick = { commentActions?.toggle?.invoke() },
+                enabled = commentActions != null && !isDeleting,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics {
+                        contentDescription = if (commentsState == null) {
+                            "Mostrar comentarios de la publicación"
+                        } else "Cerrar comentarios de la publicación"
+                    }
+                    .testTag("public_post_comments_toggle_${post.id}")
+            ) {
+                Text(if (commentsState == null) "Comentarios" else "Cerrar comentarios")
+            }
+            if (commentsState != null && commentActions != null) {
+                PublicPostCommentsPanel(
+                    postId = post.id,
+                    currentUid = currentUid,
+                    canComment = canComment,
+                    state = commentsState,
+                    actions = commentActions
+                )
+            }
+        }
+    }
+}
+
+internal data class PublicPostCommentActions(
+    val toggle: () -> Unit,
+    val retry: () -> Unit,
+    val loadMore: () -> Unit,
+    val openThread: (PublicPostComment) -> Unit,
+    val returnToRoot: () -> Unit,
+    val draftChanged: (String) -> Unit,
+    val publish: () -> Unit,
+    val beginEdit: (String) -> Unit,
+    val editDraftChanged: (String) -> Unit,
+    val cancelEdit: () -> Unit,
+    val saveEdit: (String) -> Unit,
+    val softDelete: (String) -> Unit
+)
+
+@Composable
+private fun PublicPostCommentsPanel(
+    postId: String,
+    currentUid: String?,
+    canComment: Boolean,
+    state: PublicPostCommentsState,
+    actions: PublicPostCommentActions
+) {
+    var commentToDelete by remember(postId) { mutableStateOf<PublicPostComment?>(null) }
+    Column(
+        modifier = Modifier.fillMaxWidth().testTag("public_post_comments_panel_${postId}"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (state.parentComment == null) {
+            Text("Comentarios", fontWeight = FontWeight.SemiBold)
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = actions.returnToRoot) { Text("← Comentarios") }
+                Text("Respuestas", fontWeight = FontWeight.SemiBold)
+            }
+            PublicPostCommentRow(
+                postId = postId,
+                comment = state.parentComment,
+                currentUid = currentUid,
+                state = state,
+                actions = actions,
+                onDeleteRequested = { commentToDelete = it },
+                showThreadButton = false
+            )
+        }
+
+        when (state.status) {
+            PublicPostCommentsStatus.LOADING -> CircularProgressIndicator(
+                modifier = Modifier.align(Alignment.CenterHorizontally).size(20.dp),
+                strokeWidth = 2.dp
+            )
+            PublicPostCommentsStatus.ERROR -> {
+                Text(
+                    state.message ?: "No se pudieron cargar los comentarios.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                TextButton(onClick = actions.retry) { Text("Reintentar") }
+            }
+            PublicPostCommentsStatus.READY -> {
+                if (state.comments.isEmpty()) {
+                    Text(
+                        if (state.parentComment == null) "Todavía no hay comentarios." else "Todavía no hay respuestas.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        state.comments.forEach { comment ->
+                            PublicPostCommentRow(
+                                postId = postId,
+                                comment = comment,
+                                currentUid = currentUid,
+                                state = state,
+                                actions = actions,
+                                onDeleteRequested = { commentToDelete = it },
+                                showThreadButton = state.parentComment == null
+                            )
+                        }
+                    }
+                }
+                if (state.hasMore) {
+                    TextButton(onClick = actions.loadMore, enabled = !state.isLoadingMore) {
+                        if (state.isLoadingMore) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.size(8.dp))
+                        }
+                        Text(if (state.isLoadingMore) "Cargando…" else "Cargar más")
+                    }
+                }
+            }
+        }
+
+        state.message?.takeIf { state.status != PublicPostCommentsStatus.ERROR }?.let { message ->
+            Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+
+        if (state.status == PublicPostCommentsStatus.READY) {
+            if (!canComment) {
+                Text(
+                    "Activa tu perfil público desde Inicio para publicar comentarios.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else if (state.parentComment?.isDeleted == true) {
+                Text(
+                    "No se pueden añadir respuestas a un comentario retirado.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                OutlinedTextField(
+                    value = state.draft,
+                    onValueChange = actions.draftChanged,
+                    modifier = Modifier.fillMaxWidth().testTag("public_post_comment_composer_${postId}"),
+                    label = { Text(if (state.parentComment == null) "Escribe un comentario" else "Escribe una respuesta") },
+                    supportingText = { Text("${state.draft.length}/${PublicPostCommentsPaging.MAX_TEXT_LENGTH}") },
+                    minLines = 1,
+                    maxLines = 4,
+                    enabled = !state.isPublishing
+                )
+                TextButton(
+                    onClick = actions.publish,
+                    enabled = state.draft.isNotBlank() && !state.isPublishing,
+                    modifier = Modifier.align(Alignment.End).testTag("public_post_comment_publish_${postId}")
+                ) {
+                    if (state.isPublishing) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.size(8.dp))
+                    }
+                    Text(if (state.isPublishing) "Publicando…" else "Enviar")
+                }
+            }
+        }
+    }
+
+    commentToDelete?.let { comment ->
+        AlertDialog(
+            onDismissRequest = { commentToDelete = null },
+            title = { Text("¿Retirar comentario?") },
+            text = { Text("Se ocultará el texto y se conservarán las respuestas del hilo.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    commentToDelete = null
+                    actions.softDelete(comment.id)
+                }, modifier = Modifier.testTag("confirm_public_post_comment_delete")) { Text("Retirar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { commentToDelete = null }) { Text("Cancelar") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun PublicPostCommentRow(
+    postId: String,
+    comment: PublicPostComment,
+    currentUid: String?,
+    state: PublicPostCommentsState,
+    actions: PublicPostCommentActions,
+    onDeleteRequested: (PublicPostComment) -> Unit,
+    showThreadButton: Boolean
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("@${comment.authorName}", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            comment.createdAt?.toDate()?.let { createdAt ->
+                Text(
+                    DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(createdAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        if (state.editingCommentId == comment.id) {
+            OutlinedTextField(
+                value = state.editingDraft,
+                onValueChange = actions.editDraftChanged,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Editar comentario") },
+                supportingText = { Text("${state.editingDraft.length}/${PublicPostCommentsPaging.MAX_TEXT_LENGTH}") },
+                minLines = 1,
+                maxLines = 4,
+                enabled = !state.isSavingEdit
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = { actions.saveEdit(comment.id) },
+                    enabled = state.editingDraft.isNotBlank() && !state.isSavingEdit
+                ) {
+                    if (state.isSavingEdit) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text("Guardar")
+                }
+                TextButton(onClick = actions.cancelEdit, enabled = !state.isSavingEdit) { Text("Cancelar") }
+            }
+        } else {
+            Text(
+                if (comment.isDeleted) "Comentario retirado" else comment.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (comment.isDeleted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (showThreadButton) {
+                    TextButton(onClick = { actions.openThread(comment) }) {
+                        Text(if (comment.isDeleted) "Ver respuestas" else "Responder")
+                    }
+                }
+                if (comment.authorId == currentUid && !comment.isDeleted) {
+                    TextButton(onClick = { actions.beginEdit(comment.id) }) { Text("Editar") }
+                    TextButton(
+                        onClick = { onDeleteRequested(comment) },
+                        enabled = comment.id !in state.deletingCommentIds
+                    ) {
+                        if (comment.id in state.deletingCommentIds) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Text("Retirar")
+                    }
+                }
+            }
         }
     }
 }

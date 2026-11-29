@@ -684,6 +684,194 @@ class SocialRepository(
         }
     }
 
+    fun observePublicPostComments(
+        postId: String,
+        parentCommentId: String = "",
+        pageSize: Int = PublicPostCommentsPaging.PAGE_SIZE
+    ): Flow<PublicPostCommentsPage> {
+        val cleanPostId = requireValidPublicPostDocumentId(postId)
+        val cleanParentId = requireValidPublicPostParentId(parentCommentId)
+        val userId = requireUserId()
+        return publicPostCommentsQuery(cleanPostId, cleanParentId, pageSize)
+            .snapshots(MetadataChanges.INCLUDE)
+            .map { snapshot -> snapshot.toPublicPostCommentsPage(userId, cleanPostId, cleanParentId, pageSize) }
+    }
+
+    suspend fun fetchOlderPublicPostCommentsPage(
+        postId: String,
+        parentCommentId: String,
+        cursor: PublicPostCommentCursor?,
+        pageSize: Int = PublicPostCommentsPaging.PAGE_SIZE
+    ): Result<PublicPostCommentsPage> {
+        return try {
+            val cleanPostId = requireValidPublicPostDocumentId(postId)
+            val cleanParentId = requireValidPublicPostParentId(parentCommentId)
+            val userId = requireUserId()
+            require(cursor == null || (
+                cursor.userId == userId &&
+                    cursor.postId == cleanPostId &&
+                    cursor.parentCommentId == cleanParentId &&
+                    cursor.pageSize == pageSize &&
+                    cursor.lastDocument.reference.parent.path == publicPostCommentCollectionPath(cleanPostId, cleanParentId)
+                )
+            ) { "El cursor ya no corresponde a la sesión o conversación activa" }
+
+            val query = publicPostCommentsQuery(cleanPostId, cleanParentId, pageSize)
+            val pageQuery = cursor?.let { query.startAfter(it.lastDocument) } ?: query
+            val snapshot = pageQuery.get(Source.SERVER).await()
+            check(!snapshot.metadata.hasPendingWrites() && !snapshot.metadata.isFromCache) {
+                "La página no tiene una frontera de servidor estable; vuelve a intentarlo"
+            }
+            Result.success(snapshot.toPublicPostCommentsPage(userId, cleanPostId, cleanParentId, pageSize))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, null)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun createPublicPostComment(
+        postId: String,
+        text: String,
+        parentCommentId: String = "",
+        userId: String = requireUserId()
+    ): Result<String> {
+        return try {
+            val cleanPostId = requireValidPublicPostDocumentId(postId)
+            val cleanParentId = requireValidPublicPostParentId(parentCommentId)
+            val cleanUid = userId.trim()
+            check(cleanUid.isNotBlank() && cleanUid == requireUserId()) {
+                "La cuenta autenticada cambió; vuelve a intentarlo"
+            }
+            val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
+            val profileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(cleanUid)
+            val parentRef = cleanParentId.takeIf { it.isNotEmpty() }?.let {
+                postRef.collection(PUBLIC_POST_COMMENTS_SUBCOLLECTION).document(it)
+            }
+            val commentId = "public_comment_${UUID.randomUUID().toString().replace("-", "")}"
+            val commentRef = publicPostCommentCollection(cleanPostId, cleanParentId).document(commentId)
+            val createdId = db.runTransaction { transaction ->
+                val postSnapshot = transaction.get(postRef)
+                val profileSnapshot = transaction.get(profileRef)
+                val parentSnapshot = parentRef?.let(transaction::get)
+                postSnapshot.toValidPublicPost(cleanPostId)
+                val profile = profileSnapshot.toValidPublicCommentProfile(cleanUid)
+                if (parentRef != null) {
+                    val parent = checkNotNull(parentSnapshot).toValidPublicPostComment(cleanPostId, "")
+                    check(parent.id == cleanParentId && !parent.isDeleted) {
+                        "No se puede responder a un comentario eliminado o no válido"
+                    }
+                }
+                transaction.set(
+                    commentRef,
+                    PublicPostComment().toCreateMap(
+                        authenticatedUserId = cleanUid,
+                        publicProfile = profile,
+                        expectedPostId = cleanPostId,
+                        replyToCommentId = cleanParentId,
+                        commentText = text
+                    )
+                )
+                commentId
+            }.await()
+            Result.success(createdId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "$PUBLIC_POSTS_COLLECTION/$postId/$PUBLIC_POST_COMMENTS_SUBCOLLECTION")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun editPublicPostComment(
+        postId: String,
+        commentId: String,
+        parentCommentId: String,
+        text: String,
+        userId: String = requireUserId()
+    ): Result<Unit> = mutateOwnPublicPostComment(
+        postId = postId,
+        commentId = commentId,
+        parentCommentId = parentCommentId,
+        userId = userId,
+        operation = OperationType.UPDATE
+    ) { transaction, commentRef, comment ->
+        val cleanText = text.trim()
+        require(cleanText.isNotBlank() && cleanText.length <= PublicPostCommentsPaging.MAX_TEXT_LENGTH) {
+            "El comentario debe tener entre 1 y ${PublicPostCommentsPaging.MAX_TEXT_LENGTH} caracteres"
+        }
+        check(!comment.isDeleted) { "No se puede editar un comentario eliminado" }
+        transaction.update(
+            commentRef,
+            mapOf("text" to cleanText, "updatedAt" to FieldValue.serverTimestamp())
+        )
+    }
+
+    suspend fun softDeletePublicPostComment(
+        postId: String,
+        commentId: String,
+        parentCommentId: String,
+        userId: String = requireUserId()
+    ): Result<Unit> = mutateOwnPublicPostComment(
+        postId = postId,
+        commentId = commentId,
+        parentCommentId = parentCommentId,
+        userId = userId,
+        operation = OperationType.UPDATE
+    ) { transaction, commentRef, comment ->
+        check(!comment.isDeleted) { "El comentario ya se ha retirado" }
+        transaction.update(
+            commentRef,
+            mapOf("text" to "", "isDeleted" to true, "updatedAt" to FieldValue.serverTimestamp())
+        )
+    }
+
+    private suspend fun mutateOwnPublicPostComment(
+        postId: String,
+        commentId: String,
+        parentCommentId: String,
+        userId: String,
+        operation: OperationType,
+        update: (com.google.firebase.firestore.Transaction, com.google.firebase.firestore.DocumentReference, PublicPostComment) -> Unit
+    ): Result<Unit> {
+        return try {
+            val cleanPostId = requireValidPublicPostDocumentId(postId)
+            val cleanCommentId = requireValidPublicPostCommentDocumentId(commentId)
+            val cleanParentId = requireValidPublicPostParentId(parentCommentId)
+            val cleanUid = userId.trim()
+            check(cleanUid.isNotBlank() && cleanUid == requireUserId()) {
+                "La cuenta autenticada cambió; vuelve a intentarlo"
+            }
+            val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
+            val commentRef = publicPostCommentCollection(cleanPostId, cleanParentId).document(cleanCommentId)
+            val parentRef = cleanParentId.takeIf { it.isNotEmpty() }?.let {
+                postRef.collection(PUBLIC_POST_COMMENTS_SUBCOLLECTION).document(it)
+            }
+            db.runTransaction { transaction ->
+                val postSnapshot = transaction.get(postRef)
+                val commentSnapshot = transaction.get(commentRef)
+                val parentSnapshot = parentRef?.let(transaction::get)
+                postSnapshot.toValidPublicPost(cleanPostId)
+                val comment = commentSnapshot.toValidPublicPostComment(cleanPostId, cleanParentId)
+                check(comment.id == cleanCommentId && comment.authorId == cleanUid) {
+                    "Solo puedes modificar tus propios comentarios"
+                }
+                if (parentRef != null) {
+                    checkNotNull(parentSnapshot).toValidPublicPostComment(cleanPostId, "")
+                }
+                update(transaction, commentRef, comment)
+                Unit
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, operation, "$PUBLIC_POSTS_COLLECTION/$postId/$PUBLIC_POST_COMMENTS_SUBCOLLECTION/$commentId")
+            Result.failure(e)
+        }
+    }
+
     fun observeGroupPostComments(
         postId: String,
         groupId: String,
@@ -987,6 +1175,107 @@ class SocialRepository(
             hasMore = hasStableServerBoundary && documents.size > pageSize
         )
     }
+
+    private fun publicPostCommentsQuery(
+        postId: String,
+        parentCommentId: String,
+        pageSize: Int
+    ): Query {
+        require(pageSize in 1..PublicPostCommentsPaging.PAGE_SIZE) { "El tamaño de página no es válido" }
+        return publicPostCommentCollection(postId, parentCommentId)
+            .whereEqualTo("schemaVersion", PublicPostComment.CURRENT_SCHEMA_VERSION)
+            .whereEqualTo("postId", postId)
+            .whereEqualTo("parentCommentId", parentCommentId)
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit((pageSize + 1).coerceAtMost(PublicPostCommentsPaging.MAX_QUERY_SIZE).toLong())
+    }
+
+    private fun publicPostCommentCollection(postId: String, parentCommentId: String): CollectionReference {
+        val roots = db.collection(PUBLIC_POSTS_COLLECTION)
+            .document(postId)
+            .collection(PUBLIC_POST_COMMENTS_SUBCOLLECTION)
+        return if (parentCommentId.isEmpty()) roots else {
+            roots.document(parentCommentId).collection(PUBLIC_POST_COMMENT_REPLIES_SUBCOLLECTION)
+        }
+    }
+
+    private fun publicPostCommentCollectionPath(postId: String, parentCommentId: String): String =
+        if (parentCommentId.isEmpty()) "$PUBLIC_POSTS_COLLECTION/$postId/$PUBLIC_POST_COMMENTS_SUBCOLLECTION"
+        else "$PUBLIC_POSTS_COLLECTION/$postId/$PUBLIC_POST_COMMENTS_SUBCOLLECTION/$parentCommentId/$PUBLIC_POST_COMMENT_REPLIES_SUBCOLLECTION"
+
+    private fun QuerySnapshot.toPublicPostCommentsPage(
+        userId: String,
+        postId: String,
+        parentCommentId: String,
+        pageSize: Int
+    ): PublicPostCommentsPage {
+        val visibleDocuments = documents.take(pageSize)
+        val stableServerBoundary = !metadata.hasPendingWrites() && !metadata.isFromCache
+        val comments = visibleDocuments.mapNotNull { document ->
+            document.data?.let { fields ->
+                parsePublicPostComment(document.id, postId, parentCommentId, fields)
+            }
+        }
+        val nextCursor = visibleDocuments.lastOrNull()
+            ?.takeIf { stableServerBoundary }
+            ?.let { lastDocument -> PublicPostCommentCursor(userId, postId, parentCommentId, pageSize, lastDocument) }
+        return PublicPostCommentsPage(
+            comments = comments,
+            nextCursor = nextCursor,
+            hasMore = stableServerBoundary && documents.size > pageSize
+        )
+    }
+
+    private fun DocumentSnapshot.toValidPublicPost(postId: String): PublicPost {
+        require(data?.keys == PUBLIC_POST_FIELDS) { "La publicación pública contiene campos no válidos" }
+        val post = toObject(PublicPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?: error("La publicación pública no es válida")
+        require(post.id == postId && post.isValidPublicPost() && post.createdAt != null &&
+            post.updatedAt != null && post.updatedAt >= post.createdAt) {
+            "La publicación pública no es válida o ya no está disponible"
+        }
+        return post
+    }
+
+    private fun DocumentSnapshot.toValidPublicCommentProfile(userId: String): PublicProfile {
+        require(data?.keys == PUBLIC_PROFILE_FIELDS) { "El perfil público contiene campos no válidos" }
+        val profile = toObject(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?: error("El perfil público no está disponible")
+        require(profile.belongsTo(userId) && isValidPublicHandleForRepository(profile.username) &&
+            profile.usernameLower == profile.username.lowercase(Locale.ROOT) &&
+            profile.bio.length <= PublicProfile.MAX_BIO_LENGTH &&
+            PublicProfile.sanitizePublicAvatarUrl(profile.avatarUrl) == profile.avatarUrl &&
+            profile.createdAt != null && profile.updatedAt != null && profile.updatedAt >= profile.createdAt) {
+            "Activa un perfil público válido para comentar"
+        }
+        return profile
+    }
+
+    private fun DocumentSnapshot.toValidPublicPostComment(
+        postId: String,
+        parentCommentId: String
+    ): PublicPostComment {
+        val comment = data?.let { fields -> parsePublicPostComment(id, postId, parentCommentId, fields) }
+        requireNotNull(comment) {
+            "El comentario público no pertenece a esta conversación"
+        }
+        return comment
+    }
+
+    private fun requireValidPublicPostDocumentId(value: String): String = value.trim().also {
+        require(it.matches(Regex("^public_post_[a-f0-9]{32}$"))) { "La publicación pública no es válida" }
+    }
+
+    private fun requireValidPublicPostParentId(value: String): String = value.trim().also {
+        require(it.isEmpty() || isValidPublicPostCommentId(it)) { "El comentario al que respondes no es válido" }
+    }
+
+    private fun requireValidPublicPostCommentDocumentId(value: String): String = value.trim().also {
+        require(isValidPublicPostCommentId(it)) { "El comentario público no es válido" }
+    }
+
+    private fun isValidPublicHandleForRepository(value: String): Boolean =
+        value.matches(Regex("^[a-zA-Z0-9_.-]{2,60}$"))
 
     // --- 1. User Profile ---
     fun observeUserProfile(userId: String = requireUserId()): Flow<UserProfile?> {
@@ -1869,5 +2158,16 @@ class SocialRepository(
         const val PUBLIC_FEED_PAGE_SIZE = 20
         const val PUBLIC_FEED_MAX_BATCHES = 3
         const val PUBLIC_FEED_MAX_POST_IDS = PublicFeedIndex.MAX_POST_IDS
+        const val PUBLIC_POST_COMMENTS_SUBCOLLECTION = "public_comments"
+        const val PUBLIC_POST_COMMENT_REPLIES_SUBCOLLECTION = "public_replies"
+
+        private val PUBLIC_PROFILE_FIELDS = setOf(
+            "schemaVersion", "userId", "username", "usernameLower", "bio", "avatarUrl",
+            "discoverable", "createdAt", "updatedAt"
+        )
+        private val PUBLIC_POST_FIELDS = setOf(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "text", "visibility",
+            "createdAt", "updatedAt"
+        )
     }
 }

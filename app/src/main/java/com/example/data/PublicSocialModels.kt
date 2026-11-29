@@ -2,6 +2,7 @@ package com.example.data
 
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
@@ -212,6 +213,163 @@ data class PublicPostLike(
     companion object {
         const val CURRENT_SCHEMA_VERSION = 1L
     }
+}
+
+@IgnoreExtraProperties
+data class PublicPostComment(
+    @DocumentId val id: String = "",
+    val schemaVersion: Long = CURRENT_SCHEMA_VERSION,
+    val postId: String = "",
+    val parentCommentId: String = "",
+    val authorId: String = "",
+    val authorName: String = "",
+    val authorAvatarUrl: String = "",
+    val text: String = "",
+    val isDeleted: Boolean = false,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun belongsToConversation(expectedPostId: String, expectedParentCommentId: String): Boolean {
+        val cleanPostId = expectedPostId.trim()
+        val cleanParentId = expectedParentCommentId.trim()
+        return isValidPublicPostCommentId(id) && schemaVersion == CURRENT_SCHEMA_VERSION &&
+            isValidPublicPostId(cleanPostId) && postId == cleanPostId &&
+            (cleanParentId.isEmpty() || isValidPublicPostCommentId(cleanParentId)) &&
+            parentCommentId == cleanParentId && isValidSocialId(authorId) &&
+            isValidPublicHandle(authorName) && authorAvatarUrl.length <= PublicProfile.MAX_AVATAR_URL_LENGTH &&
+            (authorAvatarUrl.isBlank() || PublicProfile.sanitizePublicAvatarUrl(authorAvatarUrl) == authorAvatarUrl) &&
+            (if (isDeleted) text.isEmpty() else
+                text.isNotBlank() && text.length <= PublicPostCommentsPaging.MAX_TEXT_LENGTH)
+    }
+
+    fun toCreateMap(
+        authenticatedUserId: String,
+        publicProfile: PublicProfile,
+        expectedPostId: String,
+        replyToCommentId: String = "",
+        commentText: String
+    ): Map<String, Any> {
+        val uid = authenticatedUserId.trim()
+        val cleanPostId = expectedPostId.trim()
+        val cleanParentId = replyToCommentId.trim()
+        val cleanText = commentText.trim()
+        require(isValidSocialId(uid) && publicProfile.belongsTo(uid) &&
+            isValidPublicHandle(publicProfile.username) &&
+            publicProfile.usernameLower == publicProfile.username.lowercase(Locale.ROOT) &&
+            PublicProfile.sanitizePublicAvatarUrl(publicProfile.avatarUrl) == publicProfile.avatarUrl
+        ) { "Activa un perfil público válido para comentar" }
+        require(isValidPublicPostId(cleanPostId)) { "La publicación pública no es válida" }
+        require(cleanParentId.isEmpty() || isValidPublicPostCommentId(cleanParentId)) {
+            "El comentario al que respondes no es válido"
+        }
+        require(cleanText.isNotBlank() && cleanText.length <= PublicPostCommentsPaging.MAX_TEXT_LENGTH) {
+            "El comentario debe tener entre 1 y ${PublicPostCommentsPaging.MAX_TEXT_LENGTH} caracteres"
+        }
+        return mapOf(
+            "schemaVersion" to CURRENT_SCHEMA_VERSION,
+            "postId" to cleanPostId,
+            "parentCommentId" to cleanParentId,
+            "authorId" to uid,
+            "authorName" to publicProfile.username,
+            "authorAvatarUrl" to publicProfile.avatarUrl,
+            "text" to cleanText,
+            "isDeleted" to false,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1L
+    }
+}
+
+internal fun parsePublicPostComment(
+    documentId: String,
+    expectedPostId: String,
+    expectedParentCommentId: String,
+    fields: Map<String, Any?>
+): PublicPostComment? {
+    if (fields.keys != PUBLIC_POST_COMMENT_FIELDS) return null
+    val comment = PublicPostComment(
+        id = documentId,
+        schemaVersion = fields["schemaVersion"] as? Long ?: return null,
+        postId = fields["postId"] as? String ?: return null,
+        parentCommentId = fields["parentCommentId"] as? String ?: return null,
+        authorId = fields["authorId"] as? String ?: return null,
+        authorName = fields["authorName"] as? String ?: return null,
+        authorAvatarUrl = fields["authorAvatarUrl"] as? String ?: return null,
+        text = fields["text"] as? String ?: return null,
+        isDeleted = fields["isDeleted"] as? Boolean ?: return null,
+        createdAt = fields["createdAt"] as? Timestamp ?: return null,
+        updatedAt = fields["updatedAt"] as? Timestamp ?: return null
+    )
+    return comment.takeIf {
+        it.belongsToConversation(expectedPostId, expectedParentCommentId) &&
+            it.updatedAt != null && it.createdAt != null && it.updatedAt >= it.createdAt
+    }
+}
+
+private val PUBLIC_POST_COMMENT_FIELDS = setOf(
+    "schemaVersion", "postId", "parentCommentId", "authorId", "authorName", "authorAvatarUrl",
+    "text", "isDeleted", "createdAt", "updatedAt"
+)
+
+internal fun isValidPublicPostCommentId(value: String): Boolean =
+    value.matches(Regex("^public_comment_[a-f0-9]{32}$"))
+
+class PublicPostCommentCursor internal constructor(
+    internal val userId: String,
+    internal val postId: String,
+    internal val parentCommentId: String,
+    internal val pageSize: Int,
+    internal val lastDocument: DocumentSnapshot
+)
+
+data class PublicPostCommentsPage(
+    val comments: List<PublicPostComment>,
+    val nextCursor: PublicPostCommentCursor?,
+    val hasMore: Boolean
+)
+
+internal fun mergePublicPostCommentPages(
+    recentComments: List<PublicPostComment>,
+    olderComments: List<PublicPostComment>
+): List<PublicPostComment> {
+    val uniqueById = linkedMapOf<String, PublicPostComment>()
+    (olderComments + recentComments).forEach { comment ->
+        if (comment.id.isNotBlank()) uniqueById[comment.id] = comment
+    }
+    return uniqueById.values.sortedWith(
+        compareByDescending<PublicPostComment> { it.createdAt?.seconds ?: Long.MIN_VALUE }
+            .thenByDescending { it.createdAt?.nanoseconds ?: 0 }
+            .thenByDescending { it.id }
+    )
+}
+
+enum class PublicPostCommentsStatus { LOADING, READY, ERROR }
+
+data class PublicPostCommentsState(
+    val status: PublicPostCommentsStatus = PublicPostCommentsStatus.LOADING,
+    val parentComment: PublicPostComment? = null,
+    val comments: List<PublicPostComment> = emptyList(),
+    val nextCursor: PublicPostCommentCursor? = null,
+    val hasMore: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val isPublishing: Boolean = false,
+    val deletingCommentIds: Set<String> = emptySet(),
+    val draft: String = "",
+    val editingCommentId: String? = null,
+    val editingDraft: String = "",
+    val isSavingEdit: Boolean = false,
+    val message: String? = null,
+    val publishSuccessToken: Long = 0L
+)
+
+object PublicPostCommentsPaging {
+    const val PAGE_SIZE = 20
+    const val MAX_QUERY_SIZE = PAGE_SIZE + 1
+    const val MAX_TEXT_LENGTH = 1000
 }
 
 data class FollowedAccount(
