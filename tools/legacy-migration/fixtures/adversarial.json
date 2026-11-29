@@ -1,0 +1,13 @@
+{
+  "documents": [
+    {"path":"/groups/legacy-good","fields":{"name":{"stringValue":"Synthetic Group"},"createdBy":{"stringValue":"user_owner"},"memberIds":{"arrayValue":{"values":[{"stringValue":"user_owner"},{"stringValue":"user_member"}]}},"memberNames":{"mapValue":{"fields":{"user_owner":{"stringValue":"Owner"}}}}}},
+    {"path":"/groups/legacy-good/members/user_owner","fields":{"userId":{"stringValue":"user_owner"},"groupId":{"stringValue":"legacy-good"},"role":{"stringValue":"OWNER"}}},
+    {"path":"/groups/legacy-good/members/user_member","fields":{"userId":{"stringValue":"user_member"},"groupId":{"stringValue":"legacy-good"},"role":{"stringValue":"MEMBER"}}},
+    {"path":"/groups/blocked-conflict","fields":{"createdBy":{"stringValue":"user_owner"},"memberIds":{"arrayValue":{"values":[{"stringValue":"user_owner"}]}},"generationId":{"stringValue":"not-a-generation"}}},
+    {"path":"/groups_id_registry/blocked-conflict","fields":{"groupId":{"stringValue":"other-group"},"generationId":{"stringValue":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}},
+    {"path":"/groups_id_registry/orphan","fields":{"groupId":{"stringValue":"orphan"},"generationId":{"stringValue":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}},
+    {"path":"/outings/missing/rsvps/user_member","fields":{"outingId":{"stringValue":"different"},"userId":{"stringValue":"someone-else"},"choice":{"stringValue":"YES"}}},
+    {"path":"/group_invites/INV-secret-token","fields":{"token":{"stringValue":"INV-secret-token"},"groupId":{"stringValue":"legacy-good"}}},
+    {"path":"/group_posts/post-1/unknown-child/item","fields":{"body":{"stringValue":"private synthetic text"}}}
+  ]
+}
