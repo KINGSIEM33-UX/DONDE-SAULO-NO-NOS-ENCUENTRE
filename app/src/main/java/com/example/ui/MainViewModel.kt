@@ -198,6 +198,7 @@ class MainViewModel(
     val activeGroupMembers = MutableStateFlow<List<GroupMember>>(emptyList())
     val activeGroupInvites = MutableStateFlow<List<GroupInvite>>(emptyList())
     val groupOutingRsvpState = MutableStateFlow<CloudLoadState>(CloudLoadState.GuestDemo)
+    val groupOutingRsvpResponsesState = MutableStateFlow<List<OutingRsvp>>(emptyList())
     val groupFeedState = MutableStateFlow(GroupFeedState())
     val publicProfile = MutableStateFlow<PublicProfile?>(null)
     val publicProfileActionMessage = MutableStateFlow<String?>(null)
@@ -1422,6 +1423,7 @@ class MainViewModel(
         groupOutingRsvpObservedScope = scope
         if (groupOutingRsvpCachedScope != scope) {
             groupOutingRsvpResponses = emptyList()
+            groupOutingRsvpResponsesState.value = emptyList()
             groupOutingRsvpCachedScope = null
         }
         groupOutingRsvpState.value = CloudLoadState.Loading
@@ -1458,6 +1460,7 @@ class MainViewModel(
                 .collect { responses ->
                     if (!isCurrentGroupRsvpScope(uid, groupId, generationId)) return@collect
                     groupOutingRsvpResponses = responses
+                    groupOutingRsvpResponsesState.value = responses
                     groupOutingRsvpCachedScope = scope
                     groupOutingRsvpState.value = CloudLoadState.Loaded
                     applyGroupOutingRsvpOverlay()
@@ -1512,6 +1515,7 @@ class MainViewModel(
         groupOutingRsvpObservedScope = null
         groupOutingRsvpCachedScope = null
         groupOutingRsvpResponses = emptyList()
+        groupOutingRsvpResponsesState.value = emptyList()
         groupOutingRsvpState.value = CloudLoadState.Error(message, hasCachedRealData = false)
         applyGroupOutingRsvpOverlay()
     }
@@ -1523,6 +1527,7 @@ class MainViewModel(
         groupOutingRsvpCachedScope = null
         groupOutingsBase = emptyList()
         groupOutingRsvpResponses = emptyList()
+        groupOutingRsvpResponsesState.value = emptyList()
     }
 
     private fun findRsvpFirestoreException(error: Throwable): FirebaseFirestoreException? {

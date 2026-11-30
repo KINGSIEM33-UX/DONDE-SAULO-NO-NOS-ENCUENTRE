@@ -490,6 +490,77 @@ data class OutingRsvp(
     }
 }
 
+data class GroupOutingRsvpAttendee(
+    val userId: String,
+    val displayName: String,
+    val choice: RsvpChoice
+)
+
+data class GroupOutingRsvpRoster(
+    val outingId: String,
+    val groupId: String,
+    val groupGenerationId: String,
+    val attendees: List<GroupOutingRsvpAttendee>
+) {
+    companion object {
+        fun from(
+            outing: Outing,
+            members: List<GroupMember>,
+            responses: List<OutingRsvp>
+        ): GroupOutingRsvpRoster {
+            val groupId = outing.groupId.trim()
+            val generationId = outing.groupGenerationId.trim()
+            if (outing.id.isBlank() || groupId.isBlank() || groupId.startsWith("personal_") ||
+                !generationId.matches(Regex("^[a-f0-9]{32}$"))
+            ) {
+                return GroupOutingRsvpRoster(outing.id, groupId, generationId, emptyList())
+            }
+
+            val validMembers = members.asSequence()
+                .filter { member ->
+                    member.userId.isNotBlank() && member.id == member.userId &&
+                        member.groupId == groupId && member.groupGenerationId == generationId
+                }
+                .groupBy { it.userId }
+                .filterValues { it.size == 1 }
+
+            val validUserIds = validMembers.keys
+            val validResponses = responses.asSequence()
+                .filter { response ->
+                    response.outingId == outing.id && response.userId in validUserIds &&
+                        response.belongsToCurrentGroup(groupId, generationId)
+                }
+                .groupBy { it.userId }
+                .mapNotNull { (userId, matchingResponses) ->
+                    matchingResponses.singleOrNull()?.let { userId to it.rsvpChoice }
+                }
+                .toMap()
+
+            val attendees = validMembers.map { (userId, matchingMembers) ->
+                val member = matchingMembers.single()
+                GroupOutingRsvpAttendee(
+                    userId = userId,
+                    displayName = member.displayName.trim().take(60).ifBlank { "Miembro" },
+                    choice = validResponses[userId] ?: RsvpChoice.NONE
+                )
+            }.sortedWith(
+                compareBy<GroupOutingRsvpAttendee> { it.choice.rosterOrder() }
+                    .thenBy { it.displayName.lowercase(Locale.ROOT) }
+                    .thenBy { it.userId }
+            )
+
+            return GroupOutingRsvpRoster(outing.id, groupId, generationId, attendees)
+        }
+
+        private fun RsvpChoice.rosterOrder(): Int = when (this) {
+            RsvpChoice.YES -> 0
+            RsvpChoice.MAYBE -> 1
+            RsvpChoice.NO -> 2
+            RsvpChoice.NONE -> 3
+        }
+    }
+}
+
 @IgnoreExtraProperties
 data class GroupChatMessage(
     @DocumentId val id: String = "",

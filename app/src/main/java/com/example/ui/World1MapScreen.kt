@@ -87,7 +87,10 @@ import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.BuildConfig
 import com.example.data.MediaStorageHelper
+import com.example.data.CloudLoadState
+import com.example.data.GroupMember
 import com.example.data.Outing
+import com.example.data.OutingRsvp
 import com.example.data.OutingStatus
 import com.example.data.RsvpChoice
 import com.example.ui.theme.StatusCancelledOuter
@@ -180,6 +183,9 @@ fun World1MapScreen(viewModel: MainViewModel) {
     val selectedFromExternal by viewModel.selectedOutingForDetail.collectAsState()
     val currentUserId by viewModel.currentUserId.collectAsState()
     val syncState by viewModel.socialSyncState.collectAsState()
+    val groupOutingRsvpState by viewModel.groupOutingRsvpState.collectAsState()
+    val groupOutingRsvpResponses by viewModel.groupOutingRsvpResponsesState.collectAsState()
+    val groupMembers by viewModel.activeGroupMembers.collectAsState()
     val outingsLoadState = syncState.outingsState
 
     val hasValidMapsApiKey = remember {
@@ -1038,6 +1044,15 @@ fun World1MapScreen(viewModel: MainViewModel) {
                             Text("No (${selected.rsvpNoCount})", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                     }
+
+                    GroupOutingRsvpRosterAction(
+                        outing = selected,
+                        members = groupMembers,
+                        responses = groupOutingRsvpResponses,
+                        loadState = groupOutingRsvpState,
+                        onRetry = viewModel::retryGroupOutingRsvps,
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

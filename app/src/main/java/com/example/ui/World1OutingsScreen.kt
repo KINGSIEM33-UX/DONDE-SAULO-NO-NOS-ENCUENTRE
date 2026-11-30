@@ -76,7 +76,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.CloudLoadState
+import com.example.data.GroupMember
 import com.example.data.Outing
+import com.example.data.OutingRsvp
 import com.example.data.OutingStatus
 import com.example.data.RsvpChoice
 import com.example.data.todayIsoDate
@@ -102,6 +104,8 @@ fun World1OutingsScreen(viewModel: MainViewModel) {
     val userProfile by viewModel.userProfile.collectAsState()
     val syncState by viewModel.socialSyncState.collectAsState()
     val groupOutingRsvpState by viewModel.groupOutingRsvpState.collectAsState()
+    val groupOutingRsvpResponses by viewModel.groupOutingRsvpResponsesState.collectAsState()
+    val groupMembers by viewModel.activeGroupMembers.collectAsState()
     val canRespondToOutingRsvp = syncState.isGuestDemo || groupOutingRsvpState is CloudLoadState.Loaded
     val hasGroupOutingScope = userProfile.groupId.isNotBlank()
     val outingsLoadState = syncState.outingsState
@@ -531,6 +535,10 @@ fun World1OutingsScreen(viewModel: MainViewModel) {
             outing = freshOuting,
             currentUserId = currentUserId,
             canRespondToRsvp = canRespondToOutingRsvp,
+            rsvpRosterMembers = groupMembers,
+            rsvpResponses = groupOutingRsvpResponses,
+            rsvpLoadState = groupOutingRsvpState,
+            onRetryRsvps = viewModel::retryGroupOutingRsvps,
             onDismiss = { activeDetailOuting = null },
             onRsvpChange = { choice -> viewModel.updateOutingRsvp(freshOuting.id, choice) },
             onStatusChange = { newStatus -> viewModel.updateOutingStatusColor(freshOuting.id, newStatus) },
@@ -847,6 +855,10 @@ fun OutingQuickDetailDialog(
     outing: Outing,
     currentUserId: String?,
     canRespondToRsvp: Boolean,
+    rsvpRosterMembers: List<GroupMember>,
+    rsvpResponses: List<OutingRsvp>,
+    rsvpLoadState: CloudLoadState,
+    onRetryRsvps: () -> Unit,
     onDismiss: () -> Unit,
     onRsvpChange: (RsvpChoice) -> Unit,
     onStatusChange: (OutingStatus) -> Unit,
@@ -907,6 +919,14 @@ fun OutingQuickDetailDialog(
                     enabled = canRespondToRsvp,
                     onSelect = { id -> RsvpChoice.entries.firstOrNull { it.name == id }?.let(onRsvpChange) },
                     height = 40.dp
+                )
+                GroupOutingRsvpRosterAction(
+                    outing = outing,
+                    members = rsvpRosterMembers,
+                    responses = rsvpResponses,
+                    loadState = rsvpLoadState,
+                    onRetry = onRetryRsvps,
+                    modifier = Modifier.fillMaxWidth()
                 )
                 if (userRsvp != RsvpChoice.NONE) {
                     TextButton(
