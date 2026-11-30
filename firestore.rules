@@ -1363,6 +1363,69 @@ service cloud.firestore {
              publicPostCommentIndexMatchesComment(indexData, data);
     }
 
+    function isValidPublicSocialActivityPathId(activityId) {
+      return activityId is string && activityId.matches(
+        '^public_activity_(comment_public_comment_[a-f0-9]{32}|reply_public_comment_[a-f0-9]{32}_public_comment_[a-f0-9]{32})$'
+      );
+    }
+    function isValidPublicSocialActivityId(data, activityId) {
+      return (data.type == 'COMMENT' && data.parentCommentId == '' &&
+                activityId == 'public_activity_comment_' + data.commentId) ||
+             (data.type == 'REPLY' && data.parentCommentId != '' &&
+                activityId == 'public_activity_reply_' + data.parentCommentId + '_' + data.commentId);
+    }
+    function isValidStoredPublicSocialActivity(data, recipientId, activityId) {
+      return data.keys().hasAll([
+               'schemaVersion', 'targetId', 'actorId', 'actorName', 'type', 'postAuthorId',
+               'postId', 'commentId', 'parentCommentId', 'createdAt', 'readAt'
+             ]) &&
+             data.keys().hasOnly([
+               'schemaVersion', 'targetId', 'actorId', 'actorName', 'type', 'postAuthorId',
+               'postId', 'commentId', 'parentCommentId', 'createdAt', 'readAt'
+             ]) && data.keys().size() == 11 &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             isValidId(recipientId) && data.targetId is string && data.targetId == recipientId &&
+             data.actorId is string && isValidId(data.actorId) && data.actorId != recipientId &&
+             data.actorName is string && data.actorName.matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             data.type is string && data.type in ['COMMENT', 'REPLY'] &&
+             data.postAuthorId is string && isValidId(data.postAuthorId) &&
+             isValidPublicPostId(data.postId) && isValidPublicPostCommentId(data.commentId) &&
+             data.parentCommentId is string &&
+             (data.parentCommentId == '' || isValidPublicPostCommentId(data.parentCommentId)) &&
+             isValidPublicSocialActivityId(data, activityId) && data.createdAt is timestamp &&
+             (data.readAt == null || (data.readAt is timestamp && data.readAt >= data.createdAt));
+    }
+    function isValidPublicSocialActivityCreate(data, recipientId, activityId) {
+      let postPath = /databases/$(database)/documents/public_posts/$(data.postId);
+      let commentPath = publicPostCommentDocumentPath(
+        data.postId, data.commentId, data.parentCommentId
+      );
+      let commentData = getAfter(commentPath).data;
+      let parentPath = /databases/$(database)/documents/public_posts/$(data.postId)/public_comments/$(data.parentCommentId);
+      return isValidStoredPublicSocialActivity(data, recipientId, activityId) &&
+             data.actorId == request.auth.uid && data.createdAt == request.time && data.readAt == null &&
+             exists(postPath) && get(postPath).data.authorId == data.postAuthorId &&
+             existsAfter(commentPath) &&
+             commentData.postId == data.postId &&
+             commentData.parentCommentId == data.parentCommentId &&
+             commentData.authorId == data.actorId && commentData.authorName == data.actorName &&
+             commentData.isDeleted == false && commentData.createdAt == request.time &&
+             ((data.type == 'COMMENT' && data.parentCommentId == '' && recipientId == data.postAuthorId) ||
+              (data.type == 'REPLY' && data.parentCommentId != '' &&
+               exists(parentPath) &&
+               get(parentPath).data.postId == data.postId &&
+               get(parentPath).data.parentCommentId == '' &&
+               get(parentPath).data.isDeleted == false &&
+               isValidId(get(parentPath).data.authorId) &&
+               get(parentPath).data.authorId == recipientId));
+    }
+    function isValidPublicSocialActivityReadUpdate(data, oldData, recipientId, activityId) {
+      return isValidStoredPublicSocialActivity(oldData, recipientId, activityId) &&
+             isValidStoredPublicSocialActivity(data, recipientId, activityId) &&
+             oldData.readAt == null && data.readAt is timestamp && data.readAt == request.time &&
+             data.diff(oldData).affectedKeys().hasOnly(['readAt']);
+    }
+
     function isValidPublicPostCommentUpdate(data, oldData, postId, commentId, parentCommentId) {
       let changed = data.diff(oldData).affectedKeys();
       let indexPath = publicPostCommentIndexDocumentPath(postId, commentId, parentCommentId);
@@ -1590,6 +1653,27 @@ service cloud.firestore {
                        );
       allow update: if canUpdateDirectMessageInbox(existing(), incoming(), ownerId, conversationId);
       allow delete: if false;
+    }
+
+    match /social_notifications/{recipientId} {
+      allow read, write: if false;
+      match /items/{activityId} {
+        allow get: if isSignedIn() && isValidId(recipientId) && request.auth.uid == recipientId &&
+                      isValidPublicSocialActivityPathId(activityId) &&
+                      (resource == null || isValidStoredPublicSocialActivity(
+                        resource.data, recipientId, activityId
+                      ));
+        allow list: if isSignedIn() && isValidId(recipientId) && request.auth.uid == recipientId &&
+                       request.query.limit is int && request.query.limit > 0 &&
+                       request.query.limit <= 50;
+        allow create: if isSignedIn() && isValidId(recipientId) && request.auth.uid != recipientId &&
+                         isValidPublicSocialActivityCreate(incoming(), recipientId, activityId);
+        allow update: if isSignedIn() && isValidId(recipientId) && request.auth.uid == recipientId &&
+                         isValidPublicSocialActivityReadUpdate(
+                           incoming(), existing(), recipientId, activityId
+                         );
+        allow delete: if false;
+      }
     }
 
     match /public_profiles/{userId} {

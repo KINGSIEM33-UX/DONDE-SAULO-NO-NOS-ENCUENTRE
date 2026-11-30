@@ -715,6 +715,7 @@ enum class PublicProfileDetailStatus { CLOSED, LOADING, READY, EMPTY, ERROR }
 
 data class PublicProfileDetailState(
     val targetUserId: String? = null,
+    val focusedPostId: String? = null,
     val status: PublicProfileDetailStatus = PublicProfileDetailStatus.CLOSED,
     val profile: PublicProfile? = null,
     val posts: List<PublicPost> = emptyList(),

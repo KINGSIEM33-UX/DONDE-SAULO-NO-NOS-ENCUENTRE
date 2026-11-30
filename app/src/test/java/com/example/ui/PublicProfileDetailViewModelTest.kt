@@ -169,10 +169,18 @@ class PublicProfileDetailViewModelTest : FirestoreEmulatorTestBase() {
                     state.posts.any { it.id == ownPostId && it.text == "Mi publicación corregida" }
                 }
             }
+            viewModel.openPublicProfileDetail(viewerUid, ownPostId)
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicProfileDetailState.first { state ->
+                    state.targetUserId == viewerUid && state.focusedPostId == ownPostId &&
+                        state.status == PublicProfileDetailStatus.READY && state.posts.any { it.id == ownPostId }
+                }
+            }
             viewModel.deletePublicPost(ownPostId)
             withTimeout(TEST_TIMEOUT_MS) {
                 viewModel.publicProfileDetailState.first { state ->
-                    state.posts.none { it.id == ownPostId } && state.actionMessage == "Publicación eliminada."
+                    state.posts.none { it.id == ownPostId } && state.focusedPostId == null &&
+                        state.actionMessage == "Publicación eliminada."
                 }
             }
 
@@ -352,10 +360,11 @@ class PublicProfileDetailViewModelTest : FirestoreEmulatorTestBase() {
                     it.items.any { item -> item.postId == postId && item.post?.text == "Body unavailable after an external block" }
                 }
             }
-            viewModel.openPublicProfileDetail(authorUid)
+            viewModel.openPublicProfileDetail(authorUid, postId)
             withTimeout(TEST_TIMEOUT_MS) {
                 viewModel.publicProfileDetailState.first {
-                    it.status == PublicProfileDetailStatus.READY && it.posts.any { post -> post.id == postId }
+                    it.status == PublicProfileDetailStatus.READY && it.focusedPostId == postId &&
+                        it.posts.any { post -> post.id == postId }
                 }
             }
 

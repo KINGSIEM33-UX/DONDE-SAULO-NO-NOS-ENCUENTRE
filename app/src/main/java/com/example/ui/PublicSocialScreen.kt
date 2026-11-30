@@ -92,9 +92,12 @@ import com.example.data.PublicPostEditState
 import com.example.data.SavedPostsStatus
 import com.example.data.PublicProfile
 import com.example.data.PublicProfileDetailStatus
+import com.example.data.PublicSocialActivity
+import com.example.data.PublicSocialActivityState
+import com.example.data.PublicSocialActivityStatus
 import java.text.DateFormat
 
-private enum class PublicSocialMode { FOLLOWING, DISCOVER, SAVED }
+private enum class PublicSocialMode { FOLLOWING, DISCOVER, SAVED, ACTIVITY }
 
 private fun publicPostCommentActions(viewModel: MainViewModel, postId: String): PublicPostCommentActions =
     PublicPostCommentActions(
@@ -165,16 +168,18 @@ fun PublicSocialScreen(
     val postEdit by viewModel.publicPostEditState.collectAsStateWithLifecycle()
     val search by viewModel.publicProfileSearchState.collectAsStateWithLifecycle()
     val profileDetail by viewModel.publicProfileDetailState.collectAsStateWithLifecycle()
+    val activity by viewModel.publicSocialActivityState.collectAsStateWithLifecycle()
     val profileMessage by viewModel.publicProfileActionMessage.collectAsStateWithLifecycle()
     val activeUid = uid
     val context = LocalContext.current
     val followingIds = remember(following) { following.map { it.followedId }.toSet() }
 
-    var mode by remember { mutableStateOf(PublicSocialMode.FOLLOWING) }
+    var mode by remember(uid) { mutableStateOf(PublicSocialMode.FOLLOWING) }
     var draft by remember(uid) { mutableStateOf("") }
     var selectedImageUri by remember(uid) { mutableStateOf<Uri?>(null) }
     var selectedVideoUri by remember(uid) { mutableStateOf<Uri?>(null) }
     var selectedProfileUserId by remember(uid) { mutableStateOf<String?>(null) }
+    var selectedProfilePostId by remember(uid) { mutableStateOf<String?>(null) }
     var followingManagerOpen by remember(uid) { mutableStateOf(false) }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -191,6 +196,7 @@ fun PublicSocialScreen(
 
     BackHandler(enabled = selectedProfileUserId != null) {
         selectedProfileUserId = null
+        selectedProfilePostId = null
     }
     BackHandler(enabled = selectedProfileUserId == null && followingManagerOpen) {
         followingManagerOpen = false
@@ -203,9 +209,9 @@ fun PublicSocialScreen(
             selectedVideoUri = null
         }
     }
-    LaunchedEffect(uid, selectedProfileUserId) {
+    LaunchedEffect(uid, selectedProfileUserId, selectedProfilePostId) {
         if (uid != null && selectedProfileUserId != null) {
-            selectedProfileUserId?.let(viewModel::openPublicProfileDetail)
+            selectedProfileUserId?.let { viewModel.openPublicProfileDetail(it, selectedProfilePostId) }
         } else {
             viewModel.closePublicProfileDetail()
         }
@@ -225,7 +231,10 @@ fun PublicSocialScreen(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             if (selectedProfileUserId != null) {
                 IconButton(
-                    onClick = { selectedProfileUserId = null },
+                    onClick = {
+                        selectedProfileUserId = null
+                        selectedProfilePostId = null
+                    },
                     modifier = Modifier.testTag("public_profile_back")
                 ) {
                     Icon(Icons.Default.ArrowBack, contentDescription = "Volver a publicaciones")
@@ -269,8 +278,11 @@ fun PublicSocialScreen(
                 }
                 IconButton(
                     onClick = {
-                        if (mode == PublicSocialMode.SAVED) viewModel.retrySavedPublicPosts()
-                        else viewModel.retryPublicSocial()
+                        when (mode) {
+                            PublicSocialMode.SAVED -> viewModel.retrySavedPublicPosts()
+                            PublicSocialMode.ACTIVITY -> viewModel.retryPublicSocialActivity()
+                            else -> viewModel.retryPublicSocial()
+                        }
                     },
                     enabled = uid != null
                 ) {
@@ -309,6 +321,21 @@ fun PublicSocialScreen(
             } else {
                 OutlinedButton(onClick = { mode = PublicSocialMode.SAVED; viewModel.retrySavedPublicPosts() }, modifier = Modifier.weight(1f).testTag("public_saved_tab").semantics { selected = false }) {
                     Text("Guardados")
+                }
+            }
+            if (mode == PublicSocialMode.ACTIVITY) {
+                Button(
+                    onClick = { mode = PublicSocialMode.ACTIVITY },
+                    modifier = Modifier.weight(1f).testTag("public_activity_tab").semantics { selected = true }
+                ) {
+                    Text(if (activity.unreadCount > 0) "Actividad (${activity.unreadCount})" else "Actividad")
+                }
+            } else {
+                OutlinedButton(
+                    onClick = { mode = PublicSocialMode.ACTIVITY },
+                    modifier = Modifier.weight(1f).testTag("public_activity_tab").semantics { selected = false }
+                ) {
+                    Text(if (activity.unreadCount > 0) "Actividad (${activity.unreadCount})" else "Actividad")
                 }
             }
         }
@@ -397,7 +424,10 @@ fun PublicSocialScreen(
                                 viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
                             },
                             commentActions = publicPostCommentActions(viewModel, post.id),
-                            onOpenProfile = { selectedProfileUserId = it }
+                            onOpenProfile = {
+                                selectedProfilePostId = null
+                                selectedProfileUserId = it
+                            }
                         )
                     }
                 }
@@ -409,9 +439,22 @@ fun PublicSocialScreen(
                 searchBusyUserIds = search.busyUserIds,
                 feedPreferences = feedPreferences,
                 accountBlocks = accountBlocks,
-                onOpenProfile = { selectedProfileUserId = it },
+                onOpenProfile = {
+                    selectedProfilePostId = null
+                    selectedProfileUserId = it
+                },
                 onUnfollow = viewModel::unfollowPublicAccount,
                 onRetry = viewModel::retryPublicSocial
+            )
+        } else if (mode == PublicSocialMode.ACTIVITY) {
+            PublicSocialActivityList(
+                state = activity,
+                onRetry = viewModel::retryPublicSocialActivity,
+                onOpen = { item ->
+                    viewModel.markPublicSocialActivityRead(item.id)
+                    selectedProfilePostId = item.postId
+                    selectedProfileUserId = item.postAuthorId
+                }
             )
         } else if (mode == PublicSocialMode.SAVED) {
             SavedPostsList(
@@ -436,7 +479,10 @@ fun PublicSocialScreen(
                 canComment = activeUid?.let { ownProfile?.belongsTo(it) } == true,
                 commentActionsForPost = { postId -> publicPostCommentActions(viewModel, postId) },
                 onEdit = { viewModel.beginEditPublicPost(it) },
-                onOpenProfile = { selectedProfileUserId = it }
+                onOpenProfile = {
+                    selectedProfilePostId = null
+                    selectedProfileUserId = it
+                }
             )
         } else if (mode == PublicSocialMode.DISCOVER) {
             DiscoverProfiles(
@@ -448,7 +494,10 @@ fun PublicSocialScreen(
                 message = search.message,
                 onQueryChanged = viewModel::searchPublicProfiles,
                 onFollowChanged = viewModel::setFollowing,
-                onOpenProfile = { selectedProfileUserId = it }
+                onOpenProfile = {
+                    selectedProfilePostId = null
+                    selectedProfileUserId = it
+                }
             )
         } else {
             if (mode == PublicSocialMode.FOLLOWING) {
@@ -656,7 +705,10 @@ fun PublicSocialScreen(
                                     viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
                                 },
                                 commentActions = publicPostCommentActions(viewModel, post.id),
-                                onOpenProfile = { selectedProfileUserId = it }
+                                onOpenProfile = {
+                                    selectedProfilePostId = null
+                                    selectedProfileUserId = it
+                                }
                             )
                         }
                         if (feed.hasMore) {
@@ -685,6 +737,94 @@ fun PublicSocialScreen(
         onDismiss = viewModel::cancelPublicPostEdit,
         onSave = viewModel::savePublicPostEdit
     )
+}
+
+@Composable
+internal fun ColumnScope.PublicSocialActivityList(
+    state: PublicSocialActivityState,
+    onRetry: () -> Unit,
+    onOpen: (PublicSocialActivity) -> Unit
+) {
+    when (state.status) {
+        PublicSocialActivityStatus.SIGNED_OUT -> SocialInfoCard("Inicia sesión para ver tu actividad privada.")
+        PublicSocialActivityStatus.LOADING -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+        PublicSocialActivityStatus.ERROR -> RetrySocialMessage(
+            state.message ?: "No se pudo cargar la actividad.",
+            onRetry
+        )
+        PublicSocialActivityStatus.READY -> {
+            state.message?.let { SocialInfoCard(it) }
+            if (state.items.isEmpty()) {
+                SocialInfoCard("Todavía no tienes actividad. Los comentarios y respuestas públicas aparecerán aquí.")
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f).testTag("public_activity_list"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(state.items, key = { it.id }) { item ->
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpen(item) }
+                                .testTag("public_activity_item_${item.id}"),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (item.isUnread) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                }
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Surface(
+                                    modifier = Modifier.size(38.dp),
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primaryContainer
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(item.actorName.take(1).uppercase(), fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        if (item.type == com.example.data.PublicSocialActivityType.COMMENT) {
+                                            "@${item.actorName} comentó tu publicación"
+                                        } else {
+                                            "@${item.actorName} respondió a un comentario tuyo"
+                                        },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        if (item.id in state.busyIds) "Marcando como leído…" else "Toca para abrir la publicación",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (item.isUnread) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = MaterialTheme.colorScheme.primary
+                                    ) {
+                                        Text(
+                                            "Nuevo",
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

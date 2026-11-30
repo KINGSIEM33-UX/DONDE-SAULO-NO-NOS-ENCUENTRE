@@ -76,6 +76,9 @@ import com.example.data.PublicProfile
 import com.example.data.PublicProfileDetailState
 import com.example.data.PublicProfileDetailStatus
 import com.example.data.PublicProfileSearchState
+import com.example.data.PublicSocialActivity
+import com.example.data.PublicSocialActivityState
+import com.example.data.PublicSocialActivityStatus
 import com.example.data.effectivePublicFeedAuthors
 import com.example.data.mergePublicPostCommentPages
 import com.example.data.publicPostNewestFirstComparator
@@ -112,6 +115,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.delay
@@ -219,6 +223,7 @@ class MainViewModel(
     val publicContentReportState = MutableStateFlow(PublicContentReportState())
     val publicProfileSearchState = MutableStateFlow(PublicProfileSearchState())
     val publicProfileDetailState = MutableStateFlow(PublicProfileDetailState())
+    val publicSocialActivityState = MutableStateFlow(PublicSocialActivityState())
     val groupPostCommentsStates = MutableStateFlow<Map<String, GroupPostCommentsState>>(emptyMap())
     val currentGroupRole = MutableStateFlow<GroupRole?>(null)
     val inviteActionFeedback = MutableStateFlow<String?>(null)
@@ -243,6 +248,9 @@ class MainViewModel(
     private var publicProfileSearchJob: Job? = null
     private var publicProfileDetailJob: Job? = null
     private var publicProfileDetailSessionGeneration = 0L
+    private var publicSocialActivityObserverJob: Job? = null
+    private var publicSocialActivitySessionGeneration = 0L
+    private val publicSocialActivityMutationJobs = mutableSetOf<Job>()
     private val publicSocialActionJobs = mutableSetOf<Job>()
     private val publicFollowingActionJobs = mutableSetOf<Job>()
     private var followingObserverGeneration = 0L
@@ -807,6 +815,7 @@ class MainViewModel(
         socialSyncState.value = SocialSyncSnapshot.forRealUserLoading()
 
         startCloudObservers(uid)
+        startPublicSocialActivityObserver(uid)
     }
 
     private fun enterGuestDemoMode() {
@@ -1554,6 +1563,7 @@ class MainViewModel(
     private fun stopCloudObservers(preserveFollowingActions: Boolean = false) {
         followingObserverGeneration++
         stopPublicPostComments(clearState = true)
+        stopPublicSocialActivityObserver()
         clearPublicPostEditState()
         clearPublicContentReportState()
         clearPublicPostLikeStates()
@@ -1613,6 +1623,101 @@ class MainViewModel(
         publicAccountBlocksState.value = PublicAccountBlocksState()
         publicProfileSearchState.value = PublicProfileSearchState()
         publicFeedObservedAuthors = null
+    }
+
+    private fun stopPublicSocialActivityObserver() {
+        publicSocialActivitySessionGeneration++
+        publicSocialActivityObserverJob?.cancel()
+        publicSocialActivityObserverJob = null
+        publicSocialActivityMutationJobs.toList().forEach { it.cancel() }
+        publicSocialActivityMutationJobs.clear()
+        publicSocialActivityState.value = PublicSocialActivityState()
+    }
+
+    private fun startPublicSocialActivityObserver(uid: String) {
+        val repository = socialRepository
+        publicSocialActivityObserverJob?.cancel()
+        val generation = ++publicSocialActivitySessionGeneration
+        publicSocialActivityState.value = if (repository == null) {
+            PublicSocialActivityState(
+                status = PublicSocialActivityStatus.ERROR,
+                message = "La actividad no está disponible ahora."
+            )
+        } else {
+            PublicSocialActivityState(status = PublicSocialActivityStatus.LOADING)
+        }
+        if (repository == null) return
+
+        val observer = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                repository.observePublicSocialActivity(uid).collect { items ->
+                    if (!isCurrentPublicSocialActivityScope(uid, generation)) return@collect
+                    val busyIds = publicSocialActivityState.value.busyIds
+                        .filter { busyId -> items.any { it.id == busyId && it.isUnread } }
+                        .toSet()
+                    publicSocialActivityState.value = PublicSocialActivityState(
+                        status = PublicSocialActivityStatus.READY,
+                        items = items,
+                        busyIds = busyIds
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("MainViewModel", "Public social activity observer error: ${error.message}")
+                if (isCurrentPublicSocialActivityScope(uid, generation)) {
+                    publicSocialActivityState.value = publicSocialActivityState.value.copy(
+                        status = PublicSocialActivityStatus.ERROR,
+                        message = "No se pudo cargar la actividad. Comprueba la conexión y vuelve a intentarlo."
+                    )
+                }
+            }
+        }
+        publicSocialActivityObserverJob = observer
+        observer.start()
+    }
+
+    private fun isCurrentPublicSocialActivityScope(uid: String, generation: Long): Boolean =
+        currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicSocialActivitySessionGeneration == generation
+
+    fun retryPublicSocialActivity() {
+        currentUserId.value?.let(::startPublicSocialActivityObserver)
+    }
+
+    fun markPublicSocialActivityRead(activityId: String) {
+        val uid = currentUserId.value ?: return
+        val repository = socialRepository ?: return
+        val state = publicSocialActivityState.value
+        val activity = state.items.firstOrNull { it.id == activityId } ?: return
+        if (!activity.isUnread || activityId in state.busyIds ||
+            socialSyncState.value.origin != DataOrigin.CLOUD_REAL
+        ) return
+        val generation = publicSocialActivitySessionGeneration
+        publicSocialActivityState.value = state.copy(
+            busyIds = state.busyIds + activityId,
+            message = null
+        )
+        val mutation = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repository.markPublicSocialActivityRead(activityId, uid)
+                if (!isCurrentPublicSocialActivityScope(uid, generation)) return@launch
+                val latest = publicSocialActivityState.value
+                publicSocialActivityState.value = latest.copy(
+                    busyIds = latest.busyIds - activityId,
+                    message = if (result.isFailure) {
+                        "No se pudo marcar la actividad como leída."
+                    } else {
+                        latest.message
+                    }
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            }
+        }
+        publicSocialActivityMutationJobs += mutation
+        mutation.invokeOnCompletion { publicSocialActivityMutationJobs.remove(mutation) }
+        mutation.start()
     }
 
     private fun clearPublicPostLikeStates() {
@@ -2453,8 +2558,12 @@ class MainViewModel(
         }
     }
 
-    fun openPublicProfileDetail(targetUserId: String) {
+    fun openPublicProfileDetail(targetUserId: String, focusedPostId: String? = null) {
         val cleanTargetId = targetUserId.trim()
+        val requestedFocusedPostId = focusedPostId?.trim()
+        val cleanFocusedPostId = requestedFocusedPostId?.takeIf {
+            it.matches(Regex("^public_post_[a-f0-9]{32}$"))
+        }
         val uid = currentUserId.value
         val repo = socialRepository
         val previousPosts = publicProfileDetailState.value.posts
@@ -2464,6 +2573,7 @@ class MainViewModel(
         publicProfileDetailJob = null
         publicProfileDetailState.value = PublicProfileDetailState(
             targetUserId = cleanTargetId.takeIf { it.matches(Regex("^[a-zA-Z0-9_-]{1,128}$")) },
+            focusedPostId = cleanFocusedPostId,
             status = PublicProfileDetailStatus.LOADING
         )
         releaseDetachedPublicProfilePosts(previousPosts)
@@ -2480,6 +2590,13 @@ class MainViewModel(
             publicProfileDetailState.value = publicProfileDetailState.value.copy(
                 status = PublicProfileDetailStatus.ERROR,
                 message = "Este perfil público no está disponible."
+            )
+            return
+        }
+        if (requestedFocusedPostId != null && cleanFocusedPostId == null) {
+            publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                status = PublicProfileDetailStatus.ERROR,
+                message = "Esta publicación no está disponible."
             )
             return
         }
@@ -2522,54 +2639,96 @@ class MainViewModel(
                     notice = notice
                 )
 
-                repo.observePublicFeed(listOf(cleanTargetId)).collect { posts ->
-                    if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@collect
-                    val validPosts = posts.filter { it.authorId == cleanTargetId && it.isValidPublicPost() }
-                    val current = publicProfileDetailState.value
-                    if (validPosts.isEmpty() && cleanTargetId != uid) {
-                        // An empty snapshot can mean either "no posts" or that Rules just hid
-                        // this author's index. Recheck the profile so a new external block is
-                        // shown as unavailable rather than as a genuinely empty profile.
-                        val profileCheck = repo.getDiscoverablePublicProfile(cleanTargetId, uid)
+                val focusedPostFlow: Flow<PublicPost?> = cleanFocusedPostId?.let { postId ->
+                    flow {
+                        val initialResult = repo.getPublicPostById(postId, cleanTargetId, uid)
+                        if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@flow
+                        val initialPost = initialResult.getOrElse { throw it }
+                        emit(initialPost)
+                        if (initialPost != null) {
+                            emitAll(repo.observePublicPostById(postId, cleanTargetId, uid))
+                        }
+                    }
+                } ?: flowOf(null)
+                val profilePostsFlow = repo.observePublicFeed(listOf(cleanTargetId))
+                focusedPostFlow.combine(profilePostsFlow) { focusedPost, posts -> focusedPost to posts }
+                    .collect { (focusedPost, posts) ->
                         if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@collect
-                        if (profileCheck.isFailure || profileCheck.getOrNull() == null) {
-                            val hiddenCommentPost = publicPostCommentsStates.value.keys.any { postId ->
-                                activePublicPost(postId)?.authorId == cleanTargetId
+                        val feedPosts = posts.filter { it.authorId == cleanTargetId && it.isValidPublicPost() }
+                        val current = publicProfileDetailState.value
+                        if (cleanFocusedPostId != null && focusedPost == null && current.focusedPostId == cleanFocusedPostId) {
+                            val profileCheck = repo.getDiscoverablePublicProfile(cleanTargetId, uid)
+                            if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@collect
+                            if (cleanTargetId != uid && profileCheck.isSuccess && profileCheck.getOrNull() == null) {
+                                markPublicProfileDetailUnavailable(cleanTargetId)
+                                return@collect
                             }
-                            val latest = publicProfileDetailState.value
-                            val detachedPosts = latest.posts
-                            publicProfileDetailState.value = latest.copy(
+                            val visiblePosts = feedPosts.filterNot { it.id == cleanFocusedPostId }
+                            val detachedPosts = current.posts.filterNot { old -> visiblePosts.any { it.id == old.id } }
+                            publicProfileDetailState.value = current.copy(
                                 status = PublicProfileDetailStatus.ERROR,
-                                profile = null,
-                                posts = emptyList(),
-                                message = "Este perfil público no está disponible."
+                                profile = profileCheck.getOrNull() ?: current.profile,
+                                posts = visiblePosts,
+                                message = if (profileCheck.isFailure) {
+                                    "No se pudo comprobar esta publicación. Comprueba la conexión y vuelve a intentarlo."
+                                } else {
+                                    "Esta publicación ya no está disponible para tu cuenta."
+                                }
                             )
-                            removePublicFollowingFeedPostsByAuthor(cleanTargetId)
-                            retrySavedPublicPosts()
-                            if (hiddenCommentPost) stopPublicPostComments(clearState = true)
                             releaseDetachedPublicProfilePosts(detachedPosts)
                             invalidateUnavailablePublicPostConversation()
                             return@collect
                         }
+                        val validPosts = listOfNotNull(focusedPost) + feedPosts.filterNot { it.id == focusedPost?.id }
+                        if (feedPosts.isEmpty() && focusedPost == null && cleanTargetId != uid) {
+                            // An empty snapshot can mean either "no posts" or that Rules just hid
+                            // this author's index. Recheck the profile so a new external block is
+                            // shown as unavailable rather than as a genuinely empty profile.
+                            val profileCheck = repo.getDiscoverablePublicProfile(cleanTargetId, uid)
+                            if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@collect
+                            if (profileCheck.isFailure || profileCheck.getOrNull() == null) {
+                                markPublicProfileDetailUnavailable(cleanTargetId)
+                                return@collect
+                            }
+                        }
+                        val detachedPosts = current.posts.filterNot { old -> validPosts.any { it.id == old.id } }
+                        publicProfileDetailState.value = current.copy(
+                            status = if (validPosts.isEmpty()) PublicProfileDetailStatus.EMPTY else PublicProfileDetailStatus.READY,
+                            posts = validPosts,
+                            message = null
+                        )
+                        releaseDetachedPublicProfilePosts(detachedPosts)
+                        invalidateUnavailablePublicPostConversation()
                     }
-                    val detachedPosts = current.posts.filterNot { old -> validPosts.any { it.id == old.id } }
-                    publicProfileDetailState.value = current.copy(
-                        status = if (validPosts.isEmpty()) PublicProfileDetailStatus.EMPTY else PublicProfileDetailStatus.READY,
-                        posts = validPosts,
-                        message = null
-                    )
-                    releaseDetachedPublicProfilePosts(detachedPosts)
-                    invalidateUnavailablePublicPostConversation()
-                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 Log.w("MainViewModel", "Public profile detail observer error: ${error.message}")
                 if (isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) {
-                    publicProfileDetailState.value = publicProfileDetailState.value.copy(
-                        status = PublicProfileDetailStatus.ERROR,
-                        message = "No se pudieron cargar las publicaciones públicas. Comprueba la conexión y vuelve a intentarlo."
-                    )
+                    val profileCheck = if (cleanTargetId != uid) {
+                        repo.getDiscoverablePublicProfile(cleanTargetId, uid)
+                    } else {
+                        null
+                    }
+                    if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@launch
+                    if (profileCheck?.isSuccess == true && profileCheck.getOrNull() == null) {
+                        markPublicProfileDetailUnavailable(cleanTargetId)
+                    } else {
+                        val current = publicProfileDetailState.value
+                        val visiblePosts = current.posts.filterNot { it.id == cleanFocusedPostId }
+                        val detachedPosts = current.posts.filterNot { old -> visiblePosts.any { it.id == old.id } }
+                        publicProfileDetailState.value = current.copy(
+                            status = PublicProfileDetailStatus.ERROR,
+                            posts = visiblePosts,
+                            message = if (cleanFocusedPostId != null) {
+                                "No se pudo comprobar esta publicación. Comprueba la conexión y vuelve a intentarlo."
+                            } else {
+                                "No se pudieron cargar las publicaciones públicas. Comprueba la conexión y vuelve a intentarlo."
+                            }
+                        )
+                        releaseDetachedPublicProfilePosts(detachedPosts)
+                        invalidateUnavailablePublicPostConversation()
+                    }
                 }
             } finally {
                 if (publicProfileDetailJob === coroutineContext[Job]) publicProfileDetailJob = null
@@ -2579,8 +2738,28 @@ class MainViewModel(
         detailJob.start()
     }
 
+    private fun markPublicProfileDetailUnavailable(targetUserId: String) {
+        val hiddenCommentPost = publicPostCommentsStates.value.keys.any { postId ->
+            activePublicPost(postId)?.authorId == targetUserId
+        }
+        val latest = publicProfileDetailState.value
+        val detachedPosts = latest.posts
+        publicProfileDetailState.value = latest.copy(
+            status = PublicProfileDetailStatus.ERROR,
+            profile = null,
+            posts = emptyList(),
+            message = "Este perfil público no está disponible."
+        )
+        removePublicFollowingFeedPostsByAuthor(targetUserId)
+        retrySavedPublicPosts()
+        if (hiddenCommentPost) stopPublicPostComments(clearState = true)
+        releaseDetachedPublicProfilePosts(detachedPosts)
+        invalidateUnavailablePublicPostConversation()
+    }
+
     fun retryPublicProfileDetail() {
-        publicProfileDetailState.value.targetUserId?.let(::openPublicProfileDetail)
+        val state = publicProfileDetailState.value
+        state.targetUserId?.let { openPublicProfileDetail(it, state.focusedPostId) }
     }
 
     fun closePublicProfileDetail() {
@@ -3201,7 +3380,8 @@ class MainViewModel(
                         val remainingProfilePosts = detail.posts.filterNot { it.id == postId }
                         publicProfileDetailState.value = detail.copy(
                             status = if (remainingProfilePosts.isEmpty()) PublicProfileDetailStatus.EMPTY else detail.status,
-                            posts = remainingProfilePosts
+                            posts = remainingProfilePosts,
+                            focusedPostId = detail.focusedPostId.takeUnless { it == postId }
                         )
                     }
                     invalidateUnavailablePublicPostConversation()

@@ -68,12 +68,15 @@ class PublicPostEditViewModelTest : FirestoreEmulatorTestBase() {
                     state.status == PublicFeedStatus.READY && state.posts.any { it.id == postId }
                 }
             }
-            val ownSavedPost = withTimeout(TEST_TIMEOUT_MS) {
+            val loadedSavedPosts = withTimeout(TEST_TIMEOUT_MS) {
                 viewModel.savedPostsState.first { state ->
-                    state.status == SavedPostsStatus.READY && state.items.any { it.postId == postId && it.post != null }
+                    state.status == SavedPostsStatus.READY &&
+                        state.items.any { it.postId == postId && it.post != null } &&
+                        state.items.any { it.postId == foreignPostId && it.post != null }
                 }
-            }.items.single { it.postId == postId }.post!!
-            val foreignSavedPost = viewModel.savedPostsState.value.items.single { it.postId == foreignPostId }.post!!
+            }.items
+            val ownSavedPost = loadedSavedPosts.single { it.postId == postId }.post!!
+            val foreignSavedPost = loadedSavedPosts.single { it.postId == foreignPostId }.post!!
             val originalFeedIds = viewModel.publicFeedState.value.posts.map { it.id }
             val originalCreatedAt = ownSavedPost.createdAt
 

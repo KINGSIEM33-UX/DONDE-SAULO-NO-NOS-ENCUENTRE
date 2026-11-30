@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -835,6 +836,60 @@ class SocialRepository(
             .mapLatest { snapshot -> snapshot.toPublicPostCommentsPage(userId, cleanPostId, cleanParentId, pageSize) }
     }
 
+    fun observePublicSocialActivity(userId: String = requireUserId()): Flow<List<PublicSocialActivity>> {
+        val cleanUid = userId.trim()
+        check(cleanUid.isNotBlank() && cleanUid == requireUserId()) {
+            "La cuenta autenticada cambió; vuelve a intentarlo"
+        }
+        return db.collection(PublicSocialActivity.COLLECTION)
+            .document(cleanUid)
+            .collection(PublicSocialActivity.ITEMS_SUBCOLLECTION)
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(PublicSocialActivity.PAGE_SIZE.toLong())
+            .snapshots()
+            .mapLatest { snapshot ->
+                check(cleanUid == requireUserId()) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+                snapshot.documents.mapNotNull { document ->
+                    runCatching {
+                        PublicSocialActivity.fromStoredFields(document.id, document.data.orEmpty())
+                    }.getOrNull()?.takeIf { it.belongsTo(cleanUid) }
+                }
+            }
+    }
+
+    suspend fun markPublicSocialActivityRead(
+        activityId: String,
+        userId: String = requireUserId()
+    ): Result<Unit> {
+        val cleanUid = userId.trim()
+        return try {
+            check(cleanUid.isNotBlank() && cleanUid == requireUserId()) {
+                "La cuenta autenticada cambió; vuelve a intentarlo"
+            }
+            require(activityId.matches(Regex("^public_activity_[a-z0-9_]{1,200}$"))) {
+                "La actividad social no es válida"
+            }
+            val activityRef = db.collection(PublicSocialActivity.COLLECTION)
+                .document(cleanUid)
+                .collection(PublicSocialActivity.ITEMS_SUBCOLLECTION)
+                .document(activityId)
+            db.runTransaction { transaction ->
+                check(cleanUid == requireUserId()) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+                val snapshot = transaction.get(activityRef)
+                val activity = PublicSocialActivity.fromStoredFields(activityId, snapshot.data.orEmpty())
+                check(activity.belongsTo(cleanUid)) { "La actividad no pertenece a esta cuenta" }
+                if (activity.isUnread) transaction.update(activityRef, "readAt", FieldValue.serverTimestamp())
+                Unit
+            }.await()
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            handleFirestoreError(error, OperationType.UPDATE, PublicSocialActivity.COLLECTION)
+            Result.failure(error)
+        }
+    }
+
     suspend fun fetchOlderPublicPostCommentsPage(
         postId: String,
         parentCommentId: String,
@@ -890,22 +945,40 @@ class SocialRepository(
             val commentId = "public_comment_${UUID.randomUUID().toString().replace("-", "")}"
             val commentRef = publicPostCommentCollection(cleanPostId, cleanParentId).document(commentId)
             val commentIndexRef = publicPostCommentIndexCollection(cleanPostId, cleanParentId).document(commentId)
+            val activityType = if (cleanParentId.isEmpty()) {
+                PublicSocialActivityType.COMMENT
+            } else {
+                PublicSocialActivityType.REPLY
+            }
             val createdId = db.runTransaction { transaction ->
                 val postSnapshot = transaction.get(postRef)
                 val profileSnapshot = transaction.get(profileRef)
                 val parentSnapshot = parentRef?.let(transaction::get)
                 val existingCommentSnapshot = transaction.get(commentRef)
                 val existingIndexSnapshot = transaction.get(commentIndexRef)
-                postSnapshot.toValidPublicPost(cleanPostId)
+                val post = postSnapshot.toValidPublicPost(cleanPostId)
                 val profile = profileSnapshot.toValidPublicCommentProfile(cleanUid)
                 check(!existingCommentSnapshot.exists() && !existingIndexSnapshot.exists()) {
                     "El identificador del comentario ya está en uso"
                 }
-                if (parentRef != null) {
-                    val parent = checkNotNull(parentSnapshot).toValidPublicPostComment(cleanPostId, "")
+                val parent = if (parentRef != null) {
+                    checkNotNull(parentSnapshot).toValidPublicPostComment(cleanPostId, "")
+                } else {
+                    null
+                }
+                if (parent != null) {
                     check(parent.id == cleanParentId && !parent.isDeleted) {
                         "No se puede responder a un comentario eliminado o no válido"
                     }
+                }
+                val activityTargetId = parent?.authorId ?: post.authorId
+                val activityRef = if (activityTargetId != cleanUid) {
+                    db.collection(PublicSocialActivity.COLLECTION)
+                        .document(activityTargetId)
+                        .collection(PublicSocialActivity.ITEMS_SUBCOLLECTION)
+                        .document(PublicSocialActivity.activityId(activityType, commentId, cleanParentId))
+                } else {
+                    null
                 }
                 transaction.set(
                     commentRef,
@@ -918,6 +991,21 @@ class SocialRepository(
                     )
                 )
                 transaction.set(commentIndexRef, PublicPostCommentIndex.toCreateMap(cleanPostId, cleanParentId))
+                if (activityRef != null) {
+                    transaction.set(
+                        activityRef,
+                        PublicSocialActivity.toCreateMap(
+                            targetId = activityTargetId,
+                            actorId = cleanUid,
+                            actorName = profile.username,
+                            type = activityType,
+                            postAuthorId = post.authorId,
+                            postId = cleanPostId,
+                            commentId = commentId,
+                            parentCommentId = cleanParentId
+                        )
+                    )
+                }
                 commentId
             }.await()
             Result.success(createdId)
@@ -1820,6 +1908,60 @@ class SocialRepository(
             handleFirestoreError(e, OperationType.GET, "$PUBLIC_PROFILES_COLLECTION/$cleanTargetId")
             Result.failure(e)
         }
+    }
+
+    suspend fun getPublicPostById(
+        postId: String,
+        expectedAuthorId: String,
+        viewerUserId: String = requireUserId()
+    ): Result<PublicPost?> {
+        val cleanPostId = requireValidPublicPostDocumentId(postId)
+        val cleanAuthorId = requireValidSocialDocumentId(expectedAuthorId, "El autor no es válido")
+        val cleanViewerId = requireValidSocialDocumentId(viewerUserId, "La cuenta no es válida")
+        return try {
+            check(requireUserId() == cleanViewerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val snapshot = db.collection(PUBLIC_POSTS_COLLECTION)
+                .document(cleanPostId)
+                .get(Source.SERVER)
+                .await()
+            check(requireUserId() == cleanViewerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            if (!snapshot.exists()) {
+                Result.success(null)
+            } else {
+                val post = snapshot.toValidPublicPost(cleanPostId)
+                Result.success(post.takeIf { it.authorId == cleanAuthorId })
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "$PUBLIC_POSTS_COLLECTION/$cleanPostId")
+            Result.failure(e)
+        }
+    }
+
+    fun observePublicPostById(
+        postId: String,
+        expectedAuthorId: String,
+        viewerUserId: String = requireUserId()
+    ): Flow<PublicPost?> {
+        val cleanPostId = requireValidPublicPostDocumentId(postId)
+        val cleanAuthorId = requireValidSocialDocumentId(expectedAuthorId, "El autor no es válido")
+        val cleanViewerId = requireValidSocialDocumentId(viewerUserId, "La cuenta no es válida")
+        check(requireUserId() == cleanViewerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+        return db.collection(PUBLIC_POSTS_COLLECTION)
+            .document(cleanPostId)
+            .snapshots(MetadataChanges.INCLUDE)
+            .filter { !it.metadata.isFromCache }
+            .mapLatest { snapshot ->
+                check(requireUserId() == cleanViewerId) {
+                    "La cuenta autenticada cambió; vuelve a intentarlo"
+                }
+                if (!snapshot.exists()) {
+                    null
+                } else {
+                    snapshot.toValidPublicPost(cleanPostId).takeIf { it.authorId == cleanAuthorId }
+                }
+            }
     }
 
     fun observeFollowing(userId: String = requireUserId()): Flow<List<FollowingEntry>> {

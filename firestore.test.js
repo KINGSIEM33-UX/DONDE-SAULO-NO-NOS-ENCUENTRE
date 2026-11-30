@@ -2407,6 +2407,59 @@ function createPublicPostCommentWithIndex(db, commentRef, payload) {
   return batch.commit();
 }
 
+function publicSocialActivityRef(db, recipientId, activityId) {
+  return db.collection("social_notifications").doc(recipientId)
+    .collection("items").doc(activityId);
+}
+
+function validPublicSocialActivityPayload({
+  targetId,
+  actorId,
+  actorName,
+  type,
+  postAuthorId,
+  postId,
+  commentId,
+  parentCommentId = "",
+  ...overrides
+}) {
+  return {
+    schemaVersion: 1,
+    targetId,
+    actorId,
+    actorName,
+    type,
+    postAuthorId,
+    postId,
+    commentId,
+    parentCommentId,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    readAt: null,
+    ...overrides,
+  };
+}
+
+function createPublicPostCommentWithActivity(db, commentRef, commentPayload, activity) {
+  const { postId, parentCommentId } = publicPostCommentLocation(commentRef);
+  const indexRef = publicPostCommentIndexRef(db, postId, parentCommentId, commentRef.id);
+  const activityId = activity.type === "COMMENT"
+    ? `public_activity_comment_${commentRef.id}`
+    : `public_activity_reply_${parentCommentId}_${commentRef.id}`;
+  const batch = db.batch();
+  batch.set(commentRef, commentPayload);
+  batch.set(indexRef, validPublicPostCommentIndexPayload(postId, parentCommentId));
+  batch.set(
+    publicSocialActivityRef(db, activity.targetId, activityId),
+    validPublicSocialActivityPayload({
+      ...activity,
+      postId,
+      commentId: commentRef.id,
+      parentCommentId,
+    })
+  );
+  return batch.commit();
+}
+
 function createPublicPostCommentInTransaction(transaction, db, commentRef, payload) {
   const { postId, parentCommentId } = publicPostCommentLocation(commentRef);
   const indexRef = publicPostCommentIndexRef(
@@ -3542,6 +3595,153 @@ test("Private public-post saves are owner-only, exact, bounded, and cleanable af
   await assertSucceeds(saveRef.delete());
   await assertFails(saveRef.set(validPrivatePublicPostSavePayload(ALICE_UID, PUBLIC_POST_ID)));
   await assertFails(tombstoneRef.get());
+});
+
+test("Public social activity is private, linked to comments, and only owners may mark it read", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  await seedPublicCommentUser(aliceDb, ALICE_UID, "Alice");
+  await seedPublicCommentUser(bobDb, BOB_UID, "Bob");
+  await seedPublicCommentUser(eveDb, EVE_UID, "Eve");
+
+  const postRef = aliceDb.collection("public_posts").doc(PUBLIC_POST_ID);
+  await assertSucceeds(postRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+  const rootId = "public_comment_" + "1".repeat(32);
+  const rootRef = bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("public_comments").doc(rootId);
+  const rootActivityId = `public_activity_comment_${rootId}`;
+  const aliceActivityRef = publicSocialActivityRef(aliceDb, ALICE_UID, rootActivityId);
+  await assertSucceeds(createPublicPostCommentWithActivity(
+    bobDb,
+    rootRef,
+    validPublicPostCommentPayload({
+      postId: PUBLIC_POST_ID,
+      authorId: BOB_UID,
+      authorName: "Bob",
+      text: "Comentario público",
+    }),
+    {
+      targetId: ALICE_UID,
+      actorId: BOB_UID,
+      actorName: "Bob",
+      type: "COMMENT",
+      postAuthorId: ALICE_UID,
+    }
+  ));
+
+  const aliceActivities = aliceDb.collection("social_notifications").doc(ALICE_UID).collection("items");
+  const alicePage = await assertSucceeds(aliceActivities.orderBy("createdAt", "desc").limit(50).get());
+  assert.equal(alicePage.size, 1);
+  assert.equal(alicePage.docs[0].id, rootActivityId);
+  assert.equal(alicePage.docs[0].get("targetId"), ALICE_UID);
+  assert.equal(alicePage.docs[0].get("actorId"), BOB_UID);
+  assert.equal(alicePage.docs[0].get("type"), "COMMENT");
+  assert.equal((await assertSucceeds(aliceActivityRef.get())).get("readAt"), null);
+  await assertFails(bobDb.collection("social_notifications").doc(ALICE_UID)
+    .collection("items").doc(rootActivityId).get());
+  await assertFails(eveDb.collection("social_notifications").doc(ALICE_UID)
+    .collection("items").get());
+  await assertFails(anonymousDb.collection("social_notifications").doc(ALICE_UID)
+    .collection("items").doc(rootActivityId).get());
+  assert.equal((await assertSucceeds(bobDb.collection("social_notifications").doc(BOB_UID)
+    .collection("items").orderBy("createdAt", "desc").limit(50).get())).size, 0);
+  await assertFails(aliceActivities.orderBy("createdAt", "desc").limit(51).get());
+
+  const selfReplyId = "public_comment_" + "5".repeat(32);
+  const selfReplyRef = bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("public_comments").doc(rootId).collection("public_replies").doc(selfReplyId);
+  await assertSucceeds(createPublicPostCommentWithIndex(
+    bobDb,
+    selfReplyRef,
+    validPublicPostCommentPayload({
+      postId: PUBLIC_POST_ID,
+      parentCommentId: rootId,
+      authorId: BOB_UID,
+      authorName: "Bob",
+      text: "Respuesta a mi propio comentario",
+    })
+  ));
+  assert.equal((await assertSucceeds(bobDb.collection("social_notifications").doc(BOB_UID)
+    .collection("items").orderBy("createdAt", "desc").limit(50).get())).size, 0);
+
+  await assertSucceeds(aliceActivityRef.update({
+    readAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  assert.ok((await assertSucceeds(aliceActivityRef.get())).get("readAt") instanceof firebase.firestore.Timestamp);
+  await assertFails(aliceActivityRef.update({ actorName: "Mallory" }));
+  await assertFails(aliceActivityRef.update({ readAt: null }));
+  await assertFails(aliceActivityRef.delete());
+  await assertFails(bobDb.collection("social_notifications").doc(ALICE_UID)
+    .collection("items").doc(rootActivityId).update({
+      readAt: firebase.firestore.FieldValue.serverTimestamp(),
+    }));
+
+  const replyId = "public_comment_" + "2".repeat(32);
+  const replyRef = eveDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("public_comments").doc(rootId).collection("public_replies").doc(replyId);
+  const replyActivityId = `public_activity_reply_${rootId}_${replyId}`;
+  await assertSucceeds(createPublicPostCommentWithActivity(
+    eveDb,
+    replyRef,
+    validPublicPostCommentPayload({
+      postId: PUBLIC_POST_ID,
+      parentCommentId: rootId,
+      authorId: EVE_UID,
+      authorName: "Eve",
+      text: "Respuesta pública",
+    }),
+    {
+      targetId: BOB_UID,
+      actorId: EVE_UID,
+      actorName: "Eve",
+      type: "REPLY",
+      postAuthorId: ALICE_UID,
+    }
+  ));
+  const bobPage = await assertSucceeds(bobDb.collection("social_notifications").doc(BOB_UID)
+    .collection("items").orderBy("createdAt", "desc").limit(50).get());
+  assert.equal(bobPage.size, 1);
+  assert.equal(bobPage.docs[0].id, replyActivityId);
+  assert.equal(bobPage.docs[0].get("postAuthorId"), ALICE_UID);
+
+  const forgedCommentId = "public_comment_" + "3".repeat(32);
+  const forgedEventId = `public_activity_comment_${forgedCommentId}`;
+  const forgedEventRef = publicSocialActivityRef(aliceDb, ALICE_UID, forgedEventId);
+  await assertFails(forgedEventRef.set(validPublicSocialActivityPayload({
+    targetId: ALICE_UID,
+    actorId: EVE_UID,
+    actorName: "Eve",
+    type: "COMMENT",
+    postAuthorId: ALICE_UID,
+    postId: PUBLIC_POST_ID,
+    commentId: forgedCommentId,
+  })));
+  const mismatchedCommentId = "public_comment_" + "4".repeat(32);
+  const mismatchedCommentRef = eveDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("public_comments").doc(mismatchedCommentId);
+  await assertFails(createPublicPostCommentWithActivity(
+    eveDb,
+    mismatchedCommentRef,
+    validPublicPostCommentPayload({
+      postId: PUBLIC_POST_ID,
+      authorId: EVE_UID,
+      authorName: "Eve",
+    }),
+    {
+      targetId: BOB_UID,
+      actorId: EVE_UID,
+      actorName: "Eve",
+      type: "COMMENT",
+      postAuthorId: ALICE_UID,
+    }
+  ));
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const missingComment = await ctx.firestore().collection("public_posts").doc(PUBLIC_POST_ID)
+      .collection("public_comments").doc(mismatchedCommentId).get();
+    assert.equal(missingComment.exists, false);
+  });
 });
 
 test("Public post comment indexes expose only metadata and protect individual bodies and author-only edits", async () => {
