@@ -161,7 +161,8 @@ class MainViewModel(
     private val repository: Repository,
     private val socialRepository: SocialRepository? = repository.firestore?.let { SocialRepository(it) },
     private val publicFeedPreferencesObserver: ((String) -> Flow<PublicFeedPreferences>)? = null,
-    private val publicAccountBlocksObserver: ((String) -> Flow<PublicAccountBlocksSnapshot>)? = null
+    private val publicAccountBlocksObserver: ((String) -> Flow<PublicAccountBlocksSnapshot>)? = null,
+    private val publicFollowingMutation: (suspend (String, Boolean, String) -> Result<Unit>)? = null
 ) : ViewModel() {
 
     private companion object {
@@ -238,6 +239,17 @@ class MainViewModel(
     private var publicProfileDetailJob: Job? = null
     private var publicProfileDetailSessionGeneration = 0L
     private val publicSocialActionJobs = mutableSetOf<Job>()
+    private val publicFollowingActionJobs = mutableSetOf<Job>()
+    private var followingObserverGeneration = 0L
+    private var followingActionSessionGeneration = 0L
+    private var nextFollowingActionGeneration = 0L
+    private data class PublicFollowingActionOwnership(
+        val uid: String,
+        val sessionGeneration: Long,
+        val actionGeneration: Long,
+        val observerGeneration: Long
+    )
+    private val publicFollowingActionOwnership = mutableMapOf<String, PublicFollowingActionOwnership>()
     private val publicPostLikeJobs = mutableMapOf<String, Job>()
     private var publicPostLikeSessionGeneration = 0L
     private val publicPostSaveJobs = mutableMapOf<String, Job>()
@@ -321,6 +333,8 @@ class MainViewModel(
             currentAuthDisplayName = user.displayName
             currentAuthPhotoUrl = user.photoUrl?.toString()
             if (!isSameActiveRealSession) {
+                followingActionSessionGeneration++
+                publicFollowingActionOwnership.clear()
                 onAuthenticatedSessionStarted(
                     uid = user.uid,
                     displayName = user.displayName,
@@ -338,6 +352,8 @@ class MainViewModel(
             currentAuthDisplayName = null
             currentAuthPhotoUrl = null
             if (wasAuthenticated) {
+                followingActionSessionGeneration++
+                publicFollowingActionOwnership.clear()
                 enterGuestDemoMode()
             } else {
                 stopCloudObservers()
@@ -840,7 +856,7 @@ class MainViewModel(
             groupOutingRsvpState.value = unavailableErr
             return
         }
-        stopCloudObservers()
+        stopCloudObservers(preserveFollowingActions = true)
 
         startPublicSocialObservers(uid)
 
@@ -1526,7 +1542,8 @@ class MainViewModel(
         )
     }
 
-    private fun stopCloudObservers() {
+    private fun stopCloudObservers(preserveFollowingActions: Boolean = false) {
+        followingObserverGeneration++
         stopPublicPostComments(clearState = true)
         clearPublicPostEditState()
         clearPublicContentReportState()
@@ -1553,6 +1570,11 @@ class MainViewModel(
         publicAccountBlocksContentGeneration++
         publicSocialActionJobs.toList().forEach { it.cancel() }
         publicSocialActionJobs.clear()
+        if (!preserveFollowingActions) {
+            publicFollowingActionJobs.toList().forEach { it.cancel() }
+            publicFollowingActionJobs.clear()
+            publicFollowingActionOwnership.clear()
+        }
         profileJob = null
         groupJob = null
         membersJob = null
@@ -1857,10 +1879,18 @@ class MainViewModel(
 
     private fun startPublicSocialObservers(uid: String) {
         val repo = socialRepository ?: return
+        val followingGeneration = ++followingObserverGeneration
         val preferencesGeneration = ++publicFeedPreferencesSessionGeneration
         val blocksGeneration = ++publicAccountBlocksSessionGeneration
         publicAccountBlocksContentGeneration++
         publicAccountBlocksLastIdsForSession = null
+        publicProfileSearchState.value = publicProfileSearchState.value.copy(
+            busyUserIds = publicProfileSearchState.value.busyUserIds +
+                publicFollowingActionOwnership
+                    .filterValues { it.uid == uid && it.sessionGeneration == followingActionSessionGeneration }
+                    .keys,
+            message = null
+        )
         publicFeedPreferencesState.value = PublicFeedPreferencesState(status = PublicFeedPreferencesStatus.LOADING)
         publicAccountBlocksState.value = PublicAccountBlocksState(status = PublicAccountBlocksStatus.LOADING)
         savedPostsState.value = savedPostsState.value.copy(items = savedPostsState.value.items.map { it.copy(post = null) })
@@ -1897,10 +1927,12 @@ class MainViewModel(
                 }
             ) { entries, preferences, blocks -> Triple(entries, preferences, blocks) }
                 .catch { error ->
+                    if (followingObserverGeneration != followingGeneration) return@catch
                     Log.w("MainViewModel", "Following/private-preferences/block observer error: ${error.message}")
                     failPublicFeedPreferencesSession(uid, preferencesGeneration, blocksGeneration)
                 }
                 .collect { (entries, preferences, blocks) ->
+                    if (followingObserverGeneration != followingGeneration) return@collect
                     if (!isCurrentPublicFeedPreferencesSession(uid, preferencesGeneration) ||
                         !isCurrentPublicAccountBlocksSession(uid, blocksGeneration)
                     ) return@collect
@@ -1949,6 +1981,45 @@ class MainViewModel(
         }
     }
 
+    private fun acquirePublicFollowingAction(targetId: String, uid: String): PublicFollowingActionOwnership? {
+        if (publicFollowingActionOwnership.containsKey(targetId)) return null
+        val ownership = PublicFollowingActionOwnership(
+            uid = uid,
+            sessionGeneration = followingActionSessionGeneration,
+            actionGeneration = ++nextFollowingActionGeneration,
+            observerGeneration = followingObserverGeneration
+        )
+        publicFollowingActionOwnership[targetId] = ownership
+        return ownership
+    }
+
+    private fun finishPublicFollowingAction(
+        targetId: String,
+        ownership: PublicFollowingActionOwnership,
+        message: String
+    ) {
+        if (publicFollowingActionOwnership[targetId] != ownership) return
+        publicFollowingActionOwnership.remove(targetId)
+        val canPublishFeedback = currentUserId.value == ownership.uid &&
+            ownership.sessionGeneration == followingActionSessionGeneration &&
+            socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicFeedPreferencesState.value.status !in setOf(
+                PublicFeedPreferencesStatus.SIGNED_OUT,
+                PublicFeedPreferencesStatus.ERROR
+            ) &&
+            publicAccountBlocksState.value.status !in setOf(
+                PublicAccountBlocksStatus.SIGNED_OUT,
+                PublicAccountBlocksStatus.ERROR
+            )
+        publicProfileSearchState.value = publicProfileSearchState.value.copy(
+            busyUserIds = publicProfileSearchState.value.busyUserIds - targetId,
+            message = if (canPublishFeedback) message else publicProfileSearchState.value.message
+        )
+        if (canPublishFeedback && publicProfileDetailState.value.targetUserId == targetId) {
+            publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = message)
+        }
+    }
+
     private fun isCurrentPublicAccountBlocksSession(uid: String, generation: Long): Boolean =
         currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
             publicAccountBlocksSessionGeneration == generation
@@ -1983,7 +2054,10 @@ class MainViewModel(
         publicAccountBlocksContentGeneration++
         publicAccountBlocksLastIdsForSession = null
         publicProfileSearchState.value = publicProfileSearchState.value.copy(
-            profiles = emptyList(), isSearching = false, message = message
+            profiles = emptyList(),
+            isSearching = false,
+            busyUserIds = publicProfileSearchState.value.busyUserIds,
+            message = message
         )
         val detailPosts = publicProfileDetailState.value.posts
         publicProfileDetailSessionGeneration++
@@ -2265,6 +2339,26 @@ class MainViewModel(
         job.start()
     }
 
+    private fun launchPublicFollowingAction(
+        uid: String,
+        onUnexpectedFailure: (Exception) -> Unit = {},
+        action: suspend () -> Unit
+    ) {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e("MainViewModel", "Unexpected public-following action failure: ${error.message}", error)
+                if (currentUserId.value == uid) onUnexpectedFailure(error)
+            } finally {
+                publicFollowingActionJobs.remove(coroutineContext[Job])
+            }
+        }
+        publicFollowingActionJobs += job
+        job.start()
+    }
     fun setPublicProfileEnabled(enabled: Boolean) {
         val uid = currentUserId.value
         val repo = socialRepository
@@ -2771,6 +2865,57 @@ class MainViewModel(
         }
     }
 
+    fun unfollowPublicAccount(entry: FollowingEntry) {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        if (uid == null || repo == null || socialSyncState.value.origin != DataOrigin.CLOUD_REAL) {
+            publicProfileSearchState.value = publicProfileSearchState.value.copy(
+                message = "Inicia sesión para gestionar tus cuentas seguidas."
+            )
+            return
+        }
+        if (publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY ||
+            publicAccountBlocksState.value.status != PublicAccountBlocksStatus.READY
+        ) {
+            publicProfileSearchState.value = publicProfileSearchState.value.copy(
+                message = "La lista privada de cuentas seguidas todavía no está disponible; inténtalo de nuevo."
+            )
+            return
+        }
+        val targetId = entry.followedId
+        if (!entry.belongsTo(uid, targetId) ||
+            followingEntries.value.none { it.belongsTo(uid, targetId) }
+        ) {
+            publicProfileSearchState.value = publicProfileSearchState.value.copy(
+                message = "Esta cuenta seguida ya no está disponible en tu lista actual."
+            )
+            return
+        }
+        val observedEntry = followingEntries.value.firstOrNull { it.belongsTo(uid, targetId) } ?: return
+        val ownership = acquirePublicFollowingAction(targetId, uid) ?: return
+        publicProfileSearchState.value = publicProfileSearchState.value.copy(
+            busyUserIds = publicProfileSearchState.value.busyUserIds + targetId,
+            message = null
+        )
+        fun finish(message: String) {
+            finishPublicFollowingAction(targetId, ownership, message)
+        }
+        launchPublicFollowingAction(uid, onUnexpectedFailure = { error ->
+            finish("No se pudo dejar de seguir esta cuenta: ${error.localizedMessage ?: "error inesperado"}")
+        }) {
+            val result = publicFollowingMutation?.invoke(targetId, false, uid)
+                ?: repo.setFollowing(targetId, false, uid)
+            result.fold(
+                onSuccess = {
+                    finish("Has dejado de seguir a @${observedEntry.followedUsername.ifBlank { "esta cuenta" }}.")
+                },
+                onFailure = { error ->
+                    finish("No se pudo dejar de seguir esta cuenta: ${error.localizedMessage ?: "error de conexión o permisos"}")
+                }
+            )
+        }
+    }
+
     fun setFollowing(profile: PublicProfile, shouldFollow: Boolean) {
         val uid = currentUserId.value
         val repo = socialRepository
@@ -2782,7 +2927,7 @@ class MainViewModel(
         }
         if (!profile.belongsTo(profile.userId) || profile.userId == uid) return
         val targetId = profile.userId
-        if (targetId in publicProfileSearchState.value.busyUserIds) return
+        val ownership = acquirePublicFollowingAction(targetId, uid) ?: return
         publicProfileSearchState.value = publicProfileSearchState.value.copy(
             busyUserIds = publicProfileSearchState.value.busyUserIds + targetId,
             message = null
@@ -2790,30 +2935,20 @@ class MainViewModel(
         if (publicProfileDetailState.value.targetUserId == targetId) {
             publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = null)
         }
-        launchPublicSocialAction(uid, onUnexpectedFailure = {
-            val message = "No se pudo actualizar el seguimiento: ${it.localizedMessage ?: "error inesperado"}"
-            publicProfileSearchState.value = publicProfileSearchState.value.copy(
-                busyUserIds = publicProfileSearchState.value.busyUserIds - targetId,
-                message = message
+        launchPublicFollowingAction(uid, onUnexpectedFailure = {
+            finishPublicFollowingAction(
+                targetId,
+                ownership,
+                "No se pudo actualizar el seguimiento: ${it.localizedMessage ?: "error inesperado"}"
             )
-            if (publicProfileDetailState.value.targetUserId == targetId) {
-                publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = message)
-            }
         }) {
-            val result = repo.setFollowing(targetId, shouldFollow, uid)
-            if (currentUserId.value == uid) {
-                val message = result.fold(
-                    onSuccess = { if (shouldFollow) "Ahora sigues a @${profile.username}." else "Has dejado de seguir a @${profile.username}." },
-                    onFailure = { "No se pudo actualizar el seguimiento: ${it.localizedMessage ?: "perfil no disponible"}" }
-                )
-                publicProfileSearchState.value = publicProfileSearchState.value.copy(
-                    busyUserIds = publicProfileSearchState.value.busyUserIds - targetId,
-                    message = message
-                )
-                if (publicProfileDetailState.value.targetUserId == targetId) {
-                    publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = message)
-                }
-            }
+            val result = publicFollowingMutation?.invoke(targetId, shouldFollow, uid)
+                ?: repo.setFollowing(targetId, shouldFollow, uid)
+            val message = result.fold(
+                onSuccess = { if (shouldFollow) "Ahora sigues a @${profile.username}." else "Has dejado de seguir a @${profile.username}." },
+                onFailure = { "No se pudo actualizar el seguimiento: ${it.localizedMessage ?: "perfil no disponible"}" }
+            )
+            finishPublicFollowingAction(targetId, ownership, message)
         }
     }
 

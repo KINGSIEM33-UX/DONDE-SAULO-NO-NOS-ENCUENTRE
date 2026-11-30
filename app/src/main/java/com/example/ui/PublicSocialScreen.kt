@@ -156,9 +156,13 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
     var mode by remember { mutableStateOf(PublicSocialMode.FOLLOWING) }
     var draft by remember(uid) { mutableStateOf("") }
     var selectedProfileUserId by remember(uid) { mutableStateOf<String?>(null) }
+    var followingManagerOpen by remember(uid) { mutableStateOf(false) }
 
     BackHandler(enabled = selectedProfileUserId != null) {
         selectedProfileUserId = null
+    }
+    BackHandler(enabled = selectedProfileUserId == null && followingManagerOpen) {
+        followingManagerOpen = false
     }
 
     LaunchedEffect(feed.publishSuccessToken) {
@@ -200,6 +204,20 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                 IconButton(onClick = viewModel::retryPublicProfileDetail, enabled = uid != null) {
                     Icon(Icons.Default.Refresh, contentDescription = "Actualizar perfil")
                 }
+            } else if (followingManagerOpen) {
+                IconButton(
+                    onClick = { followingManagerOpen = false },
+                    modifier = Modifier.testTag("public_following_manager_back")
+                ) {
+                    Icon(Icons.Default.ArrowBack, contentDescription = "Volver a Siguiendo")
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("Cuentas que sigues", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text("Lista privada de tu cuenta", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                IconButton(onClick = viewModel::retryPublicSocial, enabled = uid != null) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Actualizar cuentas seguidas")
+                }
             } else {
                 Icon(Icons.Default.DynamicFeed, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Column(Modifier.weight(1f)) {
@@ -218,7 +236,7 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
             }
         }
 
-        if (selectedProfileUserId == null) {
+        if (selectedProfileUserId == null && !followingManagerOpen) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -329,6 +347,17 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                     }
                 }
             }
+        } else if (followingManagerOpen) {
+            FollowingAccountsManager(
+                following = following,
+                searchMessage = search.message,
+                searchBusyUserIds = search.busyUserIds,
+                feedPreferences = feedPreferences,
+                accountBlocks = accountBlocks,
+                onOpenProfile = { selectedProfileUserId = it },
+                onUnfollow = viewModel::unfollowPublicAccount,
+                onRetry = viewModel::retryPublicSocial
+            )
         } else if (mode == PublicSocialMode.SAVED) {
             SavedPostsList(
                 state = savedPosts,
@@ -367,6 +396,24 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                 onOpenProfile = { selectedProfileUserId = it }
             )
         } else {
+            if (mode == PublicSocialMode.FOLLOWING) {
+                val followingSafetyReady = feedPreferences.status == PublicFeedPreferencesStatus.READY &&
+                    accountBlocks.status == PublicAccountBlocksStatus.READY
+                val followingManagerLabel = when {
+                    followingSafetyReady -> "Gestionar cuentas seguidas (${following.count { it.followedId !in accountBlocks.blockedUserIds }})"
+                    feedPreferences.status == PublicFeedPreferencesStatus.LOADING ||
+                        accountBlocks.status == PublicAccountBlocksStatus.LOADING -> "Gestionar cuentas seguidas (cargando…)"
+                    feedPreferences.status == PublicFeedPreferencesStatus.ERROR ||
+                        accountBlocks.status == PublicAccountBlocksStatus.ERROR -> "Gestionar cuentas seguidas (revisar)"
+                    else -> "Gestionar cuentas seguidas"
+                }
+                OutlinedButton(
+                    onClick = { followingManagerOpen = true },
+                    modifier = Modifier.fillMaxWidth().testTag("public_following_manage")
+                ) {
+                    Text(followingManagerLabel)
+                }
+            }
             if (ownProfile == null) {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
                     Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -586,6 +633,106 @@ internal fun PublicProfileCard(
                 if (isBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 else Text(if (isFollowing) "Siguiendo" else "Seguir")
             }
+        }
+    }
+}
+
+@Composable
+internal fun ColumnScope.FollowingAccountsManager(
+    following: List<FollowingEntry>,
+    searchMessage: String?,
+    searchBusyUserIds: Set<String>,
+    feedPreferences: PublicFeedPreferencesState,
+    accountBlocks: PublicAccountBlocksState,
+    onOpenProfile: (String) -> Unit,
+    onUnfollow: (FollowingEntry) -> Unit,
+    onRetry: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().weight(1f),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            "Esta lista es privada y solo muestra las cuentas que sigues tú. Los nombres son una captura guardada al seguirlas y pueden estar desactualizados.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag("public_following_private_scope")
+        )
+        searchMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("public_following_feedback")) }
+
+        val safetyReady = feedPreferences.status == PublicFeedPreferencesStatus.READY &&
+            accountBlocks.status == PublicAccountBlocksStatus.READY
+        val hasError = feedPreferences.status == PublicFeedPreferencesStatus.ERROR ||
+            accountBlocks.status == PublicAccountBlocksStatus.ERROR
+        val isLoading = feedPreferences.status == PublicFeedPreferencesStatus.LOADING ||
+            accountBlocks.status == PublicAccountBlocksStatus.LOADING
+
+        when {
+            isLoading -> CircularProgressIndicator(
+                Modifier.align(Alignment.CenterHorizontally).testTag("public_following_loading")
+            )
+            hasError -> {
+                Text(
+                    feedPreferences.message ?: accountBlocks.message ?: "No se pudo cargar tu lista privada de cuentas seguidas.",
+                    modifier = Modifier.testTag("public_following_error")
+                )
+                TextButton(onClick = onRetry, modifier = Modifier.testTag("public_following_retry")) {
+                    Text("Reintentar")
+                }
+            }
+            safetyReady -> {
+                val visibleEntries = following.filter { it.followedId !in accountBlocks.blockedUserIds }
+                if (visibleEntries.isEmpty()) {
+                    Text("No sigues ninguna cuenta disponible en esta lista.", modifier = Modifier.testTag("public_following_empty"))
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(visibleEntries, key = { it.followedId }) { entry ->
+                            val name = entry.followedUsername.trim().ifBlank { "Cuenta sin nombre" }
+                            val isBusy = entry.followedId in searchBusyUserIds
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                modifier = Modifier.testTag("public_following_account_${entry.followedId}")
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        // Do not load the cached avatar URL: it is only a stale follow-time snapshot.
+                                        PublicAvatar(name, "", modifier = Modifier.size(40.dp))
+                                        Column(
+                                            Modifier.weight(1f).clickable { onOpenProfile(entry.followedId) },
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text("@$name", fontWeight = FontWeight.SemiBold)
+                                            Text("Nombre guardado al seguir · puede estar desactualizado", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = { onUnfollow(entry) },
+                                        enabled = !isBusy,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("public_following_unfollow_${entry.followedId}")
+                                            .semantics { contentDescription = "Dejar de seguir a @$name" }
+                                    ) {
+                                        if (isBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        else Text("Dejar de seguir")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            else -> Text("Inicia sesión para gestionar esta lista privada.", modifier = Modifier.testTag("public_following_signed_out"))
         }
     }
 }
