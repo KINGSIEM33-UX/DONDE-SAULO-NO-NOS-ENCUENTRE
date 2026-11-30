@@ -853,6 +853,202 @@ service cloud.firestore {
               hasPublicAccountBlock(secondUserId, firstUserId));
     }
 
+    // Direct-message IDs have their own bound: "dm_" + two 128-character UIDs + "~" = 260.
+    // They are deliberately not passed through isValidId(), whose 128-character limit is for
+    // ordinary document IDs. The separator is excluded from valid UIDs.
+    function isValidDirectMessageConversationId(conversationId, firstUserId, secondUserId) {
+      return conversationId is string && conversationId.size() >= 6 && conversationId.size() <= 260 &&
+             isValidId(firstUserId) && isValidId(secondUserId) && firstUserId != secondUserId &&
+             firstUserId < secondUserId &&
+             conversationId == 'dm_' + firstUserId + '~' + secondUserId;
+    }
+
+    // A missing-path check reveals no stored data. Restrict it to a DM-shaped ID
+    // containing the authenticated user's own valid UID; existing documents still
+    // require the full participant, schema, and live-block checks below.
+    function isDirectMessageConversationIdForUser(conversationId, userId) {
+      return isValidId(userId) && conversationId is string &&
+             conversationId.size() >= 6 && conversationId.size() <= 260 &&
+             conversationId != 'dm_' + userId + '~' + userId &&
+             (conversationId.matches('^dm_' + userId + '~[a-zA-Z0-9_\\-]{1,128}$') ||
+              conversationId.matches('^dm_[a-zA-Z0-9_\\-]{1,128}~' + userId + '$'));
+    }
+
+    function isValidDirectMessageId(messageId) {
+      return messageId is string && messageId.matches('^[a-zA-Z0-9_\\-]{20}$');
+    }
+
+    function isValidDirectMessageConversation(data, conversationId) {
+      return data.keys().hasAll([
+               'schemaVersion', 'participantIds', 'participantNames', 'lastMessageId',
+               'lastMessageText', 'lastMessageSenderId', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'schemaVersion', 'participantIds', 'participantNames', 'lastMessageId',
+               'lastMessageText', 'lastMessageSenderId', 'createdAt', 'updatedAt'
+             ]) &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             data.participantIds is list && data.participantIds.size() == 2 &&
+             data.participantIds[0] is string && data.participantIds[1] is string &&
+             isValidDirectMessageConversationId(
+               conversationId, data.participantIds[0], data.participantIds[1]
+             ) &&
+             data.participantNames is map && data.participantNames.keys().size() == 2 &&
+             data.participantNames.keys().hasAll(data.participantIds) &&
+             data.participantNames[data.participantIds[0]] is string &&
+             data.participantNames[data.participantIds[0]].matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             data.participantNames[data.participantIds[1]] is string &&
+             data.participantNames[data.participantIds[1]].matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             data.lastMessageId is string && data.lastMessageText is string &&
+             data.lastMessageText.size() <= 2000 && data.lastMessageSenderId is string &&
+             ((data.lastMessageId == '' && data.lastMessageText == '' && data.lastMessageSenderId == '') ||
+              (isValidDirectMessageId(data.lastMessageId) &&
+               data.lastMessageText.matches('^[\\s\\S]*[^\\s][\\s\\S]*$') &&
+               data.lastMessageSenderId in data.participantIds)) &&
+             data.createdAt is timestamp && data.updatedAt is timestamp;
+    }
+
+    function isDirectMessagePublicProfileSnapshot(profile, userId) {
+      return profile.keys().hasOnly([
+               'schemaVersion', 'userId', 'username', 'usernameLower', 'bio', 'avatarUrl',
+               'discoverable', 'createdAt', 'updatedAt'
+             ]) && profile.keys().size() == 9 &&
+             profile.schemaVersion is int && profile.schemaVersion == 1 &&
+             profile.userId == userId &&
+             profile.username is string && profile.username.matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             profile.usernameLower is string && profile.usernameLower == profile.username.lower() &&
+             profile.discoverable == true &&
+             profile.createdAt is timestamp && profile.createdAt <= request.time &&
+             profile.updatedAt is timestamp && profile.updatedAt <= request.time;
+    }
+
+    function isDirectMessageFollowSnapshot(edge, followerId, followedId) {
+      return edge.keys().hasOnly([
+               'followerId', 'followedId', 'followedUsername', 'followedAvatarUrl', 'createdAt'
+             ]) && edge.keys().size() == 5 &&
+             edge.followerId == followerId && edge.followedId == followedId &&
+             edge.followedUsername is string && edge.followedUsername.size() >= 1 &&
+             edge.followedUsername.size() <= 60 &&
+             edge.followedAvatarUrl is string && edge.followedAvatarUrl.size() <= 500 &&
+             edge.createdAt is timestamp && edge.createdAt <= request.time;
+    }
+
+    function isDirectMessageInboxEntry(data, ownerId, peerId, conversationId, parentData) {
+      let firstUserId = ownerId < peerId ? ownerId : peerId;
+      let secondUserId = ownerId < peerId ? peerId : ownerId;
+      return data.keys().hasOnly(['conversationId', 'ownerId', 'peerId', 'updatedAt']) &&
+             data.keys().size() == 4 &&
+             data.conversationId == conversationId && data.ownerId == ownerId &&
+             data.peerId == peerId && isValidId(ownerId) && isValidId(peerId) && ownerId != peerId &&
+             isValidDirectMessageConversationId(conversationId, firstUserId, secondUserId) &&
+             parentData.participantIds is list && parentData.participantIds.size() == 2 &&
+             ownerId in parentData.participantIds && peerId in parentData.participantIds &&
+             data.updatedAt is timestamp && data.updatedAt == parentData.updatedAt;
+    }
+
+    function isValidNewDirectMessageConversation(data, conversationId) {
+      return data.keys().hasOnly([
+               'schemaVersion', 'participantIds', 'participantNames', 'lastMessageId',
+               'lastMessageText', 'lastMessageSenderId', 'createdAt', 'updatedAt'
+             ]) && data.keys().size() == 8 &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             data.participantIds is list && data.participantIds.size() == 2 &&
+             data.participantIds[0] is string && data.participantIds[1] is string &&
+             isValidDirectMessageConversationId(
+               conversationId, data.participantIds[0], data.participantIds[1]
+             ) &&
+             data.participantNames is map && data.participantNames.keys().size() == 2 &&
+             data.participantNames.keys().hasAll(data.participantIds) &&
+             data.participantNames[data.participantIds[0]] is string &&
+             data.participantNames[data.participantIds[0]].matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             data.participantNames[data.participantIds[1]] is string &&
+             data.participantNames[data.participantIds[1]].matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             data.lastMessageId == '' && data.lastMessageText == '' && data.lastMessageSenderId == '' &&
+             data.createdAt == request.time && data.updatedAt == request.time;
+    }
+
+    function hasDirectMessagePublicProfileSnapshots(data) {
+      let firstUserId = data.participantIds[0];
+      let secondUserId = data.participantIds[1];
+      let firstProfilePath = /databases/$(database)/documents/public_profiles/$(firstUserId);
+      let secondProfilePath = /databases/$(database)/documents/public_profiles/$(secondUserId);
+      return exists(firstProfilePath) && exists(secondProfilePath) &&
+             isDirectMessagePublicProfileSnapshot(get(firstProfilePath).data, firstUserId) &&
+             isDirectMessagePublicProfileSnapshot(get(secondProfilePath).data, secondUserId) &&
+             data.participantNames[firstUserId] == get(firstProfilePath).data.username &&
+             data.participantNames[secondUserId] == get(secondProfilePath).data.username;
+    }
+
+    function hasMutualDirectMessageFollows(data) {
+      let firstUserId = data.participantIds[0];
+      let secondUserId = data.participantIds[1];
+      let firstFollowPath = /databases/$(database)/documents/social_graph/$(firstUserId)/following/$(secondUserId);
+      let secondFollowPath = /databases/$(database)/documents/social_graph/$(secondUserId)/following/$(firstUserId);
+      return exists(firstFollowPath) && exists(secondFollowPath) &&
+             isDirectMessageFollowSnapshot(get(firstFollowPath).data, firstUserId, secondUserId) &&
+             isDirectMessageFollowSnapshot(get(secondFollowPath).data, secondUserId, firstUserId);
+    }
+
+    function hasNoDirectMessageBlock(data) {
+      return !isPublicBlockBetween(data.participantIds[0], data.participantIds[1]);
+    }
+
+    function hasNoDirectMessageBlockBeforeOrAfter(data) {
+      let firstToSecond = /databases/$(database)/documents/social_graph/$(data.participantIds[0])/blocked/$(data.participantIds[1]);
+      let secondToFirst = /databases/$(database)/documents/social_graph/$(data.participantIds[1])/blocked/$(data.participantIds[0]);
+      return !exists(firstToSecond) && !exists(secondToFirst) &&
+             !existsAfter(firstToSecond) && !existsAfter(secondToFirst);
+    }
+
+    function canReadDirectMessageConversation(data, conversationId) {
+      return isValidDirectMessageConversation(data, conversationId) &&
+             isSignedIn() && request.auth.uid in data.participantIds &&
+             hasNoDirectMessageBlock(data);
+    }
+
+    function canReadDirectMessageHistoryById(conversationId) {
+      let conversationPath = /databases/$(database)/documents/direct_conversations/$(conversationId);
+      let parentData = get(conversationPath).data;
+      return isSignedIn() && exists(conversationPath) &&
+             parentData.schemaVersion == 1 && parentData.participantIds is list &&
+             parentData.participantIds.size() == 2 && parentData.participantIds[0] is string &&
+             parentData.participantIds[1] is string &&
+             isValidDirectMessageConversationId(
+               conversationId, parentData.participantIds[0], parentData.participantIds[1]
+             ) && request.auth.uid in parentData.participantIds &&
+             !isPublicBlockBetween(parentData.participantIds[0], parentData.participantIds[1]);
+    }
+
+    function isValidDirectMessage(data, messageId) {
+      return data.keys().hasAll(['senderId', 'text', 'createdAt']) &&
+             data.keys().hasOnly(['senderId', 'text', 'createdAt']) &&
+             isValidDirectMessageId(messageId) && isValidId(data.senderId) &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 2000 &&
+             data.text.matches('^[\\s\\S]*[^\\s][\\s\\S]*$') &&
+             data.createdAt is timestamp;
+    }
+
+    function isLinkedDirectMessageSend(conversationId) {
+      let messageId = incoming().lastMessageId;
+      let messagePath = /databases/$(database)/documents/direct_conversations/$(conversationId)/messages/$(messageId);
+      return isValidDirectMessageId(messageId) && !exists(messagePath) && existsAfter(messagePath) &&
+             getAfter(messagePath).data.senderId == request.auth.uid &&
+             getAfter(messagePath).data.text == incoming().lastMessageText &&
+             getAfter(messagePath).data.createdAt == request.time &&
+             incoming().lastMessageSenderId == request.auth.uid &&
+             incoming().updatedAt == getAfter(messagePath).data.createdAt;
+    }
+
+    function isDirectMessageCreateLinkedToConversation(conversationId, messageId) {
+      let conversationPath = /databases/$(database)/documents/direct_conversations/$(conversationId);
+      return existsAfter(conversationPath) &&
+             getAfter(conversationPath).data.lastMessageId == messageId &&
+             getAfter(conversationPath).data.lastMessageText == incoming().text &&
+             getAfter(conversationPath).data.lastMessageSenderId == request.auth.uid &&
+             getAfter(conversationPath).data.updatedAt == incoming().createdAt &&
+             getAfter(conversationPath).data.updatedAt == request.time;
+    }
+
     function isActivePublicAccountBlockBeforeOrAfter(blockerId, blockedUserId) {
       let blockPath = /databases/$(database)/documents/social_graph/$(blockerId)/blocked/$(blockedUserId);
       return hasPublicAccountBlock(blockerId, blockedUserId) ||
@@ -1249,6 +1445,109 @@ service cloud.firestore {
                        ]);
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // Private one-to-one conversations are a separate authorization domain from group chat.
+    // New threads require two active public profiles, exact reciprocal follow edges, and no
+    // block either before or after the atomic create. Established threads survive unfollow or
+    // profile retirement but are hidden from both sides for as long as either block exists.
+    match /direct_conversations/{conversationId} {
+      allow get: if isSignedIn() &&
+                    (resource == null
+                      ? isDirectMessageConversationIdForUser(conversationId, request.auth.uid)
+                      : canReadDirectMessageConversation(resource.data, conversationId));
+      // The inbox is read through minimal per-user index entries below. A flat query
+      // cannot safely prove live block checks for every candidate parent document.
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                       isValidNewDirectMessageConversation(incoming(), conversationId) &&
+                       request.auth.uid in incoming().participantIds &&
+                       !exists(/databases/$(database)/documents/direct_conversations/$(conversationId)) &&
+                       existsAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)) &&
+                       hasDirectMessagePublicProfileSnapshots(incoming()) &&
+                       hasMutualDirectMessageFollows(incoming()) &&
+                       hasNoDirectMessageBlockBeforeOrAfter(incoming());
+      allow update: if isSignedIn() &&
+                       canReadDirectMessageConversation(existing(), conversationId) &&
+                       isValidDirectMessageConversation(incoming(), conversationId) &&
+                       incoming().participantIds == existing().participantIds &&
+                       incoming().participantNames == existing().participantNames &&
+                       incoming().schemaVersion == existing().schemaVersion &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time &&
+                       incoming().lastMessageId != existing().lastMessageId &&
+                       request.auth.uid in existing().participantIds &&
+                       incoming().lastMessageSenderId == request.auth.uid &&
+                       hasNoDirectMessageBlockBeforeOrAfter(existing()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'lastMessageId', 'lastMessageText', 'lastMessageSenderId', 'updatedAt'
+                       ]) &&
+                       isLinkedDirectMessageSend(conversationId);
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && canReadDirectMessageHistoryById(conversationId) &&
+                      (resource == null ||
+                       (isValidDirectMessage(resource.data, messageId) &&
+                        resource.data.senderId in get(
+                          /databases/$(database)/documents/direct_conversations/$(conversationId)
+                        ).data.participantIds));
+        allow list: if isSignedIn() && request.query.limit <= 50 && request.query.limit > 0 &&
+                       canReadDirectMessageHistoryById(conversationId);
+        allow create: if isSignedIn() && isValidDirectMessage(incoming(), messageId) &&
+                         incoming().senderId == request.auth.uid &&
+                         incoming().createdAt == request.time &&
+                         exists(/databases/$(database)/documents/direct_conversations/$(conversationId)) &&
+                         canReadDirectMessageConversation(
+                           get(/databases/$(database)/documents/direct_conversations/$(conversationId)).data,
+                           conversationId
+                         ) &&
+                         !exists(/databases/$(database)/documents/direct_conversations/$(conversationId)/messages/$(messageId)) &&
+                         existsAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)/messages/$(messageId)) &&
+                         isDirectMessageCreateLinkedToConversation(conversationId, messageId);
+        allow update, delete: if false;
+      }
+    }
+
+    // Inbox rows reveal only the conversation ID, owner, peer UID, and activity time.
+    // Reading an indexed row never grants access to the parent or its messages; those
+    // remain protected by the live symmetric block check on the conversation itself.
+    match /social_graph/{ownerId}/direct_message_inbox/{conversationId} {
+      allow get: if isSignedIn() && isValidId(ownerId) && request.auth.uid == ownerId &&
+                    ((!exists(/databases/$(database)/documents/social_graph/$(ownerId)/direct_message_inbox/$(conversationId)) &&
+                      isDirectMessageConversationIdForUser(conversationId, ownerId)) ||
+                     (exists(/databases/$(database)/documents/social_graph/$(ownerId)/direct_message_inbox/$(conversationId)) &&
+                      isDirectMessageInboxEntry(
+                        resource.data, ownerId, resource.data.peerId, conversationId,
+                        get(/databases/$(database)/documents/direct_conversations/$(conversationId)).data
+                      )));
+      allow list: if isSignedIn() && isValidId(ownerId) && request.auth.uid == ownerId &&
+                     request.query.limit is int && request.query.limit > 0 &&
+                     request.query.limit <= 50;
+      allow create: if isSignedIn() && isValidId(ownerId) &&
+                       existsAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)) &&
+                       request.auth.uid in getAfter(
+                         /databases/$(database)/documents/direct_conversations/$(conversationId)
+                       ).data.participantIds &&
+                       isDirectMessageInboxEntry(
+                         incoming(), ownerId, incoming().peerId, conversationId,
+                         getAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)).data
+                       );
+      allow update: if isSignedIn() && isValidId(ownerId) &&
+                       exists(/databases/$(database)/documents/direct_conversations/$(conversationId)) &&
+                       existsAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)) &&
+                       request.auth.uid in get(
+                         /databases/$(database)/documents/direct_conversations/$(conversationId)
+                       ).data.participantIds &&
+                       isDirectMessageInboxEntry(
+                         incoming(), ownerId, existing().peerId, conversationId,
+                         getAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)).data
+                       ) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']) &&
+                       incoming().updatedAt == getAfter(
+                         /databases/$(database)/documents/direct_conversations/$(conversationId)
+                       ).data.updatedAt;
+      allow delete: if false;
     }
 
     match /public_profiles/{userId} {

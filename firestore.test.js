@@ -4032,3 +4032,370 @@ test("Public content reports are private, create-only, deduplicated per account 
     .collection("replies").doc(liveReplyUnderDeletedRootId)
     .set(validPublicContentReportPayload(ALICE_UID, "OTHER")));
 });
+
+
+function directConversationIdFor(firstUserId, secondUserId) {
+  const [first, second] = [firstUserId, secondUserId].sort();
+  return `dm_${first}~${second}`;
+}
+
+function validDirectConversationPayload(
+  firstUserId = ALICE_UID,
+  secondUserId = BOB_UID,
+  firstUsername = "Alice",
+  secondUsername = "Bob",
+  overrides = {}
+) {
+  const participants = [firstUserId, secondUserId].sort();
+  const names = {
+    [firstUserId]: firstUsername,
+    [secondUserId]: secondUsername,
+  };
+  return {
+    schemaVersion: 1,
+    participantIds: participants,
+    participantNames: names,
+    lastMessageId: "",
+    lastMessageText: "",
+    lastMessageSenderId: "",
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function validDirectMessagePayload(senderId, text, overrides = {}) {
+  return {
+    senderId,
+    text,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
+function directMessageInboxEntryPayload(ownerId, peerId, conversationId, updatedAt = firebase.firestore.FieldValue.serverTimestamp()) {
+  return { conversationId, ownerId, peerId, updatedAt };
+}
+
+function createDirectConversationWithInbox(db, conversationRef, payload) {
+  const [firstUserId, secondUserId] = payload.participantIds;
+  const batch = db.batch();
+  batch.set(conversationRef, payload);
+  batch.set(
+    db.collection("social_graph").doc(firstUserId).collection("direct_message_inbox").doc(conversationRef.id),
+    directMessageInboxEntryPayload(firstUserId, secondUserId, conversationRef.id),
+  );
+  batch.set(
+    db.collection("social_graph").doc(secondUserId).collection("direct_message_inbox").doc(conversationRef.id),
+    directMessageInboxEntryPayload(secondUserId, firstUserId, conversationRef.id),
+  );
+  return batch.commit();
+}
+
+async function seedMutualDirectMessagePair(
+  firstDb,
+  secondDb,
+  firstUserId = ALICE_UID,
+  secondUserId = BOB_UID,
+  firstUsername = "Alice",
+  secondUsername = "Bob"
+) {
+  await seedPublicCommentUser(firstDb, firstUserId, firstUsername);
+  await seedPublicCommentUser(secondDb, secondUserId, secondUsername);
+  await assertSucceeds(firstDb.collection("social_graph").doc(firstUserId)
+    .collection("following").doc(secondUserId).set({
+      followerId: firstUserId,
+      followedId: secondUserId,
+      followedUsername: secondUsername,
+      followedAvatarUrl: "",
+      createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    }));
+  await assertSucceeds(secondDb.collection("social_graph").doc(secondUserId)
+    .collection("following").doc(firstUserId).set({
+      followerId: secondUserId,
+      followedId: firstUserId,
+      followedUsername: firstUsername,
+      followedAvatarUrl: "",
+      createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    }));
+}
+
+test("Direct-message first-open transaction may check missing conversation and private inbox paths", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  await seedMutualDirectMessagePair(aliceDb, bobDb);
+
+  const conversationId = directConversationIdFor(ALICE_UID, BOB_UID);
+  const conversationRef = aliceDb.collection("direct_conversations").doc(conversationId);
+  const aliceInboxRef = aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("direct_message_inbox").doc(conversationId);
+  const bobInboxRef = aliceDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId);
+  const bobOwnInboxRef = bobDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId);
+
+  const snapshot = await assertSucceeds(aliceDb.runTransaction(async (transaction) => {
+    const conversation = await transaction.get(conversationRef);
+    const aliceInbox = await transaction.get(aliceInboxRef);
+    return { conversationExists: conversation.exists, aliceInboxExists: aliceInbox.exists };
+  }));
+  assert.deepEqual(snapshot, {
+    conversationExists: false,
+    aliceInboxExists: false,
+  });
+  const bobInbox = await assertSucceeds(bobDb.runTransaction(async (transaction) => {
+    return transaction.get(bobOwnInboxRef);
+  }));
+  assert.equal(bobInbox.exists, false);
+  await assertFails(aliceDb.runTransaction(async (transaction) => {
+    return transaction.get(bobInboxRef);
+  }));
+  await assertFails(bobInboxRef.get());
+  await assertFails(eveDb.collection("direct_conversations").doc(conversationId).get());
+});
+
+function batchDirectMessage(db, conversationRef, messageId, message, parentFields = {}) {
+  const messageRef = conversationRef.collection("messages").doc(messageId);
+  const [firstUserId, secondUserId] = conversationRef.id.slice(3).split("~");
+  const batch = db.batch();
+  batch.set(messageRef, message);
+  batch.update(conversationRef, {
+    lastMessageId: messageId,
+    lastMessageText: message.text,
+    lastMessageSenderId: message.senderId,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...parentFields,
+  });
+  batch.update(
+    db.collection("social_graph").doc(firstUserId).collection("direct_message_inbox").doc(conversationRef.id),
+    { updatedAt: firebase.firestore.FieldValue.serverTimestamp() },
+  );
+  batch.update(
+    db.collection("social_graph").doc(secondUserId).collection("direct_message_inbox").doc(conversationRef.id),
+    { updatedAt: firebase.firestore.FieldValue.serverTimestamp() },
+  );
+  return batch.commit();
+}
+
+test("Direct conversations require canonical reciprocal follows, exact snapshots, and symmetric live blocks", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  await seedPublicCommentUser(aliceDb, ALICE_UID, "Alice");
+  await seedPublicCommentUser(bobDb, BOB_UID, "Bob");
+  const aliceFollowing = aliceDb.collection("social_graph").doc(ALICE_UID).collection("following");
+  const bobFollowing = bobDb.collection("social_graph").doc(BOB_UID).collection("following");
+  await assertSucceeds(aliceFollowing.doc(BOB_UID).set({
+    followerId: ALICE_UID,
+    followedId: BOB_UID,
+    followedUsername: "Bob",
+    followedAvatarUrl: "",
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+
+  const conversationId = directConversationIdFor(ALICE_UID, BOB_UID);
+  const aliceConversation = aliceDb.collection("direct_conversations").doc(conversationId);
+  const bobConversation = bobDb.collection("direct_conversations").doc(conversationId);
+  await assertFails(aliceConversation.set(validDirectConversationPayload()));
+  await assertFails(aliceDb.collection("direct_conversations").doc("dm_bob_456~alice_123")
+    .set(validDirectConversationPayload()));
+  await assertFails(aliceConversation.set(validDirectConversationPayload(
+    ALICE_UID, BOB_UID, "Alice", "Mallory"
+  )));
+
+  await assertSucceeds(bobFollowing.doc(ALICE_UID).set({
+    followerId: BOB_UID,
+    followedId: ALICE_UID,
+    followedUsername: "Alice",
+    followedAvatarUrl: "",
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  const aliceBlock = aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("blocked").doc(BOB_UID);
+  await assertSucceeds(aliceBlock.set(validPublicAccountBlockPayload(ALICE_UID, BOB_UID, "Bob")));
+  await assertFails(aliceConversation.set(validDirectConversationPayload()));
+  await assertSucceeds(aliceBlock.delete());
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("social_graph").doc(BOB_UID)
+      .collection("following").doc(ALICE_UID).set({
+        followerId: BOB_UID,
+        followedId: ALICE_UID,
+        followedUsername: "Alice",
+        followedAvatarUrl: "",
+        createdAt: new Date(),
+        injectedPrivateField: true,
+      });
+  });
+  await assertFails(aliceConversation.set(validDirectConversationPayload()));
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("social_graph").doc(BOB_UID)
+      .collection("following").doc(ALICE_UID).set({
+        followerId: BOB_UID,
+        followedId: ALICE_UID,
+        followedUsername: "Alice",
+        followedAvatarUrl: "",
+        createdAt: new Date(),
+      });
+  });
+
+  await assertFails(aliceDb.collection("direct_conversations").doc(conversationId).set({
+    ...validDirectConversationPayload(),
+    participantIds: [ALICE_UID, BOB_UID],
+    extraPrivateField: "must not be stored",
+  }));
+  await assertSucceeds(createDirectConversationWithInbox(
+    aliceDb, aliceConversation, validDirectConversationPayload()
+  ));
+  await assertSucceeds(aliceConversation.get());
+  await assertSucceeds(bobConversation.get());
+  await assertFails(eveDb.collection("direct_conversations").doc(conversationId).get());
+  await assertFails(anonymousDb.collection("direct_conversations").doc(conversationId).get());
+
+  const safeInbox = aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("direct_message_inbox").orderBy("updatedAt", "desc").limit(50);
+  assert.equal((await assertSucceeds(safeInbox.get())).size, 1);
+  await assertSucceeds(aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("direct_message_inbox").doc(conversationId).get());
+  await assertFails(aliceDb.collection("direct_conversations").get());
+  await assertFails(aliceDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").orderBy("updatedAt", "desc").limit(50).get());
+  await assertFails(aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("direct_message_inbox").limit(51).get());
+
+  await assertSucceeds(aliceBlock.set(validPublicAccountBlockPayload(ALICE_UID, BOB_UID, "Bob")));
+  const stillMinimalIndex = (await assertSucceeds(safeInbox.get())).docs[0].data();
+  assert.deepEqual(Object.keys(stillMinimalIndex).sort(), ["conversationId", "ownerId", "peerId", "updatedAt"]);
+  await assertFails(aliceConversation.get());
+  await assertFails(bobConversation.get());
+  await assertSucceeds(aliceBlock.delete());
+  const bobBlock = bobDb.collection("social_graph").doc(BOB_UID)
+    .collection("blocked").doc(ALICE_UID);
+  await assertSucceeds(bobBlock.set(validPublicAccountBlockPayload(BOB_UID, ALICE_UID, "Alice")));
+  await assertFails(aliceConversation.get());
+  await assertFails(bobConversation.get());
+  await assertSucceeds(bobBlock.delete());
+  await assertFails(bobDb.collection("social_graph").doc(ALICE_UID)
+    .collection("following").doc(BOB_UID).delete());
+  await assertSucceeds(aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("following").doc(BOB_UID).delete());
+  await assertSucceeds(aliceConversation.get());
+  await assertSucceeds(bobConversation.get());
+
+  const bobProfile = bobDb.collection("public_profiles").doc(BOB_UID);
+  const bobHandle = bobDb.collection("public_profile_handles").doc("bob");
+  const retireBatch = bobDb.batch();
+  retireBatch.delete(bobProfile);
+  retireBatch.delete(bobHandle);
+  await assertSucceeds(retireBatch.commit());
+  await assertSucceeds(aliceConversation.get());
+  await assertFails(aliceDb.collection("direct_conversations").doc("dm_alice_123~carol_789")
+    .set(validDirectConversationPayload(ALICE_UID, CAROL_UID, "Alice", "Carol")));
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("social_graph").doc(BOB_UID)
+      .collection("direct_message_inbox").doc(conversationId).delete();
+  });
+  const bobOwnInboxRef = bobDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId);
+  const missingBobInbox = await assertSucceeds(bobDb.runTransaction(async (transaction) => {
+    return transaction.get(bobOwnInboxRef);
+  }));
+  assert.equal(missingBobInbox.exists, false);
+});
+
+test("Direct-message Rules link immutable child creation to bounded parent updates with exact text", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  await seedMutualDirectMessagePair(aliceDb, bobDb);
+  const conversationId = directConversationIdFor(ALICE_UID, BOB_UID);
+  const aliceConversation = aliceDb.collection("direct_conversations").doc(conversationId);
+  const bobConversation = bobDb.collection("direct_conversations").doc(conversationId);
+  await assertSucceeds(createDirectConversationWithInbox(
+    aliceDb, aliceConversation, validDirectConversationPayload()
+  ));
+
+  const messageId = "m".repeat(20);
+  const messageRef = aliceConversation.collection("messages").doc(messageId);
+  const initialMessage = validDirectMessagePayload(ALICE_UID, "hello 😀");
+  await assertFails(messageRef.set(initialMessage));
+  await assertFails(aliceConversation.update({
+    lastMessageId: messageId,
+    lastMessageText: "forged preview",
+    lastMessageSenderId: ALICE_UID,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, messageId, initialMessage, {
+    lastMessageText: "forged preview",
+  }));
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, messageId,
+    validDirectMessagePayload(ALICE_UID, "   ")));
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, messageId,
+    validDirectMessagePayload(ALICE_UID, "x".repeat(2_001))));
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, messageId,
+    validDirectMessagePayload(BOB_UID, "spoofed sender")));
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, messageId,
+    validDirectMessagePayload(ALICE_UID, "extra field", { private: "not allowed" })));
+
+  await assertSucceeds(batchDirectMessage(aliceDb, aliceConversation, messageId, initialMessage));
+  const storedConversation = await assertSucceeds(aliceConversation.get());
+  assert.equal(storedConversation.data().lastMessageText, "hello 😀");
+  assert.equal(storedConversation.data().lastMessageId, messageId);
+  const storedMessage = await assertSucceeds(messageRef.get());
+  assert.equal(storedMessage.data().senderId, ALICE_UID);
+  assert.equal(storedMessage.data().text, storedConversation.data().lastMessageText);
+  await assertSucceeds(bobConversation.collection("messages").doc(messageId).get());
+  await assertSucceeds(aliceConversation.collection("messages").orderBy("createdAt", "desc").limit(50).get());
+  await assertFails(aliceConversation.collection("messages").get());
+  await assertFails(aliceConversation.collection("messages").orderBy("createdAt", "desc").limit(51).get());
+
+  const maximumTextId = "x".repeat(20);
+  await assertSucceeds(batchDirectMessage(aliceDb, aliceConversation, maximumTextId,
+    validDirectMessagePayload(ALICE_UID, "z".repeat(2_000))));
+  assert.equal((await assertSucceeds(aliceConversation.collection("messages")
+    .orderBy("createdAt", "desc").limit(50).get())).size, 2);
+  await assertFails(messageRef.update({ text: "edited" }));
+  await assertFails(messageRef.delete());
+  await assertFails(aliceConversation.delete());
+
+  const secondId = "n".repeat(20);
+  const eveConversation = eveDb.collection("direct_conversations").doc(conversationId);
+  const secondRef = eveConversation.collection("messages").doc(secondId);
+  const unlinkedEveBatch = eveDb.batch();
+  unlinkedEveBatch.set(secondRef, validDirectMessagePayload(EVE_UID, "not a participant"));
+  unlinkedEveBatch.update(eveConversation, {
+    lastMessageId: secondId,
+    lastMessageText: "not a participant",
+    lastMessageSenderId: EVE_UID,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  });
+  await assertFails(unlinkedEveBatch.commit());
+  assert.equal((await assertSucceeds(aliceConversation.collection("messages").doc(secondId).get())).exists, false);
+
+  const bobBlock = bobDb.collection("social_graph").doc(BOB_UID)
+    .collection("blocked").doc(ALICE_UID);
+  await assertSucceeds(bobBlock.set(validPublicAccountBlockPayload(BOB_UID, ALICE_UID, "Alice")));
+  await assertFails(messageRef.get());
+  await assertFails(bobConversation.collection("messages").doc(messageId).get());
+  await assertSucceeds(bobBlock.delete());
+});
+
+test("Direct-message canonical IDs accept the full 260-character valid UID pair", async () => {
+  const firstUid = "a".repeat(128);
+  const secondUid = "z".repeat(128);
+  const firstDb = testEnv.authenticatedContext(firstUid).firestore();
+  const secondDb = testEnv.authenticatedContext(secondUid).firestore();
+  await seedMutualDirectMessagePair(firstDb, secondDb, firstUid, secondUid, "LongA", "LongZ");
+  const conversationId = directConversationIdFor(firstUid, secondUid);
+  assert.equal(conversationId.length, 260);
+  const ref = firstDb.collection("direct_conversations").doc(conversationId);
+  await assertSucceeds(createDirectConversationWithInbox(
+    firstDb, ref, validDirectConversationPayload(firstUid, secondUid, "LongA", "LongZ")
+  ));
+  assert.equal((await assertSucceeds(ref.get())).id, conversationId);
+  await assertFails(firstDb.collection("direct_conversations").doc(`${conversationId}x`)
+    .set(validDirectConversationPayload(firstUid, secondUid, "LongA", "LongZ")));
+});

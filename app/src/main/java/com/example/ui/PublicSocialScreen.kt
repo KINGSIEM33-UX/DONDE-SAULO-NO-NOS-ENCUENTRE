@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DynamicFeed
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MailOutline
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -134,7 +135,11 @@ internal fun LoadMorePublicFollowingPostsButton(hasMore: Boolean, onLoadMore: ()
 }
 
 @Composable
-fun PublicSocialScreen(viewModel: MainViewModel) {
+fun PublicSocialScreen(
+    viewModel: MainViewModel,
+    directMessagesViewModel: DirectMessagesViewModel? = null,
+    onOpenMessages: () -> Unit = {}
+) {
     val uid by viewModel.currentUserId.collectAsStateWithLifecycle()
     val ownProfile by viewModel.publicProfile.collectAsStateWithLifecycle()
     val following by viewModel.followingEntries.collectAsStateWithLifecycle()
@@ -224,6 +229,14 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                     Text("Adora Social", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     Text("Publicaciones separadas de tu grupo privado", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                if (directMessagesViewModel != null) {
+                    IconButton(
+                        onClick = onOpenMessages,
+                        modifier = Modifier.testTag("public_social_messages_button")
+                    ) {
+                        Icon(Icons.Default.MailOutline, contentDescription = "Abrir mensajes privados")
+                    }
+                }
                 IconButton(
                     onClick = {
                         if (mode == PublicSocialMode.SAVED) viewModel.retrySavedPublicPosts()
@@ -305,7 +318,19 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                             },
                             onBlockChanged = { targetId, name, avatar, shouldBlock ->
                                 viewModel.setPublicAccountBlocked(targetId, name, avatar, shouldBlock)
-                            }
+                            },
+                            onMessage = if (directMessagesViewModel != null &&
+                                accountBlocks.status == PublicAccountBlocksStatus.READY
+                            ) {
+                                profileDetail.profile
+                                    ?.takeIf { it.userId !in accountBlocks.blockedUserIds }
+                                    ?.let { profile ->
+                                        {
+                                            directMessagesViewModel.openConversation(profile.userId)
+                                            onOpenMessages()
+                                        }
+                                    }
+                            } else null
                         )
                     }
                     if (profileDetail.status == PublicProfileDetailStatus.ERROR) {
@@ -967,7 +992,8 @@ internal fun PublicProfileDetailHeader(
     isBlocked: Boolean = false,
     isBlockBusy: Boolean = false,
     isBlockEnabled: Boolean = false,
-    onBlockChanged: (String, String, String, Boolean) -> Unit = { _, _, _, _ -> }
+    onBlockChanged: (String, String, String, Boolean) -> Unit = { _, _, _, _ -> },
+    onMessage: (() -> Unit)? = null
 ) {
     val name = profile?.username ?: fallbackPost?.authorName ?: "Perfil público"
     val avatarUrl = profile?.avatarUrl ?: fallbackPost?.authorAvatarUrl.orEmpty()
@@ -987,6 +1013,14 @@ internal fun PublicProfileDetailHeader(
                 }
             }
             if (profile != null && !isOwnProfile) {
+                onMessage?.let { openMessages ->
+                    OutlinedButton(
+                        onClick = openMessages,
+                        modifier = Modifier.fillMaxWidth().testTag("public_profile_detail_message")
+                    ) {
+                        Text("Mensaje privado")
+                    }
+                }
                 Button(
                     onClick = { onFollowChanged(profile, !isFollowing) },
                     enabled = !isBusy,

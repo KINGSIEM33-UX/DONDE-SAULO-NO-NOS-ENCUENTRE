@@ -63,6 +63,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.DynamicFeed
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.MailOutline
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -127,11 +128,15 @@ import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.credentials.CredentialManager
 import com.example.data.BibleSection
+import com.example.data.PublicAccountBlocksStatus
 import com.example.ui.theme.ThemeMode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainAppScreen(viewModel: MainViewModel) {
+fun MainAppScreen(
+    viewModel: MainViewModel,
+    directMessagesViewModel: DirectMessagesViewModel? = null
+) {
     val currentWorld by viewModel.currentWorld.collectAsStateWithLifecycle()
     val currentWorld1Tab by viewModel.world1Tab.collectAsStateWithLifecycle()
     val showWorld1SettingsModal by viewModel.showSettingsModal.collectAsStateWithLifecycle()
@@ -143,7 +148,8 @@ fun MainAppScreen(viewModel: MainViewModel) {
         World1MainContainer(
             viewModel = viewModel,
             currentTab = currentWorld1Tab,
-            onTabSelected = { viewModel.world1Tab.value = it }
+            onTabSelected = { viewModel.world1Tab.value = it },
+            directMessagesViewModel = directMessagesViewModel
         )
 
         if (showWorld1SettingsModal) {
@@ -396,8 +402,10 @@ fun MainAppScreen(viewModel: MainViewModel) {
 fun World1MainContainer(
     viewModel: MainViewModel,
     currentTab: String,
-    onTabSelected: (String) -> Unit
+    onTabSelected: (String) -> Unit,
+    directMessagesViewModel: DirectMessagesViewModel? = null
 ) {
+    val blockState by viewModel.publicAccountBlocksState.collectAsStateWithLifecycle()
     if (currentTab != "profile") {
         BackHandler {
             onTabSelected("profile")
@@ -444,7 +452,20 @@ fun World1MainContainer(
                 ) {
                     when (currentTab) {
                         "profile" -> ProfileScreen(viewModel = viewModel)
-                        "feed" -> PublicSocialScreen(viewModel = viewModel)
+                        "feed" -> PublicSocialScreen(
+                            viewModel = viewModel,
+                            directMessagesViewModel = directMessagesViewModel,
+                            onOpenMessages = { onTabSelected("messages") }
+                        )
+                        "messages" -> if (directMessagesViewModel != null) {
+                            DirectMessagesScreen(
+                                viewModel = directMessagesViewModel,
+                                blockStatus = blockState.status,
+                                blockedUserIds = blockState.blockedUserIds
+                            )
+                        } else {
+                            DirectMessagesUnavailable()
+                        }
                         "group_feed" -> GroupFeedScreen(viewModel = viewModel)
                         "outings" -> World1OutingsScreen(viewModel = viewModel)
                         "map" -> World1MapScreen(viewModel = viewModel)
@@ -529,6 +550,7 @@ fun World1NavigationRail(
         val items = listOf(
             Triple("profile", "Inicio", Icons.Default.Person),
             Triple("feed", "Siguiendo", Icons.Default.DynamicFeed),
+            Triple("messages", "Mensajes", Icons.Default.MailOutline),
             Triple("group_feed", "Grupo", Icons.Default.Groups),
             Triple("outings", "Salidas", Icons.Default.DateRange),
             Triple("map", "Mapa", Icons.Default.Explore),

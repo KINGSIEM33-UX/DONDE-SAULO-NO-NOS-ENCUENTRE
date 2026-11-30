@@ -15,6 +15,8 @@ import com.example.data.AppDatabase
 import com.example.data.Repository
 import com.example.ui.MainAppScreen
 import com.example.ui.MainViewModel
+import com.example.ui.DirectMessagesViewModel
+import com.example.ui.DirectMessagesViewModelFactory
 import com.example.ui.ViewModelFactory
 import com.example.ui.theme.MyApplicationTheme
 import com.google.firebase.FirebaseApp
@@ -102,12 +104,16 @@ class MainActivity : ComponentActivity() {
             this,
             ViewModelFactory(repository)
         )[MainViewModel::class.java]
+        val directMessagesViewModel = ViewModelProvider(
+            this,
+            DirectMessagesViewModelFactory()
+        )[DirectMessagesViewModel::class.java]
 
         setContent {
             val currentThemeMode by viewModel.themeMode.collectAsState()
 
             MyApplicationTheme(themeMode = currentThemeMode) {
-                MainAppScreen(viewModel = viewModel)
+                MainAppScreen(viewModel = viewModel, directMessagesViewModel = directMessagesViewModel)
             }
         }
     }
