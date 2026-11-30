@@ -62,6 +62,7 @@ import com.example.data.hideSavedPostsByAuthor
 import com.example.data.mergeOlderSavedPostsPage
 import com.example.data.PublicPost
 import com.example.data.PublicPostImagePayload
+import com.example.data.PublicPostVideoPayload
 import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentCursor
 import com.example.data.PublicPostCommentsPaging
@@ -2963,7 +2964,8 @@ class MainViewModel(
     fun publishPublicPost(
         text: String,
         imageUri: Uri? = null,
-        contentResolver: ContentResolver? = null
+        contentResolver: ContentResolver? = null,
+        videoUri: Uri? = null
     ) {
         val uid = currentUserId.value
         val repo = socialRepository
@@ -2971,9 +2973,15 @@ class MainViewModel(
             publicFeedState.value = publicFeedState.value.copy(actionMessage = "Inicia sesión para publicar.")
             return
         }
-        if (text.isBlank() && imageUri == null) {
+        if (text.isBlank() && imageUri == null && videoUri == null) {
             publicFeedState.value = publicFeedState.value.copy(
-                actionMessage = "Escribe algo o añade una imagen antes de publicar."
+                actionMessage = "Escribe algo o añade una foto o vídeo antes de publicar."
+            )
+            return
+        }
+        if (imageUri != null && videoUri != null) {
+            publicFeedState.value = publicFeedState.value.copy(
+                actionMessage = "Una publicación solo puede incluir una foto o un vídeo."
             )
             return
         }
@@ -2991,12 +2999,21 @@ class MainViewModel(
                     uri
                 )
             }
-            val result = repo.createPublicPost(text, uid, image)
+            val video = videoUri?.let { uri ->
+                PublicPostVideoPayload.readFrom(
+                    checkNotNull(contentResolver) { "No se pudo leer el vídeo seleccionado" },
+                    uri
+                )
+            }
+            val result = repo.createPublicPost(text, uid, image, video)
             if (currentUserId.value == uid) {
                 publicFeedState.value = publicFeedState.value.copy(
                     isPublishing = false,
                     actionMessage = result.fold(
-                        onSuccess = { "Publicación compartida públicamente." },
+                        onSuccess = {
+                            if (video != null) "Vídeo compartido públicamente."
+                            else "Publicación compartida públicamente."
+                        },
                         onFailure = { "No se pudo publicar: ${it.localizedMessage ?: "perfil público inactivo o error de conexión"}" }
                     ),
                     publishSuccessToken = if (result.isSuccess) publicFeedState.value.publishSuccessToken + 1 else publicFeedState.value.publishSuccessToken
@@ -3015,7 +3032,7 @@ class MainViewModel(
             postId = activePost.id,
             originalText = activePost.text,
             draft = activePost.text,
-            allowBlankText = activePost.imagePath.isNotBlank(),
+            allowBlankText = activePost.imagePath.isNotBlank() || activePost.videoPath.isNotBlank(),
             sessionGeneration = generation
         )
     }

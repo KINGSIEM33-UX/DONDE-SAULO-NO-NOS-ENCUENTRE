@@ -58,6 +58,10 @@ test("Public post images are owner-written, authenticated-readable, bounded and 
     new Uint8Array([0xFF, 0xD8, 0xFF]),
     { contentType: "image/jpeg" }
   ));
+  await assertFails(imageRef.put(
+    new Uint8Array([0xFF, 0xD8, 0xFF]),
+    { contentType: "image/jpeg" }
+  ));
   await assertFails(alice.ref(`public-posts/${ALICE_UID}/not-a-public-post/image`).put(
     new Uint8Array([0xFF, 0xD8, 0xFF]),
     { contentType: "image/jpeg" }
@@ -72,4 +76,39 @@ test("Public post images are owner-written, authenticated-readable, bounded and 
   ));
   await assertFails(bob.ref(path).delete());
   await assertSucceeds(imageRef.delete());
+});
+
+test("Public post videos are owner-written MP4s, bounded, immutable and owner-deletable", async () => {
+  const postId = `public_post_${"c".repeat(32)}`;
+  const path = `public-posts/${ALICE_UID}/${postId}/video`;
+  const alice = testEnv.authenticatedContext(ALICE_UID).storage();
+  const bob = testEnv.authenticatedContext(BOB_UID).storage();
+  const anonymous = testEnv.unauthenticatedContext().storage();
+  const videoRef = alice.ref(path);
+  const videoBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+
+  await assertSucceeds(videoRef.put(videoBytes, { contentType: "video/mp4" }));
+  await assertSucceeds(bob.ref(path).getDownloadURL());
+  await assertFails(anonymous.ref(path).getDownloadURL());
+  await assertFails(bob.ref(path).put(videoBytes, { contentType: "video/mp4" }));
+  await assertFails(videoRef.put(videoBytes, { contentType: "video/mp4" }));
+  await assertFails(videoRef.put(videoBytes, { contentType: "video/quicktime" }));
+  await assertFails(alice.ref(`public-posts/${ALICE_UID}/not-a-public-post/video`).put(
+    videoBytes,
+    { contentType: "video/mp4" }
+  ));
+  await assertFails(bob.ref(`public-posts/${ALICE_UID}/${`public_post_${"d".repeat(32)}`}/video`).put(
+    videoBytes,
+    { contentType: "video/mp4" }
+  ));
+  await assertFails(alice.ref(`public-posts/${BOB_UID}/public_post_${"f".repeat(32)}/video`).put(
+    videoBytes,
+    { contentType: "video/mp4" }
+  ));
+  await assertFails(alice.ref(`public-posts/${ALICE_UID}/${`public_post_${"e".repeat(32)}`}/video`).put(
+    new Uint8Array(50 * 1024 * 1024 + 1),
+    { contentType: "video/mp4" }
+  ));
+  await assertFails(bob.ref(path).delete());
+  await assertSucceeds(videoRef.delete());
 });

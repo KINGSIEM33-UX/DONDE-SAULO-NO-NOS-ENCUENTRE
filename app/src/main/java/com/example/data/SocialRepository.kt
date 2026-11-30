@@ -691,13 +691,8 @@ class SocialRepository(
             db.runTransaction { transaction ->
                 val postSnapshot = transaction.get(postRef)
                 val reactionSnapshot = transaction.get(reactionRef)
-                val post = postSnapshot.toObject(
-                    PublicPost::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                )
-                check(postSnapshot.exists() && post != null && post.id == cleanPostId && post.isValidPublicPost()) {
-                    "La publicación pública no es válida"
-                }
+                check(postSnapshot.exists()) { "La publicación pública no es válida" }
+                postSnapshot.toValidPublicPost(cleanPostId)
                 if (liked) {
                     if (!reactionSnapshot.exists()) {
                         transaction.set(reactionRef, PublicPostLike().toCreateMap(uid, cleanPostId))
@@ -1535,7 +1530,8 @@ class SocialRepository(
     }
 
     private fun DocumentSnapshot.toValidPublicPost(postId: String): PublicPost {
-        require(data?.keys == PUBLIC_POST_FIELDS || data?.keys == PUBLIC_POST_IMAGE_FIELDS) {
+        require(data?.keys == PUBLIC_POST_FIELDS || data?.keys == PUBLIC_POST_IMAGE_FIELDS ||
+            data?.keys == PUBLIC_POST_VIDEO_FIELDS) {
             "La publicación pública contiene campos no válidos"
         }
         val post = toObject(PublicPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -2245,11 +2241,7 @@ class SocialRepository(
                             throw error
                         }
                         if (snapshot.exists()) {
-                            val post = snapshot.toObject(
-                                PublicPost::class.java,
-                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                            )?.takeIf { it.isValidPublicPost() && it.createdAt != null }
-                                ?: error("Una publicación del feed público no es válida")
+                            val post = snapshot.toValidPublicPost(postId)
                             if (post.authorId in authors) posts += post
                         }
                     }
@@ -2262,9 +2254,11 @@ class SocialRepository(
     suspend fun createPublicPost(
         text: String,
         userId: String = requireUserId(),
-        image: PublicPostImagePayload? = null
+        image: PublicPostImagePayload? = null,
+        video: PublicPostVideoPayload? = null
     ): Result<String> {
         return try {
+            require(image == null || video == null) { "Una publicación solo puede incluir una foto o un vídeo" }
             val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
             check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
             val profileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(cleanUserId)
@@ -2272,15 +2266,24 @@ class SocialRepository(
             val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(postId)
             val feedIndexRef = db.collection(PUBLIC_FEED_INDEXES_COLLECTION).document(cleanUserId)
             val imagePath = image?.let { PublicPost.imageStoragePath(cleanUserId, postId) }.orEmpty()
-            var imageRef: StorageReference? = null
+            val videoPath = video?.let { PublicPost.videoStoragePath(cleanUserId, postId) }.orEmpty()
+            val mediaPath = imagePath.ifBlank { videoPath }
+            var mediaRef: StorageReference? = null
             var uploadTask: UploadTask? = null
             var postCommitted = false
             try {
                 if (image != null) {
-                    imageRef = FirebaseStorage.getInstance().reference.child(imagePath)
-                    uploadTask = imageRef.putBytes(
+                    mediaRef = FirebaseStorage.getInstance().reference.child(imagePath)
+                    uploadTask = mediaRef.putBytes(
                         image.bytes,
                         StorageMetadata.Builder().setContentType(image.contentType).build()
+                    )
+                    uploadTask.await()
+                } else if (video != null) {
+                    mediaRef = FirebaseStorage.getInstance().reference.child(videoPath)
+                    uploadTask = mediaRef.putFile(
+                        video.uri,
+                        StorageMetadata.Builder().setContentType(video.contentType).build()
                     )
                     uploadTask.await()
                 }
@@ -2298,7 +2301,12 @@ class SocialRepository(
                     } else PublicFeedIndex(id = cleanUserId, authorId = cleanUserId)
                     val nextPostIds = (listOf(postId) + feedIndex.postIds.filterNot { it == postId })
                         .take(PublicFeedIndex.MAX_POST_IDS)
-                    tx.set(postRef, PublicPost(id = postId).toCreateMap(cleanUserId, profile, text, imagePath))
+                    tx.set(
+                        postRef,
+                        PublicPost(id = postId).toCreateMap(
+                            cleanUserId, profile, text, imagePath, videoPath, video?.durationMillis ?: 0L
+                        )
+                    )
                     tx.set(
                         feedIndexRef,
                         PublicFeedIndex.toCreateMap(cleanUserId, nextPostIds, feedIndex.accessGeneration)
@@ -2307,13 +2315,13 @@ class SocialRepository(
                 postCommitted = true
             } catch (e: CancellationException) {
                 uploadTask?.cancel()
-                if (!postCommitted && imageRef != null) {
-                    cleanupUncommittedPublicPostImage(imageRef, postRef, imagePath)
+                if (!postCommitted && mediaRef != null) {
+                    cleanupUncommittedPublicPostMedia(mediaRef, postRef, mediaPath)
                 }
                 throw e
             } catch (e: Exception) {
-                if (!postCommitted && imageRef != null) {
-                    cleanupUncommittedPublicPostImage(imageRef, postRef, imagePath)
+                if (!postCommitted && mediaRef != null) {
+                    cleanupUncommittedPublicPostMedia(mediaRef, postRef, mediaPath)
                 }
                 throw e
             }
@@ -2326,16 +2334,17 @@ class SocialRepository(
         }
     }
 
-    private suspend fun cleanupUncommittedPublicPostImage(
-        imageRef: StorageReference,
+    private suspend fun cleanupUncommittedPublicPostMedia(
+        mediaRef: StorageReference,
         postRef: com.google.firebase.firestore.DocumentReference,
-        imagePath: String
+        mediaPath: String
     ) = withContext(NonCancellable) {
         val postSnapshot = runCatching { postRef.get(Source.SERVER).await() }.getOrNull()
         if (postSnapshot == null ||
-            (postSnapshot.exists() && postSnapshot.getString("imagePath") == imagePath)
+            (postSnapshot.exists() &&
+                (postSnapshot.getString("imagePath") == mediaPath || postSnapshot.getString("videoPath") == mediaPath))
         ) return@withContext
-        runCatching { imageRef.delete().await() }
+        runCatching { mediaRef.delete().await() }
     }
 
     suspend fun editPublicPost(postId: String, text: String, userId: String = requireUserId()): Result<PublicPost> {
@@ -2352,21 +2361,18 @@ class SocialRepository(
             // Tombstones are intentionally unreadable; the post update rule checks their existence atomically.
             db.runTransaction { tx ->
                 val snapshot = tx.get(postRef)
-                val existing = snapshot.toObject(
-                    PublicPost::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ) ?: error("La publicación ya no está disponible")
-                check(existing.authorId == cleanUserId && existing.isValidPublicPost()) {
+                val existing = snapshot.toValidPublicPost(cleanPostId)
+                check(existing.authorId == cleanUserId) {
                     "Solo puedes editar tus propias publicaciones públicas disponibles"
                 }
-                tx.update(postRef, existing.toEditUpdateMap(cleanText, allowBlank = existing.imagePath.isNotBlank()))
+                tx.update(
+                    postRef,
+                    existing.toEditUpdateMap(cleanText, allowBlank = existing.imagePath.isNotBlank() || existing.videoPath.isNotBlank())
+                )
             }.await()
             val updatedSnapshot = postRef.get(Source.SERVER).await()
-            val updatedPost = updatedSnapshot.toObject(
-                PublicPost::class.java,
-                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-            )?.takeIf { it.isValidPublicPost() && it.authorId == cleanUserId }
-                ?: error("No se pudo confirmar la publicación editada")
+            val updatedPost = updatedSnapshot.toValidPublicPost(cleanPostId)
+            check(updatedPost.authorId == cleanUserId) { "No se pudo confirmar la publicación editada" }
             Result.success(updatedPost)
         } catch (e: CancellationException) {
             throw e
@@ -2385,18 +2391,18 @@ class SocialRepository(
             val tombstoneRef = db.collection(PUBLIC_POST_TOMBSTONES_COLLECTION).document(cleanPostId)
             val feedIndexRef = db.collection(PUBLIC_FEED_INDEXES_COLLECTION).document(cleanUserId)
             var imagePathToDelete = ""
+            var videoPathToDelete = ""
             db.runTransaction { tx ->
                 val snapshot = tx.get(postRef)
                 val feedIndexSnapshot = tx.get(feedIndexRef)
                 if (!snapshot.exists()) return@runTransaction
-                val post = snapshot.toObject(
-                    PublicPost::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ) ?: error("La publicación no es válida")
-                check(post.authorId == cleanUserId && post.isValidPublicPost()) {
+                check(snapshot.exists()) { "La publicación no es válida" }
+                val post = snapshot.toValidPublicPost(cleanPostId)
+                check(post.authorId == cleanUserId) {
                     "Solo puedes borrar tus propias publicaciones públicas"
                 }
                 imagePathToDelete = post.imagePath
+                videoPathToDelete = post.videoPath
                 val feedIndex = if (feedIndexSnapshot.exists()) {
                     feedIndexSnapshot.toPublicFeedIndexOrNull(cleanUserId)
                         ?: error("El índice del feed público no es válido")
@@ -2417,6 +2423,13 @@ class SocialRepository(
             if (imagePathToDelete.isNotBlank()) {
                 try {
                     FirebaseStorage.getInstance().reference.child(imagePathToDelete).delete().await()
+                } catch (error: StorageException) {
+                    if (error.errorCode != StorageException.ERROR_OBJECT_NOT_FOUND) throw error
+                }
+            }
+            if (videoPathToDelete.isNotBlank()) {
+                try {
+                    FirebaseStorage.getInstance().reference.child(videoPathToDelete).delete().await()
                 } catch (error: StorageException) {
                     if (error.errorCode != StorageException.ERROR_OBJECT_NOT_FOUND) throw error
                 }
@@ -2946,6 +2959,7 @@ class SocialRepository(
             "createdAt", "updatedAt"
         )
         private val PUBLIC_POST_IMAGE_FIELDS = PUBLIC_POST_FIELDS + "imagePath"
+        private val PUBLIC_POST_VIDEO_FIELDS = PUBLIC_POST_FIELDS + setOf("videoPath", "videoDurationMillis")
         private val PRIVATE_SAVED_PUBLIC_POST_FIELDS = setOf(
             "schemaVersion", "userId", "postId", "savedAt"
         )

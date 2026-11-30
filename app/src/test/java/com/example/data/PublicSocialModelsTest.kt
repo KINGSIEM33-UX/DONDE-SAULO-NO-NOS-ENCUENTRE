@@ -255,7 +255,65 @@ class PublicSocialModelsTest {
             authorName = "Alice"
         ).isValidPublicPost()).isFalse()
         assertThrows(IllegalArgumentException::class.java) {
-            PublicPost(id = validPostId).toCreateMap("alice_123", profile, " ")
+            PublicPost().toCreateMap("alice_123", profile, " ")
+        }
+    }
+
+    @Test
+    fun publicVideoPostUsesOwnerBoundMp4PathAndRequiresValidDuration() {
+        val profile = PublicProfile(
+            id = "alice_123",
+            userId = "alice_123",
+            username = "Alice",
+            discoverable = true
+        )
+        val videoPath = PublicPost.videoStoragePath("alice_123", validPostId)
+        val payload = PublicPost(id = validPostId).toCreateMap(
+            "alice_123",
+            profile,
+            "  ",
+            postVideoPath = videoPath,
+            postVideoDurationMillis = PublicPost.MIN_VIDEO_DURATION_MILLIS
+        )
+
+        assertThat(payload.keys).containsExactly(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "text", "visibility",
+            "createdAt", "updatedAt", "videoPath", "videoDurationMillis"
+        )
+        assertThat(payload["videoPath"]).isEqualTo(videoPath)
+        assertThat(payload["videoDurationMillis"]).isEqualTo(PublicPost.MIN_VIDEO_DURATION_MILLIS)
+        assertThat(PublicPost(
+            id = validPostId,
+            authorId = "alice_123",
+            authorName = "Alice",
+            videoPath = videoPath,
+            videoDurationMillis = PublicPost.MAX_VIDEO_DURATION_MILLIS
+        ).isValidPublicPost()).isTrue()
+        assertThat(PublicPost(
+            id = validPostId,
+            authorId = "alice_123",
+            authorName = "Alice",
+            videoPath = "public-posts/bob_456/$validPostId/video",
+            videoDurationMillis = 1000L
+        ).isValidPublicPost()).isFalse()
+        assertThat(PublicPost(
+            id = validPostId,
+            authorId = "alice_123",
+            authorName = "Alice",
+            videoPath = videoPath,
+            videoDurationMillis = PublicPost.MAX_VIDEO_DURATION_MILLIS + 1
+        ).isValidPublicPost()).isFalse()
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicPost(id = validPostId).toCreateMap(
+                "alice_123", profile, "", postVideoPath = videoPath, postVideoDurationMillis = 0L
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicPost(id = validPostId).toCreateMap(
+                "alice_123", profile, "", postVideoPath = videoPath,
+                postVideoDurationMillis = 1000L,
+                postImagePath = PublicPost.imageStoragePath("alice_123", validPostId)
+            )
         }
     }
 

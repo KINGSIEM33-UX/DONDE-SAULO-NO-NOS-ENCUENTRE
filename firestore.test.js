@@ -3108,6 +3108,45 @@ test("Public text posts use an independent public collection with strict author 
   await assertFails(publicPosts.doc("public_post_" + "5".repeat(32)).set(
     validPublicPostPayload(ALICE_UID, "Alice", { text: "" })
   ));
+  const videoPostId = "public_post_" + "6".repeat(32);
+  const videoPostPath = `public-posts/${ALICE_UID}/${videoPostId}/video`;
+  const videoPostRef = publicPosts.doc(videoPostId);
+  await assertSucceeds(videoPostRef.set(validPublicPostPayload(ALICE_UID, "Alice", {
+    text: "",
+    videoPath: videoPostPath,
+    videoDurationMillis: 60000,
+  })));
+  await assertSucceeds(bobDb.collection("public_posts").doc(videoPostId).get());
+  await assertFails(publicPosts.doc("public_post_" + "7".repeat(32)).set(
+    validPublicPostPayload(ALICE_UID, "Alice", {
+      text: "",
+      videoPath: videoPostPath,
+      videoDurationMillis: 1000,
+    })
+  ));
+  await assertFails(publicPosts.doc("public_post_" + "8".repeat(32)).set(
+    validPublicPostPayload(ALICE_UID, "Alice", {
+      text: "",
+      videoPath: `public-posts/${ALICE_UID}/${"public_post_" + "8".repeat(32)}/video`,
+      videoDurationMillis: 60001,
+    })
+  ));
+  await assertFails(publicPosts.doc("public_post_" + "9".repeat(32)).set(
+    validPublicPostPayload(ALICE_UID, "Alice", {
+      text: "",
+      videoPath: `public-posts/${ALICE_UID}/${"public_post_" + "9".repeat(32)}/video`,
+    })
+  ));
+  await assertFails(publicPosts.doc("public_post_" + "a".repeat(32)).set(
+    validPublicPostPayload(ALICE_UID, "Alice", { text: "", videoDurationMillis: 1000 })
+  ));
+  await assertFails(publicPosts.doc("public_post_" + "b".repeat(32)).set(
+    validPublicPostPayload(ALICE_UID, "Alice", {
+      imagePath: `public-posts/${ALICE_UID}/${"public_post_" + "b".repeat(32)}/image`,
+      videoPath: `public-posts/${ALICE_UID}/${"public_post_" + "b".repeat(32)}/video`,
+      videoDurationMillis: 1000,
+    })
+  ));
   const feedIndexRef = aliceDb.collection("public_feed_indexes").doc(ALICE_UID);
   await assertSucceeds(feedIndexRef.set(validPublicFeedIndexPayload(ALICE_UID, [PUBLIC_POST_ID])));
   const feedIndex = await assertSucceeds(bobDb.collection("public_feed_indexes").doc(ALICE_UID).get());

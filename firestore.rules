@@ -1102,6 +1102,14 @@ service cloud.firestore {
              data.imagePath == 'public-posts/' + data.authorId + '/' + postId + '/image';
     }
 
+    function isValidPublicPostVideo(data, postId) {
+      return ('videoPath' in data) && ('videoDurationMillis' in data) &&
+             data.videoPath is string &&
+             data.videoPath == 'public-posts/' + data.authorId + '/' + postId + '/video' &&
+             data.videoDurationMillis is int &&
+             data.videoDurationMillis >= 1000 && data.videoDurationMillis <= 60000;
+    }
+
     // Reads validate stored shape; create/edit rules below bind write timestamps to request.time.
     function isValidPublicPost(data, postId) {
       return data.keys().hasAll([
@@ -1110,7 +1118,7 @@ service cloud.firestore {
              ]) &&
              data.keys().hasOnly([
                'schemaVersion', 'authorId', 'authorName', 'authorAvatarUrl', 'text', 'visibility',
-               'createdAt', 'updatedAt', 'imagePath'
+               'createdAt', 'updatedAt', 'imagePath', 'videoPath', 'videoDurationMillis'
              ]) &&
              isValidPublicPostId(postId) && data.schemaVersion == 1 &&
              isValidId(data.authorId) &&
@@ -1118,8 +1126,12 @@ service cloud.firestore {
              isSafePublicAvatarUrl(data.authorAvatarUrl) &&
              data.text is string && data.text.size() <= 2000 &&
              ((data.text.matches('(?s).*\\S.*') && data.text.size() >= 1) ||
-              isValidPublicPostImagePath(data, postId)) &&
+              isValidPublicPostImagePath(data, postId) ||
+              isValidPublicPostVideo(data, postId)) &&
              (!('imagePath' in data) || isValidPublicPostImagePath(data, postId)) &&
+             (!('imagePath' in data) || !('videoPath' in data)) &&
+             (('videoPath' in data && isValidPublicPostVideo(data, postId)) ||
+              (!('videoPath' in data) && !('videoDurationMillis' in data))) &&
              data.visibility == 'PUBLIC' &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;

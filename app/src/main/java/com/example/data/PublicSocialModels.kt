@@ -199,6 +199,8 @@ data class PublicPost(
     val authorAvatarUrl: String = "",
     val text: String = "",
     val imagePath: String = "",
+    val videoPath: String = "",
+    val videoDurationMillis: Long = 0L,
     val visibility: String = PUBLIC_VISIBILITY,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -208,30 +210,43 @@ data class PublicPost(
             isValidSocialId(authorId) && authorName.isNotBlank() && authorName.length <= PublicProfile.MAX_USERNAME_LENGTH &&
             authorAvatarUrl.length <= PublicProfile.MAX_AVATAR_URL_LENGTH &&
             (authorAvatarUrl.isBlank() || PublicProfile.sanitizePublicAvatarUrl(authorAvatarUrl) == authorAvatarUrl) &&
-            text.length <= MAX_TEXT_LENGTH && (text.isNotBlank() || imagePath.isNotBlank()) &&
+            text.length <= MAX_TEXT_LENGTH && (text.isNotBlank() || imagePath.isNotBlank() || videoPath.isNotBlank()) &&
+            !(imagePath.isNotBlank() && videoPath.isNotBlank()) &&
             (imagePath.isBlank() || imagePath == imageStoragePath(authorId, id)) &&
+            ((videoPath.isBlank() && videoDurationMillis == 0L) ||
+                (videoPath == videoStoragePath(authorId, id) &&
+                    videoDurationMillis in MIN_VIDEO_DURATION_MILLIS..MAX_VIDEO_DURATION_MILLIS)) &&
             visibility == PUBLIC_VISIBILITY
 
     fun toCreateMap(
         authenticatedUserId: String,
         publicProfile: PublicProfile,
         content: String,
-        postImagePath: String = ""
+        postImagePath: String = "",
+        postVideoPath: String = "",
+        postVideoDurationMillis: Long = 0L
     ): Map<String, Any> {
         val uid = authenticatedUserId.trim()
         val cleanText = content.trim()
         val cleanImagePath = postImagePath.trim()
+        val cleanVideoPath = postVideoPath.trim()
         require(isValidSocialId(uid) && publicProfile.belongsTo(uid)) {
             "Activa tu perfil público antes de publicar"
         }
-        require(cleanText.length <= MAX_TEXT_LENGTH && (cleanText.isNotBlank() ||
-            (isValidPublicPostId(id) && cleanImagePath == imageStoragePath(uid, id)))
-        ) {
-            "Escribe un texto o añade una imagen; el texto no puede superar $MAX_TEXT_LENGTH caracteres"
+        require(cleanText.length <= MAX_TEXT_LENGTH &&
+            (cleanText.isNotBlank() || cleanImagePath.isNotBlank() || cleanVideoPath.isNotBlank())) {
+            "Escribe un texto o añade una foto o vídeo; el texto no puede superar $MAX_TEXT_LENGTH caracteres"
         }
         require(cleanImagePath.isBlank() ||
             (isValidPublicPostId(id) && cleanImagePath == imageStoragePath(uid, id))
         ) { "La ruta de imagen de la publicación no es válida" }
+        require((cleanVideoPath.isBlank() && postVideoDurationMillis == 0L) ||
+            (isValidPublicPostId(id) && cleanVideoPath == videoStoragePath(uid, id) &&
+                postVideoDurationMillis in MIN_VIDEO_DURATION_MILLIS..MAX_VIDEO_DURATION_MILLIS)
+        ) { "La ruta o duración del vídeo de la publicación no es válida" }
+        require(cleanImagePath.isBlank() || cleanVideoPath.isBlank()) {
+            "Una publicación solo puede incluir una foto o un vídeo"
+        }
         val payload = mutableMapOf<String, Any>(
             "schemaVersion" to CURRENT_SCHEMA_VERSION,
             "authorId" to uid,
@@ -243,6 +258,10 @@ data class PublicPost(
             "updatedAt" to FieldValue.serverTimestamp()
         )
         if (cleanImagePath.isNotBlank()) payload["imagePath"] = cleanImagePath
+        if (cleanVideoPath.isNotBlank()) {
+            payload["videoPath"] = cleanVideoPath
+            payload["videoDurationMillis"] = postVideoDurationMillis
+        }
         return payload
     }
 
@@ -262,6 +281,12 @@ data class PublicPost(
         const val PUBLIC_VISIBILITY = "PUBLIC"
         const val MAX_TEXT_LENGTH = 2000
         const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
+        const val MAX_VIDEO_BYTES = 50L * 1024 * 1024
+        const val MIN_VIDEO_DURATION_MILLIS = 1_000L
+        const val MAX_VIDEO_DURATION_MILLIS = 60_000L
+        const val MAX_VIDEO_SIDE_PIXELS = 3_840
+        const val MAX_VIDEO_TOTAL_PIXELS = 8_294_400L
+        const val PUBLIC_POST_VIDEO_CONTENT_TYPE = "video/mp4"
         val ALLOWED_IMAGE_CONTENT_TYPES = setOf("image/jpeg", "image/png", "image/webp")
 
         fun imageStoragePath(authorId: String, postId: String): String {
@@ -269,6 +294,13 @@ data class PublicPost(
                 "La ruta de imagen de la publicación no es válida"
             }
             return "public-posts/$authorId/$postId/image"
+        }
+
+        fun videoStoragePath(authorId: String, postId: String): String {
+            require(isValidSocialId(authorId) && isValidPublicPostId(postId)) {
+                "La ruta de vídeo de la publicación no es válida"
+            }
+            return "public-posts/$authorId/$postId/video"
         }
     }
 }

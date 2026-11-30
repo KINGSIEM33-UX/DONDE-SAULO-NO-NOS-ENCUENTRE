@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DynamicFeed
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MailOutline
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -63,11 +64,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.google.firebase.storage.FirebaseStorage
 import kotlinx.coroutines.tasks.await
 import android.net.Uri
+import android.widget.MediaController
+import android.widget.VideoView
 import com.example.data.PublicContentReportReason
 import com.example.data.PublicContentReportState
 import com.example.data.PublicContentReportSubmission
@@ -169,10 +173,20 @@ fun PublicSocialScreen(
     var mode by remember { mutableStateOf(PublicSocialMode.FOLLOWING) }
     var draft by remember(uid) { mutableStateOf("") }
     var selectedImageUri by remember(uid) { mutableStateOf<Uri?>(null) }
+    var selectedVideoUri by remember(uid) { mutableStateOf<Uri?>(null) }
     var selectedProfileUserId by remember(uid) { mutableStateOf<String?>(null) }
     var followingManagerOpen by remember(uid) { mutableStateOf(false) }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        selectedImageUri = uri
+        if (uri != null) {
+            selectedImageUri = uri
+            selectedVideoUri = null
+        }
+    }
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            selectedVideoUri = uri
+            selectedImageUri = null
+        }
     }
 
     BackHandler(enabled = selectedProfileUserId != null) {
@@ -186,6 +200,7 @@ fun PublicSocialScreen(
         if (feed.publishSuccessToken > 0L) {
             draft = ""
             selectedImageUri = null
+            selectedVideoUri = null
         }
     }
     LaunchedEffect(uid, selectedProfileUserId) {
@@ -473,8 +488,12 @@ fun PublicSocialScreen(
                     modifier = Modifier.fillMaxWidth().testTag("public_post_composer"),
                     minLines = 2,
                     maxLines = 5,
-                    label = { Text(if (selectedImageUri == null) "Comparte una idea" else "Añade un texto (opcional)") },
-                    supportingText = { Text("Las publicaciones son públicas para cuentas de Adora. Puedes añadir una foto de hasta 8 MB.") },
+                    label = {
+                        Text(if (selectedImageUri == null && selectedVideoUri == null) "Comparte una idea" else "Añade un texto (opcional)")
+                    },
+                    supportingText = {
+                        Text("Las publicaciones son públicas para cuentas de Adora. Puedes añadir una foto de hasta 8 MB o un vídeo MP4 de hasta 60 s y 50 MB.")
+                    },
                     enabled = !feed.isPublishing
                 )
                 Row(
@@ -485,16 +504,37 @@ fun PublicSocialScreen(
                     OutlinedButton(
                         onClick = { imagePicker.launch("image/*") },
                         enabled = !feed.isPublishing,
-                        modifier = Modifier.testTag("public_post_add_image")
+                        modifier = Modifier.weight(1f).testTag("public_post_add_image")
                     ) {
                         Text(if (selectedImageUri == null) "Añadir foto" else "Cambiar foto")
                     }
-                    if (selectedImageUri != null) {
-                        TextButton(
-                            onClick = { selectedImageUri = null },
-                            enabled = !feed.isPublishing,
-                            modifier = Modifier.testTag("public_post_remove_image")
-                        ) { Text("Quitar foto") }
+                    OutlinedButton(
+                        onClick = { videoPicker.launch("video/mp4") },
+                        enabled = !feed.isPublishing,
+                        modifier = Modifier.weight(1f).testTag("public_post_add_video")
+                    ) {
+                        Text(if (selectedVideoUri == null) "Añadir vídeo" else "Cambiar vídeo")
+                    }
+                }
+                if (selectedImageUri != null || selectedVideoUri != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        if (selectedImageUri != null) {
+                            TextButton(
+                                onClick = { selectedImageUri = null },
+                                enabled = !feed.isPublishing,
+                                modifier = Modifier.testTag("public_post_remove_image")
+                            ) { Text("Quitar foto") }
+                        }
+                        if (selectedVideoUri != null) {
+                            TextButton(
+                                onClick = { selectedVideoUri = null },
+                                enabled = !feed.isPublishing,
+                                modifier = Modifier.testTag("public_post_remove_video")
+                            ) { Text("Quitar vídeo") }
+                        }
                     }
                 }
                 selectedImageUri?.let { imageUri ->
@@ -509,11 +549,39 @@ fun PublicSocialScreen(
                             .testTag("public_post_image_preview")
                     )
                 }
+                selectedVideoUri?.let {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 100.dp, max = 180.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .testTag("public_post_video_preview"),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text("Vídeo MP4 seleccionado", fontWeight = FontWeight.SemiBold)
+                            Text("Máximo 60 s · 50 MB", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("${draft.length}/${PublicPost.MAX_TEXT_LENGTH}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
                     Button(
-                        onClick = { viewModel.publishPublicPost(draft, selectedImageUri, context.contentResolver) },
-                        enabled = (draft.isNotBlank() || selectedImageUri != null) && !feed.isPublishing,
+                        onClick = {
+                            viewModel.publishPublicPost(
+                                draft,
+                                selectedImageUri,
+                                context.contentResolver,
+                                videoUri = selectedVideoUri
+                            )
+                        },
+                        enabled = (draft.isNotBlank() || selectedImageUri != null || selectedVideoUri != null) && !feed.isPublishing,
                         modifier = Modifier.testTag("public_post_publish")
                     ) {
                         if (feed.isPublishing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -1170,6 +1238,9 @@ internal fun PublicPostCard(
     onOpenProfile: ((String) -> Unit)? = null,
     imageUrlLoader: suspend (String) -> String = { imagePath ->
         FirebaseStorage.getInstance().reference.child(imagePath).downloadUrl.await().toString()
+    },
+    videoUrlLoader: suspend (String) -> String = { videoPath ->
+        FirebaseStorage.getInstance().reference.child(videoPath).downloadUrl.await().toString()
     }
 ) {
     // A feed refresh can clear like state while LazyColumn retains this keyed card.
@@ -1218,6 +1289,9 @@ internal fun PublicPostCard(
             if (post.text.isNotBlank()) Text(post.text, style = MaterialTheme.typography.bodyLarge)
             if (post.imagePath.isNotBlank()) {
                 PublicPostImage(post.id, post.imagePath, imageUrlLoader)
+            }
+            if (post.videoPath.isNotBlank()) {
+                PublicPostVideo(post.id, post.videoPath, post.videoDurationMillis, videoUrlLoader)
             }
             if (!isOwnPost && currentUid != null && onReportPost != null) {
                 TextButton(
@@ -1309,6 +1383,105 @@ internal fun PublicPostImage(
                 )
             }
         }
+    }
+}
+
+@Composable
+internal fun PublicPostVideo(
+    postId: String,
+    videoPath: String,
+    durationMillis: Long,
+    videoUrlLoader: suspend (String) -> String
+) {
+    var showPlayer by remember(postId, videoPath) { mutableStateOf(false) }
+    var videoUrl by remember(postId, videoPath) { mutableStateOf<String?>(null) }
+    var loading by remember(postId, videoPath) { mutableStateOf(false) }
+    var loadFailed by remember(postId, videoPath) { mutableStateOf(false) }
+    var playbackFailed by remember(postId, videoPath) { mutableStateOf(false) }
+    var player by remember(postId, videoPath) { mutableStateOf<VideoView?>(null) }
+
+    LaunchedEffect(showPlayer, postId, videoPath) {
+        if (showPlayer) {
+            loading = true
+            loadFailed = false
+            playbackFailed = false
+            val result = runCatching { videoUrlLoader(videoPath) }
+            videoUrl = result.getOrNull()
+            loadFailed = result.isFailure
+            loading = false
+        } else {
+            videoUrl = null
+        }
+    }
+    DisposableEffect(showPlayer, postId, videoPath) {
+        onDispose { player?.stopPlayback() }
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 108.dp, max = 180.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { showPlayer = true }
+            .semantics { contentDescription = "Reproducir vídeo público" }
+            .testTag("public_post_video_$postId"),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(18.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Column {
+                Text("Reproducir vídeo", fontWeight = FontWeight.SemiBold)
+                Text(
+                    "MP4 · ${(durationMillis + 999L) / 1000L} s",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+
+    if (showPlayer) {
+        val loadedVideoUrl = videoUrl
+        AlertDialog(
+            modifier = Modifier.testTag("public_post_video_player_$postId"),
+            onDismissRequest = { showPlayer = false },
+            title = { Text("Vídeo público") },
+            text = {
+                when {
+                    loading -> CircularProgressIndicator(Modifier.size(36.dp))
+                    loadFailed -> Text("No se pudo cargar este vídeo.")
+                    playbackFailed -> Text("No se pudo reproducir este vídeo.")
+                    loadedVideoUrl == null -> Text("Vídeo no disponible.")
+                    else -> AndroidView(
+                        factory = { viewContext ->
+                            VideoView(viewContext).also { view ->
+                                player = view
+                                view.setMediaController(MediaController(viewContext).apply { setAnchorView(view) })
+                                view.setOnPreparedListener { mediaPlayer ->
+                                    mediaPlayer.isLooping = false
+                                    view.start()
+                                }
+                                view.setOnErrorListener { _, _, _ ->
+                                    playbackFailed = true
+                                    true
+                                }
+                                view.setVideoURI(Uri.parse(loadedVideoUrl))
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 440.dp),
+                        update = {}
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPlayer = false }) { Text("Cerrar") }
+            }
+        )
     }
 }
 
