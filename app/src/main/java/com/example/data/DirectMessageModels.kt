@@ -224,24 +224,36 @@ data class DirectMessageInboxEntry(
     val conversationId: String,
     val ownerId: String,
     val peerId: String,
-    val updatedAt: Timestamp?
+    val updatedAt: Timestamp?,
+    val lastReadMessageId: String
 ) {
     fun belongsTo(userId: String): Boolean =
         ownerId == userId && isValidDirectMessageUserId(peerId) && peerId != userId &&
             isValidDirectConversationId(conversationId) &&
-            conversationId == directConversationId(userId, peerId) && updatedAt != null
+            conversationId == directConversationId(userId, peerId) && updatedAt != null &&
+            (lastReadMessageId.isEmpty() || isValidDirectMessageId(lastReadMessageId))
 
     companion object {
-        private val STORED_FIELDS = setOf("conversationId", "ownerId", "peerId", "updatedAt")
+        private val REQUIRED_STORED_FIELDS = setOf("conversationId", "ownerId", "peerId", "updatedAt")
+        private val ALLOWED_STORED_FIELDS = REQUIRED_STORED_FIELDS + "lastReadMessageId"
 
         fun fromStoredFields(documentId: String, fields: Map<String, Any?>): DirectMessageInboxEntry {
-            require(fields.keys == STORED_FIELDS) { "La referencia de mensajes contiene campos no válidos" }
+            require(fields.keys.containsAll(REQUIRED_STORED_FIELDS) &&
+                fields.keys.all { it in ALLOWED_STORED_FIELDS }
+            ) { "La referencia de mensajes contiene campos no válidos" }
+            val lastReadMessageId = if (fields.containsKey("lastReadMessageId")) {
+                fields["lastReadMessageId"] as? String
+                    ?: error("El último mensaje leído no es válido")
+            } else {
+                ""
+            }
             val entry = DirectMessageInboxEntry(
                 conversationId = fields["conversationId"] as? String
                     ?: error("La conversación no es válida"),
                 ownerId = fields["ownerId"] as? String ?: error("La cuenta no es válida"),
                 peerId = fields["peerId"] as? String ?: error("La otra cuenta no es válida"),
-                updatedAt = fields["updatedAt"] as? Timestamp
+                updatedAt = fields["updatedAt"] as? Timestamp,
+                lastReadMessageId = lastReadMessageId
             )
             require(documentId == entry.conversationId && entry.updatedAt != null &&
                 entry.belongsTo(entry.ownerId)
@@ -262,12 +274,25 @@ data class DirectMessageInboxEntry(
                 "conversationId" to conversationId,
                 "ownerId" to ownerId,
                 "peerId" to peerId,
-                "updatedAt" to updatedAt
+                "updatedAt" to updatedAt,
+                "lastReadMessageId" to ""
             )
         }
 
         fun toUpdateMap(): Map<String, Any> = mapOf("updatedAt" to FieldValue.serverTimestamp())
+
+        fun toMarkReadMap(messageId: String): Map<String, Any> {
+            require(isValidDirectMessageId(messageId)) { "El mensaje leído no es válido" }
+            return mapOf("lastReadMessageId" to messageId)
+        }
     }
+}
+
+data class DirectMessageInboxConversation(
+    val conversation: DirectConversation,
+    val hasUnreadMessage: Boolean
+) {
+    val id: String get() = conversation.id
 }
 
 internal fun isValidDirectMessageId(value: String): Boolean =

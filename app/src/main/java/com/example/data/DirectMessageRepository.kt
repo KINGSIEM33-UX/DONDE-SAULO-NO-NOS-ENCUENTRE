@@ -20,9 +20,10 @@ import kotlinx.coroutines.tasks.await
 
 interface DirectMessageDataSource {
     suspend fun openConversation(peerId: String, userId: String): Result<DirectConversation>
-    fun observeConversations(userId: String): Flow<List<DirectConversation>>
+    fun observeConversations(userId: String): Flow<List<DirectMessageInboxConversation>>
     fun observeMessages(conversationId: String, userId: String): Flow<List<DirectMessage>>
     suspend fun sendMessage(conversationId: String, text: String, userId: String): Result<Unit>
+    suspend fun markConversationRead(conversationId: String, messageId: String, userId: String): Result<Unit>
 }
 
 class DirectMessageRepository(
@@ -123,7 +124,7 @@ class DirectMessageRepository(
         }
     }
 
-    override fun observeConversations(userId: String): Flow<List<DirectConversation>> {
+    override fun observeConversations(userId: String): Flow<List<DirectMessageInboxConversation>> {
         val cleanUserId = userId.trim()
         checkSession(cleanUserId)
         return db.collection(SOCIAL_GRAPH_COLLECTION)
@@ -150,6 +151,13 @@ class DirectMessageRepository(
                                 val conversation = parent.toDirectConversation()
                                 conversation.takeIf {
                                     it.belongsTo(cleanUserId, entry.peerId) && it.updatedAt == entry.updatedAt
+                                }?.let {
+                                    DirectMessageInboxConversation(
+                                        conversation = it,
+                                        hasUnreadMessage = it.lastMessageId.isNotBlank() &&
+                                            it.lastMessageSenderId != cleanUserId &&
+                                            it.lastMessageId != entry.lastReadMessageId
+                                    )
                                 }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
@@ -231,6 +239,58 @@ class DirectMessageRepository(
             batch.update(peerInboxRef, DirectMessageInboxEntry.toUpdateMap())
             checkSession(cleanUserId)
             batch.commit().await()
+            checkSession(cleanUserId)
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+    }
+
+    override suspend fun markConversationRead(
+        conversationId: String,
+        messageId: String,
+        userId: String
+    ): Result<Unit> {
+        val cleanUserId = userId.trim()
+        return try {
+            checkSession(cleanUserId)
+            require(isValidDirectConversationId(conversationId)) { "La conversación no es válida" }
+            require(isValidDirectMessageId(messageId)) { "El mensaje no es válido" }
+            val peerId = directConversationPeerId(conversationId, cleanUserId)
+                ?: error("La conversación no pertenece a esta cuenta")
+            val conversationRef = db.collection(DIRECT_CONVERSATIONS_COLLECTION).document(conversationId)
+            val inboxRef = inboxReference(cleanUserId, conversationId)
+            db.runTransaction { transaction ->
+                checkSession(cleanUserId)
+                val parentSnapshot = transaction.get(conversationRef)
+                val inboxSnapshot = transaction.get(inboxRef)
+                check(parentSnapshot.exists() && inboxSnapshot.exists()) {
+                    "La conversación no está disponible"
+                }
+                val conversation = parentSnapshot.toDirectConversation()
+                check(conversation.belongsTo(cleanUserId, peerId)) {
+                    "La conversación no pertenece a esta cuenta"
+                }
+                val entry = inboxSnapshot.toDirectMessageInboxEntry()
+                check(entry.belongsTo(cleanUserId) && entry.peerId == peerId &&
+                    entry.updatedAt == conversation.updatedAt
+                ) { "La referencia privada de mensajes no es válida" }
+
+                // Only acknowledge the exact newest incoming message already observed by the UI.
+                // If a newer message wins the race, the inbox listener will trigger another check.
+                if (conversation.lastMessageId != messageId ||
+                    conversation.lastMessageSenderId == cleanUserId ||
+                    entry.lastReadMessageId == messageId
+                ) {
+                    false
+                } else {
+                    checkSession(cleanUserId)
+                    transaction.update(inboxRef, DirectMessageInboxEntry.toMarkReadMap(messageId))
+                    true
+                }
+            }.await()
             checkSession(cleanUserId)
             Result.success(Unit)
         } catch (cancelled: CancellationException) {

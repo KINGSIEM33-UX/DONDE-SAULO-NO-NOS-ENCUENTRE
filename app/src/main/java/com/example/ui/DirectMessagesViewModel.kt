@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.DirectConversation
 import com.example.data.DirectMessage
 import com.example.data.DirectMessageDataSource
+import com.example.data.DirectMessageInboxConversation
 import com.example.data.DirectMessageRepository
 import com.example.data.directMessageCharacterCount
 import kotlinx.coroutines.CancellationException
@@ -41,7 +42,7 @@ enum class DirectMessagesThreadStatus { IDLE, LOADING, READY, ERROR }
 data class DirectMessagesUiState(
     val sessionUserId: String? = null,
     val inboxStatus: DirectMessagesInboxStatus = DirectMessagesInboxStatus.SIGNED_OUT,
-    val conversations: List<DirectConversation> = emptyList(),
+    val conversations: List<DirectMessageInboxConversation> = emptyList(),
     val selectedConversation: DirectConversation? = null,
     val messagesStatus: DirectMessagesThreadStatus = DirectMessagesThreadStatus.IDLE,
     val messages: List<DirectMessage> = emptyList(),
@@ -65,9 +66,12 @@ class DirectMessagesViewModel(
     private var messagesJob: Job? = null
     private var openConversationJob: Job? = null
     private var sendMessageJob: Job? = null
+    private var markReadJob: Job? = null
     private var openingPeerId: String? = null
     private var openActionGeneration = 0L
     private var sendActionGeneration = 0L
+    private var markReadGeneration = 0L
+    private var markedReadMessageId: String? = null
     private var currentBlockedPeerIds: Set<String> = emptySet()
     private val removeSessionListener: () -> Unit
 
@@ -92,6 +96,9 @@ class DirectMessagesViewModel(
         openConversationJob?.cancel()
         sendMessageJob?.cancel()
         messagesJob?.cancel()
+        markReadGeneration++
+        markReadJob?.cancel()
+        markedReadMessageId = null
         openingPeerId = peerId
         _state.value = _state.value.copy(
             selectedConversation = null,
@@ -148,8 +155,11 @@ class DirectMessagesViewModel(
         sendActionGeneration++
         openConversationJob?.cancel()
         sendMessageJob?.cancel()
+        markReadGeneration++
+        markReadJob?.cancel()
         messagesJob?.cancel()
         openingPeerId = null
+        markedReadMessageId = null
         _state.value = _state.value.copy(
             selectedConversation = null,
             messages = emptyList(),
@@ -230,13 +240,17 @@ class DirectMessagesViewModel(
             openConversationJob?.cancel()
             openingPeerId = null
         }
-        val filtered = current.conversations.filterNot { conversation ->
-            current.sessionUserId?.let(conversation::peerIdFor)?.let { it in currentBlockedPeerIds } == true
+        val filtered = current.conversations.filterNot { inboxConversation ->
+            current.sessionUserId?.let(inboxConversation.conversation::peerIdFor)
+                ?.let { it in currentBlockedPeerIds } == true
         }
         if (selectedPeer != null && selectedPeer in currentBlockedPeerIds) {
             sendActionGeneration++
             sendMessageJob?.cancel()
+            markReadGeneration++
+            markReadJob?.cancel()
             messagesJob?.cancel()
+            markedReadMessageId = null
             _state.value = current.copy(
                 conversations = filtered,
                 selectedConversation = null,
@@ -264,8 +278,11 @@ class DirectMessagesViewModel(
         sendActionGeneration++
         openConversationJob?.cancel()
         sendMessageJob?.cancel()
+        markReadGeneration++
+        markReadJob?.cancel()
         messagesJob?.cancel()
         openingPeerId = null
+        markedReadMessageId = null
         _state.value = _state.value.copy(
             conversations = emptyList(),
             selectedConversation = null,
@@ -288,7 +305,10 @@ class DirectMessagesViewModel(
         messagesJob?.cancel()
         openConversationJob?.cancel()
         sendMessageJob?.cancel()
+        markReadGeneration++
+        markReadJob?.cancel()
         openingPeerId = null
+        markedReadMessageId = null
         currentBlockedPeerIds = emptySet()
         _state.value = DirectMessagesUiState(
             sessionUserId = cleanUserId,
@@ -308,8 +328,9 @@ class DirectMessagesViewModel(
             try {
                 repository.observeConversations(userId).collect { conversations ->
                     if (!isCurrentSession(userId, generation)) return@collect
-                    val filtered = conversations.filterNot { conversation ->
-                        conversation.peerIdFor(userId)?.let { it in currentBlockedPeerIds } == true
+                    val filtered = conversations.filterNot { inboxConversation ->
+                        inboxConversation.conversation.peerIdFor(userId)
+                            ?.let { it in currentBlockedPeerIds } == true
                     }
                     _state.value = _state.value.copy(
                         inboxStatus = DirectMessagesInboxStatus.READY,
@@ -334,6 +355,9 @@ class DirectMessagesViewModel(
     private fun startThread(conversation: DirectConversation, userId: String, generation: Long) {
         sendActionGeneration++
         sendMessageJob?.cancel()
+        markReadGeneration++
+        markReadJob?.cancel()
+        markedReadMessageId = null
         messagesJob?.cancel()
         _state.value = _state.value.copy(
             selectedConversation = conversation,
@@ -354,6 +378,9 @@ class DirectMessagesViewModel(
                         messagesStatus = DirectMessagesThreadStatus.READY,
                         messages = messages
                     )
+                    messages.lastOrNull()
+                        ?.takeIf { it.senderId != userId }
+                        ?.let { markLatestObservedIncomingMessage(conversation.id, it.id, userId, generation) }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -375,6 +402,25 @@ class DirectMessagesViewModel(
         }
     }
 
+    private fun markLatestObservedIncomingMessage(
+        conversationId: String,
+        messageId: String,
+        userId: String,
+        generation: Long
+    ) {
+        if (markedReadMessageId == messageId) return
+        markedReadMessageId = messageId
+        val readGeneration = ++markReadGeneration
+        markReadJob?.cancel()
+        markReadJob = viewModelScope.launch {
+            val result = repository.markConversationRead(conversationId, messageId, userId)
+            if (!isCurrentSession(userId, generation) || readGeneration != markReadGeneration ||
+                _state.value.selectedConversation?.id != conversationId
+            ) return@launch
+            if (result.isFailure) markedReadMessageId = null
+        }
+    }
+
     private fun isCurrentSession(userId: String, generation: Long): Boolean =
         generation == sessionGeneration && _state.value.sessionUserId == userId &&
             session.currentUserId() == userId
@@ -385,6 +431,8 @@ class DirectMessagesViewModel(
         messagesJob?.cancel()
         openConversationJob?.cancel()
         sendMessageJob?.cancel()
+        markReadGeneration++
+        markReadJob?.cancel()
         super.onCleared()
     }
 }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -178,8 +179,10 @@ private fun ColumnScope.DirectMessageInbox(
                 modifier = Modifier.fillMaxWidth().weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(state.conversations, key = { it.id }) { conversation ->
-                    DirectConversationRow(conversation, state.sessionUserId.orEmpty()) { onSelect(conversation) }
+                items(state.conversations, key = { it.id }) { inboxConversation ->
+                    DirectConversationRow(inboxConversation, state.sessionUserId.orEmpty()) {
+                        onSelect(inboxConversation.conversation)
+                    }
                 }
             }
         }
@@ -188,10 +191,11 @@ private fun ColumnScope.DirectMessageInbox(
 
 @Composable
 private fun DirectConversationRow(
-    conversation: DirectConversation,
+    inboxConversation: com.example.data.DirectMessageInboxConversation,
     userId: String,
     onClick: () -> Unit
 ) {
+    val conversation = inboxConversation.conversation
     val peer = conversation.peerNameFor(userId) ?: "Cuenta"
     Surface(
         onClick = onClick,
@@ -219,6 +223,21 @@ private fun DirectConversationRow(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            if (inboxConversation.hasUnreadMessage) {
+                Surface(
+                    modifier = Modifier.testTag("direct_conversation_unread_${conversation.id}"),
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                ) {
+                    Text(
+                        "Nuevo",
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
             conversation.updatedAt?.let { timestamp ->
                 Text(
                     DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(timestamp.toDate().time)),
@@ -239,6 +258,10 @@ private fun ColumnScope.DirectMessageThread(
     onDismissMessage: () -> Unit
 ) {
     val userId = state.sessionUserId.orEmpty()
+    val messageListState = rememberLazyListState()
+    LaunchedEffect(state.selectedConversation?.id, state.messages.lastOrNull()?.id) {
+        if (state.messages.isNotEmpty()) messageListState.scrollToItem(state.messages.lastIndex)
+    }
     state.actionMessage?.let { DirectMessageNotice(it, onDismissMessage) }
     when (state.messagesStatus) {
         DirectMessagesThreadStatus.IDLE,
@@ -259,7 +282,8 @@ private fun ColumnScope.DirectMessageThread(
             }
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                state = messageListState
             ) {
                 items(state.messages, key = { it.id }) { message ->
                     DirectMessageBubble(message, userId)

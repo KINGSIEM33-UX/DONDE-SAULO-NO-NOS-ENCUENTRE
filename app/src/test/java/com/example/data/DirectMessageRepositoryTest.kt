@@ -51,7 +51,8 @@ class DirectMessageRepositoryTest : FirestoreEmulatorTestBase() {
         }
         withTimeout(TEST_TIMEOUT_MS) { listenerReady.await() }
         aliceMessages.sendMessage(conversationId, "  Hola, Bob  ", aliceUid).getOrThrow()
-        assertThat(aliceThread.await().single().text).isEqualTo("Hola, Bob")
+        val sentMessage = aliceThread.await().single()
+        assertThat(sentMessage.text).isEqualTo("Hola, Bob")
 
         val storedConversation = firestore.collection("direct_conversations")
             .document(conversationId).get(Source.SERVER).await()
@@ -60,10 +61,11 @@ class DirectMessageRepositoryTest : FirestoreEmulatorTestBase() {
 
         val aliceInbox = withTimeout(TEST_TIMEOUT_MS) {
             aliceMessages.observeConversations(aliceUid).first { entries ->
-                entries.any { it.id == conversationId && it.lastMessageText == "Hola, Bob" }
+                entries.any { it.id == conversationId && it.conversation.lastMessageText == "Hola, Bob" }
             }
         }
         assertThat(aliceInbox.map { it.id }).containsExactly(conversationId)
+        assertThat(aliceInbox.single().hasUnreadMessage).isFalse()
 
         signInTestUser(bobEmail)
         val bobMessages = DirectMessageRepository(firestore, auth)
@@ -71,10 +73,37 @@ class DirectMessageRepositoryTest : FirestoreEmulatorTestBase() {
         assertThat(reopenedByBob.id).isEqualTo(conversationId)
         val bobInbox = withTimeout(TEST_TIMEOUT_MS) {
             bobMessages.observeConversations(bobUid).first { entries ->
-                entries.any { it.id == conversationId && it.lastMessageText == "Hola, Bob" }
+                entries.any {
+                    it.id == conversationId && it.conversation.lastMessageText == "Hola, Bob" &&
+                        it.hasUnreadMessage
+                }
             }
         }
         assertThat(bobInbox.map { it.id }).containsExactly(conversationId)
+        signInTestUser(aliceEmail)
+        aliceMessages.sendMessage(conversationId, "Otro mensaje", aliceUid).getOrThrow()
+        val newestMessageId = firestore.collection("direct_conversations")
+            .document(conversationId).get(Source.SERVER).await().getString("lastMessageId")!!
+        signInTestUser(bobEmail)
+
+        bobMessages.markConversationRead(conversationId, sentMessage.id, bobUid).getOrThrow()
+        val stillUnreadInbox = withTimeout(TEST_TIMEOUT_MS) {
+            bobMessages.observeConversations(bobUid).first { entries ->
+                entries.any { it.id == conversationId && it.hasUnreadMessage }
+            }
+        }
+        assertThat(stillUnreadInbox.single().hasUnreadMessage).isTrue()
+        val bobInboxSnapshot = firestore.collection("social_graph").document(bobUid)
+            .collection("direct_message_inbox").document(conversationId).get(Source.SERVER).await()
+        assertThat(bobInboxSnapshot.getString("lastReadMessageId")).isEqualTo("")
+
+        bobMessages.markConversationRead(conversationId, newestMessageId, bobUid).getOrThrow()
+        val readBobInbox = withTimeout(TEST_TIMEOUT_MS) {
+            bobMessages.observeConversations(bobUid).first { entries ->
+                entries.any { it.id == conversationId && !it.hasUnreadMessage }
+            }
+        }
+        assertThat(readBobInbox.single().hasUnreadMessage).isFalse()
         Unit
     }
 

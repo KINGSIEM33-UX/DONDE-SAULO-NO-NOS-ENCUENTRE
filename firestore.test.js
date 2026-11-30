@@ -4074,7 +4074,7 @@ function validDirectMessagePayload(senderId, text, overrides = {}) {
 }
 
 function directMessageInboxEntryPayload(ownerId, peerId, conversationId, updatedAt = firebase.firestore.FieldValue.serverTimestamp()) {
-  return { conversationId, ownerId, peerId, updatedAt };
+  return { conversationId, ownerId, peerId, updatedAt, lastReadMessageId: "" };
 }
 
 function createDirectConversationWithInbox(db, conversationRef, payload) {
@@ -4267,7 +4267,9 @@ test("Direct conversations require canonical reciprocal follows, exact snapshots
 
   await assertSucceeds(aliceBlock.set(validPublicAccountBlockPayload(ALICE_UID, BOB_UID, "Bob")));
   const stillMinimalIndex = (await assertSucceeds(safeInbox.get())).docs[0].data();
-  assert.deepEqual(Object.keys(stillMinimalIndex).sort(), ["conversationId", "ownerId", "peerId", "updatedAt"]);
+  assert.deepEqual(Object.keys(stillMinimalIndex).sort(), [
+    "conversationId", "lastReadMessageId", "ownerId", "peerId", "updatedAt",
+  ]);
   await assertFails(aliceConversation.get());
   await assertFails(bobConversation.get());
   await assertSucceeds(aliceBlock.delete());
@@ -4381,6 +4383,76 @@ test("Direct-message Rules link immutable child creation to bounded parent updat
   await assertFails(messageRef.get());
   await assertFails(bobConversation.collection("messages").doc(messageId).get());
   await assertSucceeds(bobBlock.delete());
+});
+
+test("Direct-message read markers are private, owner-only, and limited to the latest incoming message", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  await seedMutualDirectMessagePair(aliceDb, bobDb);
+
+  const conversationId = directConversationIdFor(ALICE_UID, BOB_UID);
+  const aliceConversation = aliceDb.collection("direct_conversations").doc(conversationId);
+  const bobConversation = bobDb.collection("direct_conversations").doc(conversationId);
+  await assertSucceeds(createDirectConversationWithInbox(
+    aliceDb, aliceConversation, validDirectConversationPayload()
+  ));
+  const bobInbox = bobDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId);
+  const aliceInbox = aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("direct_message_inbox").doc(conversationId);
+
+  // Older inbox rows without a read marker stay readable and can acquire one on first read.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("social_graph").doc(BOB_UID)
+      .collection("direct_message_inbox").doc(conversationId)
+      .update({ lastReadMessageId: firebase.firestore.FieldValue.delete() });
+  });
+  const legacyEntry = await assertSucceeds(bobInbox.get());
+  assert.equal("lastReadMessageId" in legacyEntry.data(), false);
+  await assertFails(aliceDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId).get());
+  await assertFails(eveDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId).get());
+  await assertFails(anonymousDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId).get());
+
+  const firstMessageId = "r".repeat(20);
+  await assertSucceeds(batchDirectMessage(
+    aliceDb, aliceConversation, firstMessageId, validDirectMessagePayload(ALICE_UID, "Hola, Bob")
+  ));
+  await assertFails(aliceInbox.update({ lastReadMessageId: firstMessageId }));
+  await assertFails(bobInbox.update({ lastReadMessageId: "x".repeat(20) }));
+  await assertFails(bobInbox.update({
+    lastReadMessageId: firstMessageId,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(bobInbox.update({ lastReadMessageId: firstMessageId, privateField: true }));
+  await assertSucceeds(bobInbox.update({ lastReadMessageId: firstMessageId }));
+  assert.equal((await assertSucceeds(bobInbox.get())).data().lastReadMessageId, firstMessageId);
+  assert.equal((await assertSucceeds(aliceInbox.get())).data().lastReadMessageId, "");
+  await assertFails(aliceDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId)
+    .update({ lastReadMessageId: firstMessageId }));
+
+  const secondMessageId = "s".repeat(20);
+  await assertSucceeds(batchDirectMessage(
+    aliceDb, aliceConversation, secondMessageId, validDirectMessagePayload(ALICE_UID, "Otro mensaje")
+  ));
+  assert.equal((await assertSucceeds(bobInbox.get())).data().lastReadMessageId, firstMessageId);
+  await assertFails(bobInbox.update({ lastReadMessageId: firstMessageId }));
+  await assertFails(bobInbox.update({ lastReadMessageId: "q".repeat(20) }));
+  await assertSucceeds(bobInbox.update({ lastReadMessageId: secondMessageId }));
+
+  const ownMessageId = "t".repeat(20);
+  await assertSucceeds(batchDirectMessage(
+    bobDb, bobConversation, ownMessageId, validDirectMessagePayload(BOB_UID, "Respuesta")
+  ));
+  await assertFails(bobInbox.update({ lastReadMessageId: ownMessageId }));
+  await assertFails(eveDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId)
+    .update({ lastReadMessageId: ownMessageId }));
 });
 
 test("Direct-message canonical IDs accept the full 260-character valid UID pair", async () => {

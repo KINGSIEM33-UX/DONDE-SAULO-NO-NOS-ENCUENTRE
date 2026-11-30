@@ -3,6 +3,7 @@ package com.example.ui
 import com.example.data.DirectConversation
 import com.example.data.DirectMessage
 import com.example.data.DirectMessageDataSource
+import com.example.data.DirectMessageInboxConversation
 import com.example.data.directConversationId
 import com.google.firebase.Timestamp
 import kotlinx.coroutines.CompletableDeferred
@@ -41,9 +42,9 @@ class DirectMessagesViewModelTest {
         val repository = FakeDirectMessageRepository()
         val viewModel = DirectMessagesViewModel(repository, session)
         val oldConversation = conversation("alice_123", "carol_789")
-        repository.inboxFor("alice_123").value = listOf(oldConversation)
+        repository.inboxFor("alice_123").value = listOf(DirectMessageInboxConversation(oldConversation, false))
         runCurrent()
-        assertEquals(listOf(oldConversation), viewModel.state.value.conversations)
+        assertEquals(listOf(DirectMessageInboxConversation(oldConversation, false)), viewModel.state.value.conversations)
 
         val pendingOpen = CompletableDeferred<Result<DirectConversation>>()
         repository.openResult = pendingOpen
@@ -112,6 +113,42 @@ class DirectMessagesViewModelTest {
         assertFalse(viewModel.state.value.isOpening)
         assertTrue(viewModel.state.value.actionMessage.orEmpty().contains("bloqueo"))
     }
+
+    @Test
+    fun observingLatestIncomingMessageMarksOnlyThatMessageRead() = runTest(mainDispatcherRule.dispatcher) {
+        val session = FakeDirectMessagesSession("alice_123")
+        val repository = FakeDirectMessageRepository()
+        val viewModel = DirectMessagesViewModel(repository, session)
+        val olderIncoming = DirectMessage(
+            id = "a".repeat(20),
+            senderId = "bob_456",
+            text = "Mensaje anterior",
+            createdAt = Timestamp(Date(1_699_999_000_000))
+        )
+        val incoming = DirectMessage(
+            id = "m".repeat(20),
+            senderId = "bob_456",
+            text = "Hola, Alice",
+            createdAt = Timestamp(Date(1_700_000_000_000))
+        )
+        repository.messagesByConversation[directConversationId("alice_123", "bob_456")] =
+            listOf(olderIncoming, incoming)
+        repository.openResult = CompletableDeferred(Result.success(
+            conversation(
+                "alice_123", "bob_456",
+                lastMessageId = incoming.id,
+                lastMessageText = incoming.text,
+                lastMessageSenderId = incoming.senderId
+            )
+        ))
+
+        viewModel.openConversation("bob_456")
+        advanceUntilIdle()
+
+        assertEquals(listOf(Triple(
+            directConversationId("alice_123", "bob_456"), incoming.id, "alice_123"
+        )), repository.markedReadRequests)
+    }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -146,13 +183,15 @@ private class FakeDirectMessagesSession(initialUserId: String?) : DirectMessages
 }
 
 private class FakeDirectMessageRepository : DirectMessageDataSource {
-    private val inboxes = mutableMapOf<String, MutableStateFlow<List<DirectConversation>>>()
+    private val inboxes = mutableMapOf<String, MutableStateFlow<List<DirectMessageInboxConversation>>>()
+    val messagesByConversation = mutableMapOf<String, List<DirectMessage>>()
+    val markedReadRequests = mutableListOf<Triple<String, String, String>>()
     var openResult: CompletableDeferred<Result<DirectConversation>>? = null
     var sendResult: CompletableDeferred<Result<Unit>>? = null
     var openRequests: Int = 0
         private set
 
-    fun inboxFor(userId: String): MutableStateFlow<List<DirectConversation>> =
+    fun inboxFor(userId: String): MutableStateFlow<List<DirectMessageInboxConversation>> =
         inboxes.getOrPut(userId) { MutableStateFlow(emptyList()) }
 
     override suspend fun openConversation(peerId: String, userId: String): Result<DirectConversation> {
@@ -161,10 +200,11 @@ private class FakeDirectMessageRepository : DirectMessageDataSource {
         return withContext(NonCancellable) { result.await() }
     }
 
-    override fun observeConversations(userId: String): StateFlow<List<DirectConversation>> = inboxFor(userId).asStateFlow()
+    override fun observeConversations(userId: String): StateFlow<List<DirectMessageInboxConversation>> =
+        inboxFor(userId).asStateFlow()
 
     override fun observeMessages(conversationId: String, userId: String) =
-        kotlinx.coroutines.flow.flowOf(emptyList<DirectMessage>())
+        kotlinx.coroutines.flow.flowOf(messagesByConversation[conversationId].orEmpty())
 
     override suspend fun sendMessage(
         conversationId: String,
@@ -174,9 +214,24 @@ private class FakeDirectMessageRepository : DirectMessageDataSource {
         val result = sendResult ?: return Result.success(Unit)
         return withContext(NonCancellable) { result.await() }
     }
+
+    override suspend fun markConversationRead(
+        conversationId: String,
+        messageId: String,
+        userId: String
+    ): Result<Unit> {
+        markedReadRequests += Triple(conversationId, messageId, userId)
+        return Result.success(Unit)
+    }
 }
 
-private fun conversation(first: String, second: String): DirectConversation {
+private fun conversation(
+    first: String,
+    second: String,
+    lastMessageId: String = "",
+    lastMessageText: String = "",
+    lastMessageSenderId: String = ""
+): DirectConversation {
     val ordered = listOf(first, second).sorted()
     val timestamp = Timestamp(Date(1_700_000_000_000))
     return DirectConversation(
@@ -184,9 +239,9 @@ private fun conversation(first: String, second: String): DirectConversation {
         schemaVersion = 1L,
         participantIds = ordered,
         participantNames = mapOf(first to "Alice", second to "Bob"),
-        lastMessageId = "",
-        lastMessageText = "",
-        lastMessageSenderId = "",
+        lastMessageId = lastMessageId,
+        lastMessageText = lastMessageText,
+        lastMessageSenderId = lastMessageSenderId,
         createdAt = timestamp,
         updatedAt = timestamp
     )

@@ -113,7 +113,7 @@ class DirectMessageModelsTest {
     }
 
     @Test
-    fun inboxIndexContainsOnlyCanonicalPeerAndUpdatedAt() {
+    fun inboxIndexContainsOnlyCanonicalPeerAndPrivateReadMarker() {
         val conversationId = directConversationId("alice_123", "bob_456")
         val entry = DirectMessageInboxEntry.fromStoredFields(
             conversationId,
@@ -121,12 +121,25 @@ class DirectMessageModelsTest {
                 "conversationId" to conversationId,
                 "ownerId" to "alice_123",
                 "peerId" to "bob_456",
-                "updatedAt" to Timestamp.now()
+                "updatedAt" to Timestamp.now(),
+                "lastReadMessageId" to "m".repeat(20)
             )
         )
         assertTrue(entry.belongsTo("alice_123"))
         assertFalse(entry.belongsTo("bob_456"))
         assertEquals("bob_456", entry.peerId)
+        assertEquals("m".repeat(20), entry.lastReadMessageId)
+        assertEquals(mapOf("lastReadMessageId" to "m".repeat(20)),
+            DirectMessageInboxEntry.toMarkReadMap("m".repeat(20)))
+        assertEquals("", DirectMessageInboxEntry.fromStoredFields(
+            conversationId,
+            mapOf(
+                "conversationId" to conversationId,
+                "ownerId" to "alice_123",
+                "peerId" to "bob_456",
+                "updatedAt" to Timestamp.now()
+            )
+        ).lastReadMessageId)
     }
 
     @Test(expected = IllegalArgumentException::class)

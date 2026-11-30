@@ -936,14 +936,49 @@ service cloud.firestore {
     function isDirectMessageInboxEntry(data, ownerId, peerId, conversationId, parentData) {
       let firstUserId = ownerId < peerId ? ownerId : peerId;
       let secondUserId = ownerId < peerId ? peerId : ownerId;
-      return data.keys().hasOnly(['conversationId', 'ownerId', 'peerId', 'updatedAt']) &&
-             data.keys().size() == 4 &&
+      return data.keys().hasAll(['conversationId', 'ownerId', 'peerId', 'updatedAt']) &&
+             data.keys().hasOnly([
+               'conversationId', 'ownerId', 'peerId', 'updatedAt', 'lastReadMessageId'
+             ]) &&
+             (data.keys().size() == 4 ||
+              (data.keys().size() == 5 && data.lastReadMessageId is string &&
+               (data.lastReadMessageId == '' || isValidDirectMessageId(data.lastReadMessageId)))) &&
              data.conversationId == conversationId && data.ownerId == ownerId &&
              data.peerId == peerId && isValidId(ownerId) && isValidId(peerId) && ownerId != peerId &&
              isValidDirectMessageConversationId(conversationId, firstUserId, secondUserId) &&
              parentData.participantIds is list && parentData.participantIds.size() == 2 &&
              ownerId in parentData.participantIds && peerId in parentData.participantIds &&
              data.updatedAt is timestamp && data.updatedAt == parentData.updatedAt;
+    }
+
+    function isDirectMessageInboxActivityUpdate(dataBefore, dataAfter, parentAfter) {
+      let changed = dataAfter.diff(dataBefore).affectedKeys();
+      return changed.hasOnly(['updatedAt']) && changed.hasAny(['updatedAt']) &&
+             dataAfter.get('lastReadMessageId', '') == dataBefore.get('lastReadMessageId', '') &&
+             dataAfter.updatedAt == parentAfter.updatedAt;
+    }
+
+    function isDirectMessageInboxReadUpdate(dataBefore, dataAfter, ownerId, parentData) {
+      let changed = dataAfter.diff(dataBefore).affectedKeys();
+      return request.auth.uid == ownerId &&
+             changed.hasOnly(['lastReadMessageId']) && changed.hasAny(['lastReadMessageId']) &&
+             dataAfter.keys().hasAny(['lastReadMessageId']) &&
+             dataAfter.lastReadMessageId == parentData.lastMessageId &&
+             parentData.lastMessageId != '' && parentData.lastMessageSenderId != ownerId &&
+             dataAfter.updatedAt == dataBefore.updatedAt &&
+             hasNoDirectMessageBlock(parentData);
+    }
+
+    function canUpdateDirectMessageInbox(dataBefore, dataAfter, ownerId, conversationId) {
+      let parentPath = /databases/$(database)/documents/direct_conversations/$(conversationId);
+      let parentData = get(parentPath).data;
+      let parentAfterData = getAfter(parentPath).data;
+      return isSignedIn() && isValidId(ownerId) && exists(parentPath) && existsAfter(parentPath) &&
+             isDirectMessageInboxEntry(
+               dataAfter, ownerId, dataBefore.peerId, conversationId, parentAfterData
+             ) && request.auth.uid in parentData.participantIds &&
+             (isDirectMessageInboxActivityUpdate(dataBefore, dataAfter, parentAfterData) ||
+              isDirectMessageInboxReadUpdate(dataBefore, dataAfter, ownerId, parentData));
     }
 
     function isValidNewDirectMessageConversation(data, conversationId) {
@@ -1529,24 +1564,12 @@ service cloud.firestore {
                        request.auth.uid in getAfter(
                          /databases/$(database)/documents/direct_conversations/$(conversationId)
                        ).data.participantIds &&
+                       incoming().get('lastReadMessageId', '') == '' &&
                        isDirectMessageInboxEntry(
                          incoming(), ownerId, incoming().peerId, conversationId,
                          getAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)).data
                        );
-      allow update: if isSignedIn() && isValidId(ownerId) &&
-                       exists(/databases/$(database)/documents/direct_conversations/$(conversationId)) &&
-                       existsAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)) &&
-                       request.auth.uid in get(
-                         /databases/$(database)/documents/direct_conversations/$(conversationId)
-                       ).data.participantIds &&
-                       isDirectMessageInboxEntry(
-                         incoming(), ownerId, existing().peerId, conversationId,
-                         getAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)).data
-                       ) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']) &&
-                       incoming().updatedAt == getAfter(
-                         /databases/$(database)/documents/direct_conversations/$(conversationId)
-                       ).data.updatedAt;
+      allow update: if canUpdateDirectMessageInbox(existing(), incoming(), ownerId, conversationId);
       allow delete: if false;
     }
 
