@@ -1,0 +1,75 @@
+const {
+  initializeTestEnvironment,
+  assertFails,
+  assertSucceeds,
+} = require("@firebase/rules-unit-testing");
+const { test, before, after, beforeEach } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+
+let testEnv;
+const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
+const ALICE_UID = "alice_123";
+const BOB_UID = "bob_456";
+const STORAGE_HOST = process.env.FIREBASE_STORAGE_EMULATOR_HOST;
+if (!STORAGE_HOST) {
+  throw new Error("FIREBASE_STORAGE_EMULATOR_HOST must be set explicitly for Storage Rules tests.");
+}
+const [storageHost, storagePortText] = STORAGE_HOST.split(":");
+const storagePort = Number(storagePortText);
+if (!storageHost || !Number.isInteger(storagePort) || storagePort < 1 || storagePort > 65535) {
+  throw new Error("FIREBASE_STORAGE_EMULATOR_HOST must use host:port format.");
+}
+
+before(async () => {
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    storage: {
+      rules: fs.readFileSync("./storage.rules", "utf8"),
+      host: storageHost,
+      port: storagePort,
+    },
+  });
+});
+
+after(async () => {
+  if (testEnv) await testEnv.cleanup();
+});
+
+beforeEach(async () => {
+  if (testEnv) await testEnv.clearStorage();
+});
+
+test("Public post images are owner-written, authenticated-readable, bounded and owner-deletable", async () => {
+  const postId = `public_post_${"a".repeat(32)}`;
+  const path = `public-posts/${ALICE_UID}/${postId}/image`;
+  const alice = testEnv.authenticatedContext(ALICE_UID).storage();
+  const bob = testEnv.authenticatedContext(BOB_UID).storage();
+  const anonymous = testEnv.unauthenticatedContext().storage();
+  const imageRef = alice.ref(path);
+
+  await assertSucceeds(imageRef.put(
+    new Uint8Array([0xFF, 0xD8, 0xFF, 0x00]),
+    { contentType: "image/jpeg" }
+  ));
+  await assertSucceeds(bob.ref(path).getDownloadURL());
+  await assertFails(anonymous.ref(path).getDownloadURL());
+  await assertFails(bob.ref(path).put(
+    new Uint8Array([0xFF, 0xD8, 0xFF]),
+    { contentType: "image/jpeg" }
+  ));
+  await assertFails(alice.ref(`public-posts/${ALICE_UID}/not-a-public-post/image`).put(
+    new Uint8Array([0xFF, 0xD8, 0xFF]),
+    { contentType: "image/jpeg" }
+  ));
+  await assertFails(alice.ref(path).put(
+    new Uint8Array([0x00, 0x01]),
+    { contentType: "image/gif" }
+  ));
+  await assertFails(alice.ref(`public-posts/${ALICE_UID}/public_post_${"b".repeat(32)}/image`).put(
+    new Uint8Array(8 * 1024 * 1024 + 1),
+    { contentType: "image/png" }
+  ));
+  await assertFails(bob.ref(path).delete());
+  await assertSucceeds(imageRef.delete());
+});

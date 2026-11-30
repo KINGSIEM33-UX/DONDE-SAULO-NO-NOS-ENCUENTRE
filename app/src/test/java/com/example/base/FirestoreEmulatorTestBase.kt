@@ -6,6 +6,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.storage.FirebaseStorage
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.FirebaseFirestoreSettings
@@ -44,6 +45,10 @@ abstract class FirestoreEmulatorTestBase {
             "FIREBASE_AUTH_EMULATOR_HOST",
             "127.0.0.1:9098"
         )
+        val (storageHost, storagePort) = parseEmulatorEndpoint(
+            "FIREBASE_STORAGE_EMULATOR_HOST",
+            "127.0.0.1:9296"
+        )
 
         val app = if (FirebaseApp.getApps(context).isEmpty()) {
             val newApp = FirebaseApp.initializeApp(
@@ -52,6 +57,7 @@ abstract class FirestoreEmulatorTestBase {
                     .setApplicationId("com.aistudio.dondesaulo.vuxmjr")
                     .setProjectId(PROJECT_ID)
                     .setApiKey("fake-api-key-for-emulator")
+                    .setStorageBucket("demo-no-project.appspot.com")
                     .build()
             )
             val newFirestore = FirebaseFirestore.getInstance(newApp)
@@ -62,6 +68,7 @@ abstract class FirestoreEmulatorTestBase {
 
             val newAuth = FirebaseAuth.getInstance(newApp)
             newAuth.useEmulator(authHost, authPort)
+            FirebaseStorage.getInstance(newApp).useEmulator(storageHost, storagePort)
             newApp
         } else {
             FirebaseApp.getInstance()

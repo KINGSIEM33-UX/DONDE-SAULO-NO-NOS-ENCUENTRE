@@ -3077,6 +3077,37 @@ test("Public text posts use an independent public collection with strict author 
   const publicPosts = aliceDb.collection("public_posts");
   const postRef = publicPosts.doc(PUBLIC_POST_ID);
   await assertSucceeds(postRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+  const imagePostId = "public_post_" + "2".repeat(32);
+  const imagePostPath = `public-posts/${ALICE_UID}/${imagePostId}/image`;
+  const imagePostRef = publicPosts.doc(imagePostId);
+  await assertSucceeds(imagePostRef.set(validPublicPostPayload(ALICE_UID, "Alice", {
+    text: "",
+    imagePath: imagePostPath,
+  })));
+  await assertSucceeds(bobDb.collection("public_posts").doc(imagePostId).get());
+  await assertSucceeds(imagePostRef.update({
+    text: "",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(imagePostRef.update({
+    imagePath: `public-posts/${ALICE_UID}/${"public_post_" + "9".repeat(32)}/image`,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(publicPosts.doc("public_post_" + "3".repeat(32)).set(
+    validPublicPostPayload(ALICE_UID, "Alice", {
+      text: "Imagen sin ruta perteneciente a esta publicación",
+      imagePath: imagePostPath,
+    })
+  ));
+  await assertFails(publicPosts.doc("public_post_" + "4".repeat(32)).set(
+    validPublicPostPayload(ALICE_UID, "Alice", {
+      text: "Ruta de otra cuenta",
+      imagePath: `public-posts/${BOB_UID}/${"public_post_" + "4".repeat(32)}/image`,
+    })
+  ));
+  await assertFails(publicPosts.doc("public_post_" + "5".repeat(32)).set(
+    validPublicPostPayload(ALICE_UID, "Alice", { text: "" })
+  ));
   const feedIndexRef = aliceDb.collection("public_feed_indexes").doc(ALICE_UID);
   await assertSucceeds(feedIndexRef.set(validPublicFeedIndexPayload(ALICE_UID, [PUBLIC_POST_ID])));
   const feedIndex = await assertSucceeds(bobDb.collection("public_feed_indexes").doc(ALICE_UID).get());

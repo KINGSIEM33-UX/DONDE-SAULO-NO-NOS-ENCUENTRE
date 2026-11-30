@@ -198,6 +198,7 @@ data class PublicPost(
     val authorName: String = "",
     val authorAvatarUrl: String = "",
     val text: String = "",
+    val imagePath: String = "",
     val visibility: String = PUBLIC_VISIBILITY,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -207,18 +208,31 @@ data class PublicPost(
             isValidSocialId(authorId) && authorName.isNotBlank() && authorName.length <= PublicProfile.MAX_USERNAME_LENGTH &&
             authorAvatarUrl.length <= PublicProfile.MAX_AVATAR_URL_LENGTH &&
             (authorAvatarUrl.isBlank() || PublicProfile.sanitizePublicAvatarUrl(authorAvatarUrl) == authorAvatarUrl) &&
-            text.isNotBlank() && text.length <= MAX_TEXT_LENGTH && visibility == PUBLIC_VISIBILITY
+            text.length <= MAX_TEXT_LENGTH && (text.isNotBlank() || imagePath.isNotBlank()) &&
+            (imagePath.isBlank() || imagePath == imageStoragePath(authorId, id)) &&
+            visibility == PUBLIC_VISIBILITY
 
-    fun toCreateMap(authenticatedUserId: String, publicProfile: PublicProfile, content: String): Map<String, Any> {
+    fun toCreateMap(
+        authenticatedUserId: String,
+        publicProfile: PublicProfile,
+        content: String,
+        postImagePath: String = ""
+    ): Map<String, Any> {
         val uid = authenticatedUserId.trim()
         val cleanText = content.trim()
+        val cleanImagePath = postImagePath.trim()
         require(isValidSocialId(uid) && publicProfile.belongsTo(uid)) {
             "Activa tu perfil público antes de publicar"
         }
-        require(cleanText.isNotBlank() && cleanText.length <= MAX_TEXT_LENGTH) {
-            "La publicación debe tener entre 1 y $MAX_TEXT_LENGTH caracteres"
+        require(cleanText.length <= MAX_TEXT_LENGTH && (cleanText.isNotBlank() ||
+            (isValidPublicPostId(id) && cleanImagePath == imageStoragePath(uid, id)))
+        ) {
+            "Escribe un texto o añade una imagen; el texto no puede superar $MAX_TEXT_LENGTH caracteres"
         }
-        return mapOf(
+        require(cleanImagePath.isBlank() ||
+            (isValidPublicPostId(id) && cleanImagePath == imageStoragePath(uid, id))
+        ) { "La ruta de imagen de la publicación no es válida" }
+        val payload = mutableMapOf<String, Any>(
             "schemaVersion" to CURRENT_SCHEMA_VERSION,
             "authorId" to uid,
             "authorName" to publicProfile.username.trim().take(PublicProfile.MAX_USERNAME_LENGTH).ifBlank { "Usuario" },
@@ -228,12 +242,14 @@ data class PublicPost(
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         )
+        if (cleanImagePath.isNotBlank()) payload["imagePath"] = cleanImagePath
+        return payload
     }
 
-    fun toEditUpdateMap(content: String): Map<String, Any> {
+    fun toEditUpdateMap(content: String, allowBlank: Boolean = false): Map<String, Any> {
         val cleanText = content.trim()
-        require(cleanText.isNotBlank() && cleanText.length <= MAX_TEXT_LENGTH) {
-            "La publicación debe tener entre 1 y $MAX_TEXT_LENGTH caracteres"
+        require((cleanText.isNotBlank() || allowBlank) && cleanText.length <= MAX_TEXT_LENGTH) {
+            "Escribe un texto de hasta $MAX_TEXT_LENGTH caracteres"
         }
         return mapOf(
             "text" to cleanText,
@@ -245,6 +261,15 @@ data class PublicPost(
         const val CURRENT_SCHEMA_VERSION = 1L
         const val PUBLIC_VISIBILITY = "PUBLIC"
         const val MAX_TEXT_LENGTH = 2000
+        const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
+        val ALLOWED_IMAGE_CONTENT_TYPES = setOf("image/jpeg", "image/png", "image/webp")
+
+        fun imageStoragePath(authorId: String, postId: String): String {
+            require(isValidSocialId(authorId) && isValidPublicPostId(postId)) {
+                "La ruta de imagen de la publicación no es válida"
+            }
+            return "public-posts/$authorId/$postId/image"
+        }
     }
 }
 
@@ -638,6 +663,7 @@ data class PublicPostEditState(
     val postId: String? = null,
     val originalText: String = "",
     val draft: String = "",
+    val allowBlankText: Boolean = false,
     val isSaving: Boolean = false,
     val message: String? = null,
     val sessionGeneration: Long = 0L

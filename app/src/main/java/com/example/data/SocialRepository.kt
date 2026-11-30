@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.util.Log
 import com.example.R
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.CollectionReference
@@ -12,8 +13,14 @@ import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.Source
+import com.google.firebase.storage.FirebaseStorage
+import com.google.firebase.storage.StorageException
+import com.google.firebase.storage.StorageMetadata
+import com.google.firebase.storage.StorageReference
+import com.google.firebase.storage.UploadTask
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -1528,7 +1535,9 @@ class SocialRepository(
     }
 
     private fun DocumentSnapshot.toValidPublicPost(postId: String): PublicPost {
-        require(data?.keys == PUBLIC_POST_FIELDS) { "La publicación pública contiene campos no válidos" }
+        require(data?.keys == PUBLIC_POST_FIELDS || data?.keys == PUBLIC_POST_IMAGE_FIELDS) {
+            "La publicación pública contiene campos no válidos"
+        }
         val post = toObject(PublicPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
             ?: error("La publicación pública no es válida")
         require(post.id == postId && post.isValidPublicPost() && post.createdAt != null &&
@@ -2245,12 +2254,16 @@ class SocialRepository(
                         }
                     }
                     emit(posts.sortedWith(publicPostNewestFirstComparator).take(pageSize * PUBLIC_FEED_MAX_BATCHES))
+                    }
                 }
             }
-        }
     }
 
-    suspend fun createPublicPost(text: String, userId: String = requireUserId()): Result<String> {
+    suspend fun createPublicPost(
+        text: String,
+        userId: String = requireUserId(),
+        image: PublicPostImagePayload? = null
+    ): Result<String> {
         return try {
             val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
             check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
@@ -2258,26 +2271,52 @@ class SocialRepository(
             val postId = "public_post_${UUID.randomUUID().toString().replace("-", "") }"
             val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(postId)
             val feedIndexRef = db.collection(PUBLIC_FEED_INDEXES_COLLECTION).document(cleanUserId)
-            db.runTransaction { tx ->
-                val profileSnapshot = tx.get(profileRef)
-                val feedIndexSnapshot = tx.get(feedIndexRef)
-                val profile = profileSnapshot.toObject(
-                    PublicProfile::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                )?.takeIf { it.belongsTo(cleanUserId) }
-                    ?: error("Activa tu perfil público antes de publicar")
-                val feedIndex = if (feedIndexSnapshot.exists()) {
-                    feedIndexSnapshot.toPublicFeedIndexOrNull(cleanUserId)
-                        ?: error("El índice del feed público no es válido")
-                } else PublicFeedIndex(id = cleanUserId, authorId = cleanUserId)
-                val nextPostIds = (listOf(postId) + feedIndex.postIds.filterNot { it == postId })
-                    .take(PublicFeedIndex.MAX_POST_IDS)
-                tx.set(postRef, PublicPost().toCreateMap(cleanUserId, profile, text))
-                tx.set(
-                    feedIndexRef,
-                    PublicFeedIndex.toCreateMap(cleanUserId, nextPostIds, feedIndex.accessGeneration)
-                )
-            }.await()
+            val imagePath = image?.let { PublicPost.imageStoragePath(cleanUserId, postId) }.orEmpty()
+            var imageRef: StorageReference? = null
+            var uploadTask: UploadTask? = null
+            var postCommitted = false
+            try {
+                if (image != null) {
+                    imageRef = FirebaseStorage.getInstance().reference.child(imagePath)
+                    uploadTask = imageRef.putBytes(
+                        image.bytes,
+                        StorageMetadata.Builder().setContentType(image.contentType).build()
+                    )
+                    uploadTask.await()
+                }
+                db.runTransaction { tx ->
+                    val profileSnapshot = tx.get(profileRef)
+                    val feedIndexSnapshot = tx.get(feedIndexRef)
+                    val profile = profileSnapshot.toObject(
+                        PublicProfile::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )?.takeIf { it.belongsTo(cleanUserId) }
+                        ?: error("Activa tu perfil público antes de publicar")
+                    val feedIndex = if (feedIndexSnapshot.exists()) {
+                        feedIndexSnapshot.toPublicFeedIndexOrNull(cleanUserId)
+                            ?: error("El índice del feed público no es válido")
+                    } else PublicFeedIndex(id = cleanUserId, authorId = cleanUserId)
+                    val nextPostIds = (listOf(postId) + feedIndex.postIds.filterNot { it == postId })
+                        .take(PublicFeedIndex.MAX_POST_IDS)
+                    tx.set(postRef, PublicPost(id = postId).toCreateMap(cleanUserId, profile, text, imagePath))
+                    tx.set(
+                        feedIndexRef,
+                        PublicFeedIndex.toCreateMap(cleanUserId, nextPostIds, feedIndex.accessGeneration)
+                    )
+                }.await()
+                postCommitted = true
+            } catch (e: CancellationException) {
+                uploadTask?.cancel()
+                if (!postCommitted && imageRef != null) {
+                    cleanupUncommittedPublicPostImage(imageRef, postRef, imagePath)
+                }
+                throw e
+            } catch (e: Exception) {
+                if (!postCommitted && imageRef != null) {
+                    cleanupUncommittedPublicPostImage(imageRef, postRef, imagePath)
+                }
+                throw e
+            }
             Result.success(postId)
         } catch (e: CancellationException) {
             throw e
@@ -2287,6 +2326,18 @@ class SocialRepository(
         }
     }
 
+    private suspend fun cleanupUncommittedPublicPostImage(
+        imageRef: StorageReference,
+        postRef: com.google.firebase.firestore.DocumentReference,
+        imagePath: String
+    ) = withContext(NonCancellable) {
+        val postSnapshot = runCatching { postRef.get(Source.SERVER).await() }.getOrNull()
+        if (postSnapshot == null ||
+            (postSnapshot.exists() && postSnapshot.getString("imagePath") == imagePath)
+        ) return@withContext
+        runCatching { imageRef.delete().await() }
+    }
+
     suspend fun editPublicPost(postId: String, text: String, userId: String = requireUserId()): Result<PublicPost> {
         return try {
             val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
@@ -2294,8 +2345,8 @@ class SocialRepository(
             require(isValidPublicPostId(cleanPostId)) { "La publicación no es válida" }
             check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
             val cleanText = text.trim()
-            require(cleanText.isNotBlank() && cleanText.length <= PublicPost.MAX_TEXT_LENGTH) {
-                "La publicación debe tener entre 1 y ${PublicPost.MAX_TEXT_LENGTH} caracteres"
+            require(cleanText.length <= PublicPost.MAX_TEXT_LENGTH) {
+                "El texto no puede superar ${PublicPost.MAX_TEXT_LENGTH} caracteres"
             }
             val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
             // Tombstones are intentionally unreadable; the post update rule checks their existence atomically.
@@ -2308,7 +2359,7 @@ class SocialRepository(
                 check(existing.authorId == cleanUserId && existing.isValidPublicPost()) {
                     "Solo puedes editar tus propias publicaciones públicas disponibles"
                 }
-                tx.update(postRef, existing.toEditUpdateMap(cleanText))
+                tx.update(postRef, existing.toEditUpdateMap(cleanText, allowBlank = existing.imagePath.isNotBlank()))
             }.await()
             val updatedSnapshot = postRef.get(Source.SERVER).await()
             val updatedPost = updatedSnapshot.toObject(
@@ -2333,6 +2384,7 @@ class SocialRepository(
             val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
             val tombstoneRef = db.collection(PUBLIC_POST_TOMBSTONES_COLLECTION).document(cleanPostId)
             val feedIndexRef = db.collection(PUBLIC_FEED_INDEXES_COLLECTION).document(cleanUserId)
+            var imagePathToDelete = ""
             db.runTransaction { tx ->
                 val snapshot = tx.get(postRef)
                 val feedIndexSnapshot = tx.get(feedIndexRef)
@@ -2344,6 +2396,7 @@ class SocialRepository(
                 check(post.authorId == cleanUserId && post.isValidPublicPost()) {
                     "Solo puedes borrar tus propias publicaciones públicas"
                 }
+                imagePathToDelete = post.imagePath
                 val feedIndex = if (feedIndexSnapshot.exists()) {
                     feedIndexSnapshot.toPublicFeedIndexOrNull(cleanUserId)
                         ?: error("El índice del feed público no es válido")
@@ -2361,6 +2414,13 @@ class SocialRepository(
                     )
                 }
             }.await()
+            if (imagePathToDelete.isNotBlank()) {
+                try {
+                    FirebaseStorage.getInstance().reference.child(imagePathToDelete).delete().await()
+                } catch (error: StorageException) {
+                    if (error.errorCode != StorageException.ERROR_OBJECT_NOT_FOUND) throw error
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -2885,6 +2945,7 @@ class SocialRepository(
             "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "text", "visibility",
             "createdAt", "updatedAt"
         )
+        private val PUBLIC_POST_IMAGE_FIELDS = PUBLIC_POST_FIELDS + "imagePath"
         private val PRIVATE_SAVED_PUBLIC_POST_FIELDS = setOf(
             "schemaVersion", "userId", "postId", "savedAt"
         )

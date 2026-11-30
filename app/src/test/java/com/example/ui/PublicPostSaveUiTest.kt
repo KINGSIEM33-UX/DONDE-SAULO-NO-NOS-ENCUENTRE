@@ -40,6 +40,39 @@ class PublicPostSaveUiTest {
     val composeTestRule = createComposeRule()
 
     @Test
+    fun imageOnlyPublicPostRendersAnAccessibleImageSlot() {
+        val postId = "public_post_${"c".repeat(32)}"
+        val post = PublicPost(
+            id = postId,
+            authorId = "owner_123",
+            authorName = "Propietario",
+            text = "",
+            imagePath = "public-posts/owner_123/$postId/image"
+        )
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicPostCard(
+                    post = post,
+                    isOwnPost = false,
+                    isDeleting = false,
+                    likeState = PublicPostLikeState(PublicPostLikeStatus.READY),
+                    accountKey = "viewer_123",
+                    onLoadLike = {},
+                    onToggleLike = {},
+                    onDelete = {},
+                    imageUrlLoader = { throw IllegalStateException("offline test") }
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("public_post_image_$postId").assertIsDisplayed()
+        composeTestRule.onNodeWithText("No se pudo cargar la foto.").assertIsDisplayed()
+        composeTestRule.onNodeWithText("").assertDoesNotExist()
+    }
+
+    @Test
     fun cardLoadsSaveStateAndOffersRetryAndToggle() {
         val loads = AtomicInteger(0)
         val toggles = AtomicInteger(0)

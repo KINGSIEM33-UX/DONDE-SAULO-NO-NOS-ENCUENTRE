@@ -1,4 +1,4 @@
-name: Firestore rules (emulator)
+name: Firestore and Storage rules (emulators)
 
 on:
   push:
@@ -6,14 +6,18 @@ on:
     paths:
       - 'firestore.rules'
       - 'firestore.test.js'
-      - 'firebase.ci.json'
+      - 'storage.rules'
+      - 'storage.test.js'
+      - 'firebase.public-post-media.test.json'
       - 'package.json'
       - '.github/workflows/firestore-emulator-ci.yml'
   pull_request:
     paths:
       - 'firestore.rules'
       - 'firestore.test.js'
-      - 'firebase.ci.json'
+      - 'storage.rules'
+      - 'storage.test.js'
+      - 'firebase.public-post-media.test.json'
       - 'package.json'
       - '.github/workflows/firestore-emulator-ci.yml'
   workflow_dispatch:
@@ -27,7 +31,8 @@ jobs:
     env:
       FIREBASE_PROJECT: demo-adora-firestore-ci
       GCP_PROJECT: demo-adora-firestore-ci
-      FIRESTORE_EMULATOR_HOST: 127.0.0.1:8085
+      FIRESTORE_EMULATOR_HOST: 127.0.0.1:8186
+      FIREBASE_STORAGE_EMULATOR_HOST: 127.0.0.1:9296
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -40,5 +45,5 @@ jobs:
       - name: Install pinned test and emulator CLI dependencies
         run: npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund
 
-      - name: Run Firestore rules tests in the emulator
-        run: npx --no-install firebase emulators:exec --config firebase.ci.json --project "$FIREBASE_PROJECT" "node --test firestore.test.js"
+      - name: Run Firestore and Storage rules tests in isolated emulators
+        run: npx --no-install firebase emulators:exec --config firebase.public-post-media.test.json --project "$FIREBASE_PROJECT" "node --test firestore.test.js storage.test.js"

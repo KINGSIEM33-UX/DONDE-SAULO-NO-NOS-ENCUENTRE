@@ -1097,6 +1097,11 @@ service cloud.firestore {
              (request.auth.uid == authorId || !isPublicBlockBetween(request.auth.uid, authorId));
     }
 
+    function isValidPublicPostImagePath(data, postId) {
+      return ('imagePath' in data) && data.imagePath is string &&
+             data.imagePath == 'public-posts/' + data.authorId + '/' + postId + '/image';
+    }
+
     // Reads validate stored shape; create/edit rules below bind write timestamps to request.time.
     function isValidPublicPost(data, postId) {
       return data.keys().hasAll([
@@ -1105,14 +1110,16 @@ service cloud.firestore {
              ]) &&
              data.keys().hasOnly([
                'schemaVersion', 'authorId', 'authorName', 'authorAvatarUrl', 'text', 'visibility',
-               'createdAt', 'updatedAt'
+               'createdAt', 'updatedAt', 'imagePath'
              ]) &&
              isValidPublicPostId(postId) && data.schemaVersion == 1 &&
              isValidId(data.authorId) &&
              data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
              isSafePublicAvatarUrl(data.authorAvatarUrl) &&
-             data.text is string && data.text.matches('(?s).*\\S.*') &&
-             data.text.size() >= 1 && data.text.size() <= 2000 &&
+             data.text is string && data.text.size() <= 2000 &&
+             ((data.text.matches('(?s).*\\S.*') && data.text.size() >= 1) ||
+              isValidPublicPostImagePath(data, postId)) &&
+             (!('imagePath' in data) || isValidPublicPostImagePath(data, postId)) &&
              data.visibility == 'PUBLIC' &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;

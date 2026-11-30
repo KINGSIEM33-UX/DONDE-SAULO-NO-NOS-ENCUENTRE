@@ -1,6 +1,8 @@
 package com.example.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -51,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -59,8 +62,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.layout.ContentScale
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.google.firebase.storage.FirebaseStorage
+import kotlinx.coroutines.tasks.await
+import android.net.Uri
 import com.example.data.PublicContentReportReason
 import com.example.data.PublicContentReportState
 import com.example.data.PublicContentReportSubmission
@@ -156,12 +163,17 @@ fun PublicSocialScreen(
     val profileDetail by viewModel.publicProfileDetailState.collectAsStateWithLifecycle()
     val profileMessage by viewModel.publicProfileActionMessage.collectAsStateWithLifecycle()
     val activeUid = uid
+    val context = LocalContext.current
     val followingIds = remember(following) { following.map { it.followedId }.toSet() }
 
     var mode by remember { mutableStateOf(PublicSocialMode.FOLLOWING) }
     var draft by remember(uid) { mutableStateOf("") }
+    var selectedImageUri by remember(uid) { mutableStateOf<Uri?>(null) }
     var selectedProfileUserId by remember(uid) { mutableStateOf<String?>(null) }
     var followingManagerOpen by remember(uid) { mutableStateOf(false) }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        selectedImageUri = uri
+    }
 
     BackHandler(enabled = selectedProfileUserId != null) {
         selectedProfileUserId = null
@@ -171,7 +183,10 @@ fun PublicSocialScreen(
     }
 
     LaunchedEffect(feed.publishSuccessToken) {
-        if (feed.publishSuccessToken > 0L) draft = ""
+        if (feed.publishSuccessToken > 0L) {
+            draft = ""
+            selectedImageUri = null
+        }
     }
     LaunchedEffect(uid, selectedProfileUserId) {
         if (uid != null && selectedProfileUserId != null) {
@@ -458,15 +473,47 @@ fun PublicSocialScreen(
                     modifier = Modifier.fillMaxWidth().testTag("public_post_composer"),
                     minLines = 2,
                     maxLines = 5,
-                    label = { Text("Comparte una idea") },
-                    supportingText = { Text("Esta publicación será pública para cuentas de Adora y seguirá visible aunque retires tu perfil.") },
+                    label = { Text(if (selectedImageUri == null) "Comparte una idea" else "Añade un texto (opcional)") },
+                    supportingText = { Text("Las publicaciones son públicas para cuentas de Adora. Puedes añadir una foto de hasta 8 MB.") },
                     enabled = !feed.isPublishing
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = { imagePicker.launch("image/*") },
+                        enabled = !feed.isPublishing,
+                        modifier = Modifier.testTag("public_post_add_image")
+                    ) {
+                        Text(if (selectedImageUri == null) "Añadir foto" else "Cambiar foto")
+                    }
+                    if (selectedImageUri != null) {
+                        TextButton(
+                            onClick = { selectedImageUri = null },
+                            enabled = !feed.isPublishing,
+                            modifier = Modifier.testTag("public_post_remove_image")
+                        ) { Text("Quitar foto") }
+                    }
+                }
+                selectedImageUri?.let { imageUri ->
+                    AsyncImage(
+                        model = imageUri,
+                        contentDescription = "Vista previa de la foto de la publicación",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .testTag("public_post_image_preview")
+                    )
+                }
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("${draft.length}/${PublicPost.MAX_TEXT_LENGTH}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
                     Button(
-                        onClick = { viewModel.publishPublicPost(draft) },
-                        enabled = draft.isNotBlank() && !feed.isPublishing,
+                        onClick = { viewModel.publishPublicPost(draft, selectedImageUri, context.contentResolver) },
+                        enabled = (draft.isNotBlank() || selectedImageUri != null) && !feed.isPublishing,
                         modifier = Modifier.testTag("public_post_publish")
                     ) {
                         if (feed.isPublishing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -1120,7 +1167,10 @@ internal fun PublicPostCard(
     currentUid: String? = null,
     canComment: Boolean = false,
     commentActions: PublicPostCommentActions? = null,
-    onOpenProfile: ((String) -> Unit)? = null
+    onOpenProfile: ((String) -> Unit)? = null,
+    imageUrlLoader: suspend (String) -> String = { imagePath ->
+        FirebaseStorage.getInstance().reference.child(imagePath).downloadUrl.await().toString()
+    }
 ) {
     // A feed refresh can clear like state while LazyColumn retains this keyed card.
     // Re-run only when state becomes absent, not on loading/ready/error transitions.
@@ -1165,7 +1215,10 @@ internal fun PublicPostCard(
                     }
                 }
             }
-            Text(post.text, style = MaterialTheme.typography.bodyLarge)
+            if (post.text.isNotBlank()) Text(post.text, style = MaterialTheme.typography.bodyLarge)
+            if (post.imagePath.isNotBlank()) {
+                PublicPostImage(post.id, post.imagePath, imageUrlLoader)
+            }
             if (!isOwnPost && currentUid != null && onReportPost != null) {
                 TextButton(
                     onClick = onReportPost,
@@ -1208,6 +1261,51 @@ internal fun PublicPostCard(
                     canComment = canComment,
                     state = commentsState,
                     actions = commentActions
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PublicPostImage(
+    postId: String,
+    imagePath: String,
+    imageUrlLoader: suspend (String) -> String
+) {
+    var imageUrl by remember(postId, imagePath) { mutableStateOf<String?>(null) }
+    var failed by remember(postId, imagePath) { mutableStateOf(false) }
+    LaunchedEffect(postId, imagePath) {
+        val result = runCatching { imageUrlLoader(imagePath) }
+        imageUrl = result.getOrNull()
+        failed = result.isFailure
+    }
+    val imageModifier = Modifier
+        .fillMaxWidth()
+        .heightIn(max = 420.dp)
+        .clip(RoundedCornerShape(12.dp))
+        .testTag("public_post_image_$postId")
+    if (imageUrl != null) {
+        AsyncImage(
+            model = imageUrl,
+            contentDescription = "Foto pública de la publicación",
+            contentScale = ContentScale.Fit,
+            modifier = imageModifier
+        )
+    } else {
+        Surface(
+            modifier = imageModifier,
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surface
+        ) {
+            Box(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (failed) "No se pudo cargar la foto." else "Cargando foto…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -1561,7 +1659,7 @@ internal fun PublicPostEditDialog(
                     enabled = !state.isSaving,
                     minLines = 3,
                     maxLines = 8,
-                    label = { Text("Texto de la publicación") },
+                    label = { Text(if (state.allowBlankText) "Texto de la publicación (opcional)" else "Texto de la publicación") },
                     supportingText = { Text("${state.draft.length}/${PublicPost.MAX_TEXT_LENGTH} caracteres") },
                     isError = state.message != null,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default)
@@ -1577,7 +1675,7 @@ internal fun PublicPostEditDialog(
         confirmButton = {
             Button(
                 onClick = onSave,
-                enabled = state.draft.isNotBlank() && !state.isSaving,
+                enabled = (state.draft.isNotBlank() || state.allowBlankText) && !state.isSaving,
                 modifier = Modifier.testTag("save_public_post_edit")
             ) {
                 if (state.isSaving) {

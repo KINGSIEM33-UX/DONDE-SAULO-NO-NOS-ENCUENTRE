@@ -219,12 +219,54 @@ class PublicSocialModelsTest {
     }
 
     @Test
+    fun publicImagePostUsesAnOwnerBoundPathAndKeepsTextPostCompatibility() {
+        val profile = PublicProfile(
+            id = "alice_123",
+            userId = "alice_123",
+            username = "Alice",
+            discoverable = true
+        )
+        val imagePath = PublicPost.imageStoragePath("alice_123", validPostId)
+        val imagePayload = PublicPost(id = validPostId).toCreateMap(
+            "alice_123",
+            profile,
+            "  ",
+            imagePath
+        )
+
+        assertThat(imagePayload["text"]).isEqualTo("")
+        assertThat(imagePayload["imagePath"]).isEqualTo(imagePath)
+        assertThat(imagePayload.keys).contains("imagePath")
+        assertThat(PublicPost(
+            id = validPostId,
+            authorId = "alice_123",
+            authorName = "Alice",
+            imagePath = imagePath
+        ).isValidPublicPost()).isTrue()
+        assertThat(PublicPost(
+            id = validPostId,
+            authorId = "alice_123",
+            authorName = "Alice",
+            imagePath = "public-posts/bob_456/$validPostId/image"
+        ).isValidPublicPost()).isFalse()
+        assertThat(PublicPost(
+            id = validPostId,
+            authorId = "alice_123",
+            authorName = "Alice"
+        ).isValidPublicPost()).isFalse()
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicPost(id = validPostId).toCreateMap("alice_123", profile, " ")
+        }
+    }
+
+    @Test
     fun publicPostEditPayloadChangesOnlyTextAndServerTimestamp() {
         val payload = PublicPost().toEditUpdateMap("  Texto corregido  ")
 
         assertThat(payload.keys).containsExactly("text", "updatedAt")
         assertThat(payload["text"]).isEqualTo("Texto corregido")
         assertThat(payload["updatedAt"]).isInstanceOf(com.google.firebase.firestore.FieldValue::class.java)
+        assertThat(PublicPost().toEditUpdateMap("  ", allowBlank = true)["text"]).isEqualTo("")
         assertThat(isValidPublicPostId(validPostId)).isTrue()
         assertThat(isValidPublicPostId("group_post_private")).isFalse()
         assertThat(isValidPublicPostId("public_post_${"A".repeat(32)}")).isFalse()

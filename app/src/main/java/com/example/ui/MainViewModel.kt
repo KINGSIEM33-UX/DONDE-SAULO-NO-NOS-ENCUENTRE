@@ -1,7 +1,9 @@
 package com.example.ui
 
 import android.content.Context
+import android.content.ContentResolver
 import android.content.Intent
+import android.net.Uri
 import android.provider.CalendarContract
 import android.util.Log
 import android.widget.Toast
@@ -59,6 +61,7 @@ import com.example.data.mergeLiveSavedPostsPage
 import com.example.data.hideSavedPostsByAuthor
 import com.example.data.mergeOlderSavedPostsPage
 import com.example.data.PublicPost
+import com.example.data.PublicPostImagePayload
 import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentCursor
 import com.example.data.PublicPostCommentsPaging
@@ -2957,11 +2960,21 @@ class MainViewModel(
         }
     }
 
-    fun publishPublicPost(text: String) {
+    fun publishPublicPost(
+        text: String,
+        imageUri: Uri? = null,
+        contentResolver: ContentResolver? = null
+    ) {
         val uid = currentUserId.value
         val repo = socialRepository
         if (uid == null || repo == null) {
             publicFeedState.value = publicFeedState.value.copy(actionMessage = "Inicia sesión para publicar.")
+            return
+        }
+        if (text.isBlank() && imageUri == null) {
+            publicFeedState.value = publicFeedState.value.copy(
+                actionMessage = "Escribe algo o añade una imagen antes de publicar."
+            )
             return
         }
         if (publicFeedState.value.isPublishing) return
@@ -2972,7 +2985,13 @@ class MainViewModel(
                 actionMessage = "No se pudo publicar: ${it.localizedMessage ?: "error inesperado"}"
             )
         }) {
-            val result = repo.createPublicPost(text, uid)
+            val image = imageUri?.let { uri ->
+                PublicPostImagePayload.readFrom(
+                    checkNotNull(contentResolver) { "No se pudo leer la imagen seleccionada" },
+                    uri
+                )
+            }
+            val result = repo.createPublicPost(text, uid, image)
             if (currentUserId.value == uid) {
                 publicFeedState.value = publicFeedState.value.copy(
                     isPublishing = false,
@@ -2996,6 +3015,7 @@ class MainViewModel(
             postId = activePost.id,
             originalText = activePost.text,
             draft = activePost.text,
+            allowBlankText = activePost.imagePath.isNotBlank(),
             sessionGeneration = generation
         )
     }
@@ -3028,9 +3048,13 @@ class MainViewModel(
             return
         }
         val cleanText = state.draft.trim()
-        if (cleanText.isBlank() || cleanText.length > PublicPost.MAX_TEXT_LENGTH) {
+        if ((!state.allowBlankText && cleanText.isBlank()) || cleanText.length > PublicPost.MAX_TEXT_LENGTH) {
             publicPostEditState.value = state.copy(
-                message = "Escribe un texto de 1 a ${PublicPost.MAX_TEXT_LENGTH} caracteres."
+                message = if (state.allowBlankText) {
+                    "El texto no puede superar ${PublicPost.MAX_TEXT_LENGTH} caracteres."
+                } else {
+                    "Escribe un texto de 1 a ${PublicPost.MAX_TEXT_LENGTH} caracteres."
+                }
             )
             return
         }
