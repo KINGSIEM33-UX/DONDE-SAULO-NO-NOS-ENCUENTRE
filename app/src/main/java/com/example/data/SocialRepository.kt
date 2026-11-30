@@ -14,22 +14,61 @@ import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
+
+private sealed interface PublicFeedIndexObservation {
+    data class Available(val index: PublicFeedIndex?) : PublicFeedIndexObservation
+    object BlockedOrDenied : PublicFeedIndexObservation
+}
+
+internal data class PublicAuthorAccessSnapshot(
+    val canRead: Boolean,
+    val accessGeneration: Long? = null
+)
+
+private fun Throwable.isFirestorePermissionDenied(): Boolean {
+    var current: Throwable? = this
+    while (current != null) {
+        if (current is FirebaseFirestoreException &&
+            current.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+        ) return true
+        current = current.cause
+    }
+    return false
+}
+
+private fun publicAccessRetryDelayMs(attempt: Long): Long {
+    var delayMs = 1_000L
+    repeat(attempt.coerceAtMost(5L).toInt()) {
+        delayMs = (delayMs * 2).coerceAtMost(30_000L)
+    }
+    return delayMs
+}
+
+private suspend fun waitForPublicAccessRetry(attempt: Long) {
+    withContext(Dispatchers.IO) { delay(publicAccessRetryDelayMs(attempt)) }
+}
 
 class SocialRepository(
     private val db: FirebaseFirestore
@@ -791,7 +830,7 @@ class SocialRepository(
         val userId = requireUserId()
         return publicPostCommentsQuery(cleanPostId, cleanParentId, pageSize)
             .snapshots(MetadataChanges.INCLUDE)
-            .map { snapshot -> snapshot.toPublicPostCommentsPage(userId, cleanPostId, cleanParentId, pageSize) }
+            .mapLatest { snapshot -> snapshot.toPublicPostCommentsPage(userId, cleanPostId, cleanParentId, pageSize) }
     }
 
     suspend fun fetchOlderPublicPostCommentsPage(
@@ -809,7 +848,7 @@ class SocialRepository(
                     cursor.postId == cleanPostId &&
                     cursor.parentCommentId == cleanParentId &&
                     cursor.pageSize == pageSize &&
-                    cursor.lastDocument.reference.parent.path == publicPostCommentCollectionPath(cleanPostId, cleanParentId)
+                    cursor.lastDocument.reference.parent.path == publicPostCommentIndexCollectionPath(cleanPostId, cleanParentId)
                 )
             ) { "El cursor ya no corresponde a la sesión o conversación activa" }
 
@@ -848,12 +887,18 @@ class SocialRepository(
             }
             val commentId = "public_comment_${UUID.randomUUID().toString().replace("-", "")}"
             val commentRef = publicPostCommentCollection(cleanPostId, cleanParentId).document(commentId)
+            val commentIndexRef = publicPostCommentIndexCollection(cleanPostId, cleanParentId).document(commentId)
             val createdId = db.runTransaction { transaction ->
                 val postSnapshot = transaction.get(postRef)
                 val profileSnapshot = transaction.get(profileRef)
                 val parentSnapshot = parentRef?.let(transaction::get)
+                val existingCommentSnapshot = transaction.get(commentRef)
+                val existingIndexSnapshot = transaction.get(commentIndexRef)
                 postSnapshot.toValidPublicPost(cleanPostId)
                 val profile = profileSnapshot.toValidPublicCommentProfile(cleanUid)
+                check(!existingCommentSnapshot.exists() && !existingIndexSnapshot.exists()) {
+                    "El identificador del comentario ya está en uso"
+                }
                 if (parentRef != null) {
                     val parent = checkNotNull(parentSnapshot).toValidPublicPostComment(cleanPostId, "")
                     check(parent.id == cleanParentId && !parent.isDeleted) {
@@ -870,6 +915,7 @@ class SocialRepository(
                         commentText = text
                     )
                 )
+                transaction.set(commentIndexRef, PublicPostCommentIndex.toCreateMap(cleanPostId, cleanParentId))
                 commentId
             }.await()
             Result.success(createdId)
@@ -942,15 +988,21 @@ class SocialRepository(
             }
             val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
             val commentRef = publicPostCommentCollection(cleanPostId, cleanParentId).document(cleanCommentId)
+            val commentIndexRef = publicPostCommentIndexCollection(cleanPostId, cleanParentId).document(cleanCommentId)
             val parentRef = cleanParentId.takeIf { it.isNotEmpty() }?.let {
                 postRef.collection(PUBLIC_POST_COMMENTS_SUBCOLLECTION).document(it)
             }
             db.runTransaction { transaction ->
                 val postSnapshot = transaction.get(postRef)
                 val commentSnapshot = transaction.get(commentRef)
+                val commentIndexSnapshot = transaction.get(commentIndexRef)
                 val parentSnapshot = parentRef?.let(transaction::get)
                 postSnapshot.toValidPublicPost(cleanPostId)
                 val comment = commentSnapshot.toValidPublicPostComment(cleanPostId, cleanParentId)
+                val commentIndex = commentIndexSnapshot.data?.let { fields ->
+                    parsePublicPostCommentIndex(cleanCommentId, cleanPostId, cleanParentId, fields)
+                } ?: error("El índice del comentario no es válido")
+                check(commentIndex.matches(comment)) { "El índice del comentario no coincide con su contenido" }
                 check(comment.id == cleanCommentId && comment.authorId == cleanUid) {
                     "Solo puedes modificar tus propios comentarios"
                 }
@@ -958,6 +1010,7 @@ class SocialRepository(
                     checkNotNull(parentSnapshot).toValidPublicPostComment(cleanPostId, "")
                 }
                 update(transaction, commentRef, comment)
+                transaction.update(commentIndexRef, "updatedAt", FieldValue.serverTimestamp())
                 Unit
             }.await()
             Result.success(Unit)
@@ -1330,7 +1383,7 @@ class SocialRepository(
         pageSize: Int
     ): Query {
         require(pageSize in 1..PublicPostCommentsPaging.PAGE_SIZE) { "El tamaño de página no es válido" }
-        return publicPostCommentCollection(postId, parentCommentId)
+        return publicPostCommentIndexCollection(postId, parentCommentId)
             .whereEqualTo("schemaVersion", PublicPostComment.CURRENT_SCHEMA_VERSION)
             .whereEqualTo("postId", postId)
             .whereEqualTo("parentCommentId", parentCommentId)
@@ -1347,11 +1400,25 @@ class SocialRepository(
         }
     }
 
+    private fun publicPostCommentIndexCollection(postId: String, parentCommentId: String): CollectionReference {
+        val conversationId = parentCommentId.ifEmpty { PUBLIC_POST_COMMENT_ROOT_CONVERSATION_ID }
+        return db.collection(PUBLIC_POSTS_COLLECTION)
+            .document(postId)
+            .collection(PUBLIC_POST_COMMENT_INDEXES_SUBCOLLECTION)
+            .document(conversationId)
+            .collection(PUBLIC_POST_COMMENT_INDEX_ENTRIES_SUBCOLLECTION)
+    }
+
+    private fun publicPostCommentIndexCollectionPath(postId: String, parentCommentId: String): String {
+        val conversationId = parentCommentId.ifEmpty { PUBLIC_POST_COMMENT_ROOT_CONVERSATION_ID }
+        return "$PUBLIC_POSTS_COLLECTION/$postId/$PUBLIC_POST_COMMENT_INDEXES_SUBCOLLECTION/$conversationId/$PUBLIC_POST_COMMENT_INDEX_ENTRIES_SUBCOLLECTION"
+    }
+
     private fun publicPostCommentCollectionPath(postId: String, parentCommentId: String): String =
         if (parentCommentId.isEmpty()) "$PUBLIC_POSTS_COLLECTION/$postId/$PUBLIC_POST_COMMENTS_SUBCOLLECTION"
         else "$PUBLIC_POSTS_COLLECTION/$postId/$PUBLIC_POST_COMMENTS_SUBCOLLECTION/$parentCommentId/$PUBLIC_POST_COMMENT_REPLIES_SUBCOLLECTION"
 
-    private fun QuerySnapshot.toPublicPostCommentsPage(
+    private suspend fun QuerySnapshot.toPublicPostCommentsPage(
         userId: String,
         postId: String,
         parentCommentId: String,
@@ -1359,10 +1426,32 @@ class SocialRepository(
     ): PublicPostCommentsPage {
         val visibleDocuments = documents.take(pageSize)
         val stableServerBoundary = !metadata.hasPendingWrites() && !metadata.isFromCache
-        val comments = visibleDocuments.mapNotNull { document ->
+        val indexedDocuments = visibleDocuments.mapNotNull { document ->
             document.data?.let { fields ->
-                parsePublicPostComment(document.id, postId, parentCommentId, fields)
+                parsePublicPostCommentIndex(document.id, postId, parentCommentId, fields)
+                    ?.let { index -> document to index }
             }
+        }
+        val comments = coroutineScope {
+            indexedDocuments.map { (document, index) ->
+                async {
+                    val commentSnapshot = try {
+                        publicPostCommentCollection(postId, parentCommentId)
+                            .document(document.id)
+                            .get(Source.SERVER)
+                            .await()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (e.isFirestorePermissionDenied()) return@async null
+                        throw e
+                    }
+                    val comment = commentSnapshot.data?.let { fields ->
+                        parsePublicPostComment(document.id, postId, parentCommentId, fields)
+                    }
+                    comment?.takeIf(index::matches)
+                }
+            }.awaitAll().filterNotNull()
         }
         val nextCursor = visibleDocuments.lastOrNull()
             ?.takeIf { stableServerBoundary }
@@ -1691,8 +1780,13 @@ class SocialRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.LIST, PUBLIC_PROFILES_COLLECTION)
-            Result.failure(e)
+            if (e.isFirestorePermissionDenied()) {
+                // A blocked handle is indistinguishable from an unavailable public profile.
+                Result.success(emptyList())
+            } else {
+                handleFirestoreError(e, OperationType.LIST, PUBLIC_PROFILES_COLLECTION)
+                Result.failure(e)
+            }
         }
     }
 
@@ -1746,6 +1840,50 @@ class SocialRepository(
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun observePublicAccountBlocks(blockerId: String = requireUserId()): Flow<PublicAccountBlocksSnapshot> {
+        val cleanBlockerId = requireValidSocialDocumentId(blockerId, "La cuenta no es válida")
+        check(requireUserId() == cleanBlockerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+        val blockedCollection = db.collection(SOCIAL_GRAPH_COLLECTION)
+            .document(cleanBlockerId)
+            .collection(BLOCKED_SUBCOLLECTION)
+        return callbackFlow {
+            val registration = blockedCollection
+                .limit((PublicAccountBlock.MAX_BLOCKED_PUBLIC_ACCOUNTS + 1).toLong())
+                .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+                    if (error != null) {
+                        close(error)
+                    } else if (snapshot != null && !snapshot.metadata.hasPendingWrites() &&
+                        !snapshot.metadata.isFromCache
+                    ) {
+                        try {
+                            check(requireUserId() == cleanBlockerId) {
+                                "La cuenta autenticada cambió; vuelve a intentarlo"
+                            }
+                            val blocks = snapshot.documents.map { document ->
+                                runCatching {
+                                    PublicAccountBlock.fromStoredFields(
+                                        documentId = document.id,
+                                        blockerId = cleanBlockerId,
+                                        fields = document.data ?: error("El registro de bloqueo no contiene datos")
+                                    )
+                                }.getOrElse {
+                                    PublicAccountBlock.malformedPlaceholder(cleanBlockerId, document.id)
+                                }
+                            }.sortedWith(
+                                compareBy<PublicAccountBlock> { it.safeDisplayName.lowercase(Locale.ROOT) }
+                                    .thenBy { it.blockedUserId }
+                            )
+                            trySend(PublicAccountBlocksSnapshot(cleanBlockerId, blocks))
+                        } catch (exception: Exception) {
+                            close(exception)
+                        }
+                    }
+                }
+            awaitClose { registration.remove() }
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun observePublicFeedPreferences(viewerId: String = requireUserId()): Flow<PublicFeedPreferences> {
         val cleanViewerId = requireValidSocialDocumentId(viewerId, "La cuenta no es válida")
         check(requireUserId() == cleanViewerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
@@ -1788,6 +1926,10 @@ class SocialRepository(
             val targetId = requireValidSocialDocumentId(followedUserId, "El perfil no es válido")
             check(requireUserId() == followerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
             require(followerId != targetId) { "No puedes seguir tu propia cuenta" }
+            val ownBlockRef = db.collection(SOCIAL_GRAPH_COLLECTION)
+                .document(followerId)
+                .collection(BLOCKED_SUBCOLLECTION)
+                .document(targetId)
             val profileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(targetId)
             val followingRef = db.collection(SOCIAL_GRAPH_COLLECTION)
                 .document(followerId)
@@ -1796,6 +1938,7 @@ class SocialRepository(
             db.runTransaction { tx ->
                 val existingEdge = tx.get(followingRef)
                 if (shouldFollow) {
+                    check(!tx.get(ownBlockRef).exists()) { "No puedes seguir a una cuenta bloqueada" }
                     val profileSnapshot = tx.get(profileRef)
                     val profile = profileSnapshot.toObject(
                         PublicProfile::class.java,
@@ -1814,6 +1957,98 @@ class SocialRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, if (shouldFollow) OperationType.CREATE else OperationType.DELETE, "$SOCIAL_GRAPH_COLLECTION/$userId/$FOLLOWING_SUBCOLLECTION/$followedUserId")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setPublicAccountBlocked(
+        targetUserId: String,
+        shouldBlock: Boolean,
+        targetUsername: String,
+        targetAvatarUrl: String,
+        blockerId: String = requireUserId()
+    ): Result<Unit> {
+        val path = "$SOCIAL_GRAPH_COLLECTION/$blockerId/$BLOCKED_SUBCOLLECTION/$targetUserId"
+        return try {
+            val cleanBlockerId = requireValidSocialDocumentId(blockerId, "La cuenta no es válida")
+            val cleanTargetId = requireValidSocialDocumentId(targetUserId, "El perfil no es válido")
+            check(requireUserId() == cleanBlockerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            require(cleanBlockerId != cleanTargetId) { "No puedes bloquear tu propia cuenta" }
+            val createPayload = if (shouldBlock) {
+                PublicAccountBlock.toCreateMap(
+                    blockerId = cleanBlockerId,
+                    blockedUserId = cleanTargetId,
+                    blockedUsername = targetUsername,
+                    blockedAvatarUrl = targetAvatarUrl
+                )
+            } else null
+            val blockRef = db.collection(SOCIAL_GRAPH_COLLECTION)
+                .document(cleanBlockerId)
+                .collection(BLOCKED_SUBCOLLECTION)
+                .document(cleanTargetId)
+            val ownFollowingRef = db.collection(SOCIAL_GRAPH_COLLECTION)
+                .document(cleanBlockerId)
+                .collection(FOLLOWING_SUBCOLLECTION)
+                .document(cleanTargetId)
+            // This reverse path is constructed on the caller's Firestore instance; do not read
+            // the target's private following list or document.
+            val reverseFollowingRef = db.collection(SOCIAL_GRAPH_COLLECTION)
+                .document(cleanTargetId)
+                .collection(FOLLOWING_SUBCOLLECTION)
+                .document(cleanBlockerId)
+            val feedIndexRef = db.collection(PUBLIC_FEED_INDEXES_COLLECTION).document(cleanBlockerId)
+            db.runTransaction { transaction ->
+                check(requireUserId() == cleanBlockerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+                val existingBlock = transaction.get(blockRef)
+                val ownFollowing = if (shouldBlock) transaction.get(ownFollowingRef) else null
+                val feedIndexSnapshot = transaction.get(feedIndexRef)
+                val feedIndex = if (feedIndexSnapshot.exists()) runCatching {
+                    feedIndexSnapshot.toPublicFeedIndexOrNull(cleanBlockerId)
+                }.getOrNull()
+                else null
+                val nextAccessGeneration = feedIndex?.accessGeneration?.let { current ->
+                    current.takeIf { it < Long.MAX_VALUE }?.plus(1L)
+                } ?: if (feedIndex != null && feedIndex.accessGeneration == null) 1L else null
+                // Recheck after all reads and before any write. Rules also bind every write to
+                // the authenticated owner, so a later token change either denies the batch or
+                // completes the request that was actually authorized at commit time.
+                check(requireUserId() == cleanBlockerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+                if (shouldBlock) {
+                    if (!existingBlock.exists()) {
+                        transaction.set(blockRef, checkNotNull(createPayload))
+                    }
+                    if (ownFollowing?.exists() == true) transaction.delete(ownFollowingRef)
+                    transaction.delete(reverseFollowingRef)
+                    if (!existingBlock.exists() && !feedIndexSnapshot.exists()) {
+                        // Even authors with no posts need an observable version document so
+                        // comment readers can react when this account blocks them.
+                        transaction.set(
+                            feedIndexRef,
+                            PublicFeedIndex.toCreateMap(cleanBlockerId, emptyList(), accessGeneration = 1L)
+                        )
+                    } else if (!existingBlock.exists() && nextAccessGeneration != null) {
+                        // An opaque index generation tells live public readers to recheck Rules;
+                        // it does not change feed ordering or reveal which account was blocked.
+                        transaction.update(feedIndexRef, "accessGeneration", nextAccessGeneration)
+                    }
+                } else if (existingBlock.exists()) {
+                    transaction.delete(blockRef)
+                    if (!feedIndexSnapshot.exists()) {
+                        transaction.set(
+                            feedIndexRef,
+                            PublicFeedIndex.toCreateMap(cleanBlockerId, emptyList(), accessGeneration = 1L)
+                        )
+                    } else if (nextAccessGeneration != null) {
+                        transaction.update(feedIndexRef, "accessGeneration", nextAccessGeneration)
+                    }
+                }
+                Unit
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, if (shouldBlock) OperationType.CREATE else OperationType.DELETE, path)
             Result.failure(e)
         }
     }
@@ -1872,6 +2107,70 @@ class SocialRepository(
         return PublicFeedIndex.fromStoredFields(id, authorId, values)
     }
 
+    internal suspend fun fetchPublicAuthorAccess(
+        authorIds: List<String>
+    ): Map<String, PublicAuthorAccessSnapshot> {
+        requireUserId()
+        val authors = authorIds.map { requireValidSocialDocumentId(it, "El autor no es válido") }.distinct()
+        return coroutineScope {
+            authors.map { authorId ->
+                async {
+                    val snapshot = try {
+                        db.collection(PUBLIC_FEED_INDEXES_COLLECTION)
+                            .document(authorId)
+                            .get(Source.SERVER)
+                            .await()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        if (error.isFirestorePermissionDenied()) {
+                            return@async authorId to PublicAuthorAccessSnapshot(canRead = false)
+                        }
+                        throw error
+                    }
+                    authorId to PublicAuthorAccessSnapshot(
+                        canRead = true,
+                        accessGeneration = snapshot.toPublicFeedIndexOrNull(authorId)?.accessGeneration
+                    )
+                }
+            }.awaitAll().toMap()
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    internal fun observePublicAuthorAccess(authorIds: List<String>): Flow<Map<String, PublicAuthorAccessSnapshot>> {
+        requireUserId()
+        val authors = authorIds.map { requireValidSocialDocumentId(it, "El autor no es válido") }.distinct()
+        if (authors.isEmpty()) return flowOf(emptyMap())
+        val accessFlows = authors.map { authorId ->
+            callbackFlow {
+                val registration = db.collection(PUBLIC_FEED_INDEXES_COLLECTION)
+                    .document(authorId)
+                    .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+                        if (error != null) {
+                            close(error)
+                        } else if (snapshot != null && !snapshot.metadata.hasPendingWrites()) {
+                            trySend(snapshot)
+                        }
+                    }
+                awaitClose { registration.remove() }
+            }
+                .map { snapshot ->
+                    val index = snapshot.toPublicFeedIndexOrNull(authorId)
+                    PublicAuthorAccessSnapshot(canRead = true, accessGeneration = index?.accessGeneration)
+                }
+                .retryWhen { error, attempt ->
+                    if (!error.isFirestorePermissionDenied()) return@retryWhen false
+                    emit(PublicAuthorAccessSnapshot(canRead = false))
+                    waitForPublicAccessRetry(attempt)
+                    true
+                }
+        }
+        return combine(accessFlows) { observations ->
+            authors.indices.associate { index -> authors[index] to observations[index] }
+        }.distinctUntilChanged()
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun observePublicFeed(
         authorIds: List<String>,
@@ -1893,13 +2192,23 @@ class SocialRepository(
                         }
                     }
                 awaitClose { registration.remove() }
-            }
+                }
                 .map { snapshot ->
-                    snapshot.toPublicFeedIndexOrNull(authorId)
+                    val observation: PublicFeedIndexObservation =
+                        PublicFeedIndexObservation.Available(snapshot.toPublicFeedIndexOrNull(authorId))
+                    observation
+                }
+                .retryWhen { error, attempt ->
+                    if (!error.isFirestorePermissionDenied()) return@retryWhen false
+                    emit(PublicFeedIndexObservation.BlockedOrDenied)
+                    waitForPublicAccessRetry(attempt)
+                    true
                 }
         }
         return combine(indexFlows) { indexes ->
-            val sortedIndexes = indexes.filterNotNull()
+            val sortedIndexes = indexes.mapNotNull { observation ->
+                (observation as? PublicFeedIndexObservation.Available)?.index
+            }
                 .sortedWith(
                     compareByDescending<PublicFeedIndex> { it.updatedAt?.seconds ?: Long.MIN_VALUE }
                         .thenByDescending { it.updatedAt?.nanoseconds ?: -1 }
@@ -1917,10 +2226,15 @@ class SocialRepository(
                 flow {
                     val posts = mutableListOf<PublicPost>()
                     for (postId in postIds) {
-                        val snapshot = db.collection(PUBLIC_POSTS_COLLECTION)
-                            .document(postId)
-                            .get(Source.SERVER)
-                            .await()
+                        val snapshot = try {
+                            db.collection(PUBLIC_POSTS_COLLECTION)
+                                .document(postId)
+                                .get(Source.SERVER)
+                                .await()
+                        } catch (error: Exception) {
+                            if (error.isFirestorePermissionDenied()) continue
+                            throw error
+                        }
                         if (snapshot.exists()) {
                             val post = snapshot.toObject(
                                 PublicPost::class.java,
@@ -1959,7 +2273,10 @@ class SocialRepository(
                 val nextPostIds = (listOf(postId) + feedIndex.postIds.filterNot { it == postId })
                     .take(PublicFeedIndex.MAX_POST_IDS)
                 tx.set(postRef, PublicPost().toCreateMap(cleanUserId, profile, text))
-                tx.set(feedIndexRef, PublicFeedIndex.toCreateMap(cleanUserId, nextPostIds))
+                tx.set(
+                    feedIndexRef,
+                    PublicFeedIndex.toCreateMap(cleanUserId, nextPostIds, feedIndex.accessGeneration)
+                )
             }.await()
             Result.success(postId)
         } catch (e: CancellationException) {
@@ -2036,7 +2353,11 @@ class SocialRepository(
                 if (feedIndex != null) {
                     tx.set(
                         feedIndexRef,
-                        PublicFeedIndex.toCreateMap(cleanUserId, feedIndex.postIds.filterNot { it == cleanPostId })
+                        PublicFeedIndex.toCreateMap(
+                            cleanUserId,
+                            feedIndex.postIds.filterNot { it == cleanPostId },
+                            feedIndex.accessGeneration
+                        )
                     )
                 }
             }.await()
@@ -2538,6 +2859,7 @@ class SocialRepository(
         const val PUBLIC_PROFILE_HANDLES_COLLECTION = "public_profile_handles"
         const val SOCIAL_GRAPH_COLLECTION = "social_graph"
         const val FOLLOWING_SUBCOLLECTION = "following"
+        const val BLOCKED_SUBCOLLECTION = "blocked"
         const val FEED_PREFERENCES_SUBCOLLECTION = "feed_preferences"
         const val PUBLIC_POSTS_COLLECTION = "public_posts"
         const val PUBLIC_POST_TOMBSTONES_COLLECTION = "public_post_tombstones"
@@ -2551,6 +2873,9 @@ class SocialRepository(
         const val PUBLIC_FEED_MAX_POST_IDS = PublicFollowingFeedPaging.MAX_SNAPSHOT_POSTS
         const val PUBLIC_POST_COMMENTS_SUBCOLLECTION = "public_comments"
         const val PUBLIC_POST_COMMENT_REPLIES_SUBCOLLECTION = "public_replies"
+        const val PUBLIC_POST_COMMENT_INDEXES_SUBCOLLECTION = "public_comment_indexes"
+        const val PUBLIC_POST_COMMENT_INDEX_ENTRIES_SUBCOLLECTION = "comments"
+        const val PUBLIC_POST_COMMENT_ROOT_CONVERSATION_ID = "root"
 
         private val PUBLIC_PROFILE_FIELDS = setOf(
             "schemaVersion", "userId", "username", "usernameLower", "bio", "avatarUrl",

@@ -68,6 +68,9 @@ import com.example.data.FollowingEntry
 import com.example.data.PublicFeedPreferencesState
 import com.example.data.PublicFeedPreferencesStatus
 import com.example.data.PublicFeedStatus
+import com.example.data.PublicAccountBlock
+import com.example.data.PublicAccountBlocksState
+import com.example.data.PublicAccountBlocksStatus
 import com.example.data.PublicPost
 import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentsPaging
@@ -137,6 +140,7 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
     val following by viewModel.followingEntries.collectAsStateWithLifecycle()
     val feed by viewModel.publicFeedState.collectAsStateWithLifecycle()
     val feedPreferences by viewModel.publicFeedPreferencesState.collectAsStateWithLifecycle()
+    val accountBlocks by viewModel.publicAccountBlocksState.collectAsStateWithLifecycle()
     val postLikeStates by viewModel.publicPostLikeStates.collectAsStateWithLifecycle()
     val postSaveStates by viewModel.publicPostSaveStates.collectAsStateWithLifecycle()
     val savedPosts by viewModel.savedPostsState.collectAsStateWithLifecycle()
@@ -272,11 +276,17 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                             isMuted = selectedProfileUserId?.let { it in feedPreferences.mutedAuthorIds } == true,
                             isMuteBusy = selectedProfileUserId?.let { it in feedPreferences.busyAuthorIds } == true,
                             isMuteEnabled = feedPreferences.status == PublicFeedPreferencesStatus.READY,
+                            isBlocked = selectedProfileUserId?.let { it in accountBlocks.blockedUserIds } == true,
+                            isBlockBusy = selectedProfileUserId?.let { it in accountBlocks.busyUserIds } == true,
+                            isBlockEnabled = accountBlocks.status == PublicAccountBlocksStatus.READY,
                             notice = profileDetail.notice,
                             actionMessage = profileDetail.actionMessage,
                             onFollowChanged = viewModel::setFollowing,
                             onMuteChanged = { targetId, name, shouldMute ->
                                 viewModel.setPublicAuthorMuted(targetId, name, shouldMute)
+                            },
+                            onBlockChanged = { targetId, name, avatar, shouldBlock ->
+                                viewModel.setPublicAccountBlocked(targetId, name, avatar, shouldBlock)
                             }
                         )
                     }
@@ -398,6 +408,18 @@ fun PublicSocialScreen(viewModel: MainViewModel) {
                     following = following,
                     state = feedPreferences,
                     onUnmute = { targetId, name -> viewModel.setPublicAuthorMuted(targetId, name, false) }
+                )
+                BlockedPublicAccountsSection(
+                    state = accountBlocks,
+                    onUnblock = { block ->
+                        viewModel.setPublicAccountBlocked(
+                            block.blockedUserId,
+                            block.blockedUsername.ifBlank { "Usuario" },
+                            block.blockedAvatarUrl,
+                            false
+                        )
+                    },
+                    onRetry = viewModel::retryPublicSocial
                 )
             }
             feed.actionMessage?.let { SocialInfoCard(it) }
@@ -658,6 +680,130 @@ internal fun MutedPublicAccountsSection(
 }
 
 @Composable
+internal fun BlockedPublicAccountsSection(
+    state: PublicAccountBlocksState,
+    onUnblock: (PublicAccountBlock) -> Unit,
+    onRetry: () -> Unit
+) {
+    var showManager by remember { mutableStateOf(false) }
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            TextButton(
+                onClick = { showManager = true },
+                enabled = state.status != PublicAccountBlocksStatus.SIGNED_OUT &&
+                    state.status != PublicAccountBlocksStatus.LOADING,
+                modifier = Modifier.testTag("public_blocked_accounts_manage")
+            ) {
+                Text("Cuentas bloqueadas (${state.blocks.size})")
+            }
+            Text(
+                "La lista es privada. Bloquear oculta perfiles y publicaciones en ambas direcciones y elimina los seguimientos; desbloquear no los restaura.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+    if (showManager) {
+        AlertDialog(
+            onDismissRequest = { showManager = false },
+            title = { Text("Cuentas bloqueadas") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Solo tú puedes ver esta lista. Puedes desbloquear una cuenta cuando quieras.", style = MaterialTheme.typography.bodySmall)
+                    when (state.status) {
+                        PublicAccountBlocksStatus.SIGNED_OUT -> Text("Inicia sesión para gestionar esta lista.")
+                        PublicAccountBlocksStatus.LOADING -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+                        PublicAccountBlocksStatus.ERROR -> {
+                            Text(state.message ?: "No se pudo cargar la lista privada.")
+                            val recoverableBlocks = state.blocks.filter {
+                                it.blockedUserId in state.blockedUserIds
+                            }
+                            if (recoverableBlocks.isNotEmpty()) {
+                                Text(
+                                    "Puedes quitar registros usando solo el ID de su ruta; los datos guardados no se mostrarán.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    items(recoverableBlocks, key = { it.blockedUserId }) { block ->
+                                        val name = block.safeDisplayName
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            PublicAvatar(name, block.blockedAvatarUrl, modifier = Modifier.size(36.dp))
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(if (block.isMalformed) name else "@$name", fontWeight = FontWeight.SemiBold)
+                                                Text("ID: ${block.blockedUserId}", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onUnblock(block) },
+                                                enabled = block.blockedUserId !in state.busyUserIds,
+                                                modifier = Modifier.testTag("public_blocked_author_${block.blockedUserId}")
+                                            ) {
+                                                if (block.blockedUserId in state.busyUserIds) {
+                                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                                } else Text("Desbloquear")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            TextButton(onClick = onRetry, modifier = Modifier.testTag("public_blocked_accounts_retry")) {
+                                Text("Reintentar")
+                            }
+                        }
+                        PublicAccountBlocksStatus.READY -> {
+                            if (state.blocks.isEmpty()) {
+                                Text("No has bloqueado ninguna cuenta.")
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    items(state.blocks.sortedBy { it.blockedUserId }, key = { it.blockedUserId }) { block ->
+                                        val name = block.safeDisplayName
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            PublicAvatar(name, block.blockedAvatarUrl, modifier = Modifier.size(36.dp))
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(if (block.isMalformed) name else "@$name", fontWeight = FontWeight.SemiBold)
+                                                Text("ID: ${block.blockedUserId}", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onUnblock(block) },
+                                                enabled = block.blockedUserId !in state.busyUserIds,
+                                                modifier = Modifier.testTag("public_blocked_author_${block.blockedUserId}")
+                                            ) {
+                                                if (block.blockedUserId in state.busyUserIds) {
+                                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                                } else Text("Desbloquear")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showManager = false }) { Text("Cerrar") }
+            }
+        )
+    }
+}
+
+@Composable
 internal fun PublicProfileDetailHeader(
     profile: PublicProfile?,
     fallbackPost: PublicPost?,
@@ -670,10 +816,15 @@ internal fun PublicProfileDetailHeader(
     notice: String?,
     actionMessage: String?,
     onFollowChanged: (PublicProfile, Boolean) -> Unit,
-    onMuteChanged: (String, String, Boolean) -> Unit
+    onMuteChanged: (String, String, Boolean) -> Unit,
+    isBlocked: Boolean = false,
+    isBlockBusy: Boolean = false,
+    isBlockEnabled: Boolean = false,
+    onBlockChanged: (String, String, String, Boolean) -> Unit = { _, _, _, _ -> }
 ) {
     val name = profile?.username ?: fallbackPost?.authorName ?: "Perfil público"
     val avatarUrl = profile?.avatarUrl ?: fallbackPost?.authorAvatarUrl.orEmpty()
+    var showBlockConfirmation by remember(profile?.userId) { mutableStateOf(false) }
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
         Column(
             Modifier.fillMaxWidth().padding(16.dp),
@@ -716,11 +867,56 @@ internal fun PublicProfileDetailHeader(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                OutlinedButton(
+                    onClick = {
+                        if (isBlocked) onBlockChanged(profile.userId, name, avatarUrl, false)
+                        else showBlockConfirmation = true
+                    },
+                    enabled = isBlockEnabled && !isBlockBusy,
+                    modifier = Modifier.fillMaxWidth().testTag("public_profile_detail_block").semantics {
+                        contentDescription = if (isBlocked) "Desbloquear a @$name" else "Bloquear a @$name"
+                    }
+                ) {
+                    if (isBlockBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Text(if (isBlocked) "Desbloquear" else "Bloquear")
+                }
+                Text(
+                    "El bloqueo es privado y oculta perfiles y publicaciones en ambas direcciones. Desbloquear no restaura los seguimientos.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             Text("Publicaciones recientes · se muestran hasta 60", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             actionMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
+    }
+    if (showBlockConfirmation && profile != null && !isOwnProfile) {
+        AlertDialog(
+            onDismissRequest = { showBlockConfirmation = false },
+            title = { Text("¿Bloquear a @$name?") },
+            text = {
+                Text(
+                    "No podréis ver los perfiles ni las publicaciones públicas del otro. Se eliminarán los seguimientos mutuos si existen. La lista de bloqueos solo la ves tú; no se enviará un aviso. Si desbloqueas después, tendrás que volver a seguir la cuenta manualmente."
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showBlockConfirmation = false },
+                    modifier = Modifier.testTag("public_profile_detail_block_cancel")
+                ) { Text("Cancelar") }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showBlockConfirmation = false
+                        onBlockChanged(profile.userId, name, avatarUrl, true)
+                    },
+                    enabled = isBlockEnabled && !isBlockBusy,
+                    modifier = Modifier.testTag("public_profile_detail_block_confirm")
+                ) { Text("Bloquear") }
+            }
+        )
     }
 }
 

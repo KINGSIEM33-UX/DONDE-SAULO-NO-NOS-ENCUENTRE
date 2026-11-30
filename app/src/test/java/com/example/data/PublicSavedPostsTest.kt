@@ -119,4 +119,39 @@ class PublicSavedPostsTest {
         assertThat(merge.state.isLoadingMore).isFalse()
         assertThat(merge.state.message).isNull()
     }
+
+    @Test
+    fun blockPurgesHydratedBodiesAndFreshPageCanReplaceStaleOlderItems() {
+        val blockedId = "bob_456"
+        val blockedPostId = "public_post_${"b".repeat(32)}"
+        val availablePostId = "public_post_${"c".repeat(32)}"
+        val blockedPost = PublicPost(
+            id = blockedPostId,
+            authorId = blockedId,
+            authorName = "Bob",
+            text = "private cached body",
+            createdAt = Timestamp(10, 0)
+        )
+        val availablePost = PublicPost(
+            id = availablePostId,
+            authorId = "carol_789",
+            authorName = "Carol",
+            text = "visible body",
+            createdAt = Timestamp(11, 0)
+        )
+        val state = SavedPostsState(
+            status = SavedPostsStatus.READY,
+            items = listOf(SavedPostItem(blockedPostId, blockedPost), SavedPostItem(availablePostId, availablePost))
+        )
+
+        val hidden = hideSavedPostsByAuthor(state, setOf(blockedId))
+        assertThat(hidden.items.map { it.post?.text }).containsExactly(null, "visible body").inOrder()
+        assertThat(hideSavedPostsByAuthor(hidden, emptySet())).isSameInstanceAs(hidden)
+
+        val refreshedOlderPage = mergeOlderSavedPostsPage(
+            existingItems = listOf(SavedPostItem(blockedPostId, blockedPost)),
+            olderPageItems = listOf(SavedPostItem(blockedPostId))
+        )
+        assertThat(refreshedOlderPage).containsExactly(SavedPostItem(blockedPostId))
+    }
 }

@@ -111,6 +111,28 @@ internal fun mergeLiveSavedPostsPage(
     return SavedPostsLivePageMerge(nextState, recentPageIds, pageBoundaryChanged)
 }
 
+internal fun hideSavedPostsByAuthor(
+    state: SavedPostsState,
+    blockedAuthorIds: Set<String>
+): SavedPostsState {
+    if (blockedAuthorIds.isEmpty()) return state
+    val filtered = state.items.map { item ->
+        if (item.post?.authorId in blockedAuthorIds) item.copy(post = null) else item
+    }
+    return if (filtered == state.items) state else state.copy(items = filtered)
+}
+
+internal fun mergeOlderSavedPostsPage(
+    existingItems: List<SavedPostItem>,
+    olderPageItems: List<SavedPostItem>
+): List<SavedPostItem> {
+    val freshById = olderPageItems.associateBy { it.postId }
+    val merged = existingItems.map { old -> freshById[old.postId] ?: old }.toMutableList()
+    val existingIds = existingItems.mapTo(mutableSetOf()) { it.postId }
+    olderPageItems.filterNot { it.postId in existingIds }.forEach(merged::add)
+    return merged.distinctBy { it.postId }
+}
+
 object SavedPostsPaging {
     const val PAGE_SIZE = 20
 }

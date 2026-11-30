@@ -99,7 +99,10 @@ class PublicSocialModelsTest {
         assertThat(handle.copy(id = "alice_123").belongsTo("alice", "alice_123")).isFalse()
         assertThat(feedPayload.keys).containsExactly("authorId", "postIds", "updatedAt")
         assertThat(feedPayload["postIds"]).isEqualTo(listOf(validPostId))
+        val versionedFeedPayload = PublicFeedIndex.toCreateMap("alice_123", listOf(validPostId), accessGeneration = 7L)
+        assertThat(versionedFeedPayload["accessGeneration"]).isEqualTo(7L)
         assertThat(feedIndex.belongsTo("alice_123")).isTrue()
+        assertThat(feedIndex.copy(accessGeneration = -1L).belongsTo("alice_123")).isFalse()
         assertThat(feedIndex.copy(postIds = listOf("bad/post")).belongsTo("alice_123")).isFalse()
         assertThat(feedIndex.copy(postIds = listOf("group_post_private")).belongsTo("alice_123")).isFalse()
         assertThat(feedIndex.copy(postIds = listOf(validPostId, validPostId)).belongsTo("alice_123")).isFalse()
@@ -123,6 +126,13 @@ class PublicSocialModelsTest {
 
         assertThat(PublicFeedIndex.fromStoredFields("alice_123", "alice_123", validFields).postIds)
             .containsExactly(validPostId)
+        assertThat(
+            PublicFeedIndex.fromStoredFields(
+                "alice_123",
+                "alice_123",
+                validFields + ("accessGeneration" to 4L)
+            ).accessGeneration
+        ).isEqualTo(4L)
         assertThrows(IllegalArgumentException::class.java) {
             PublicFeedIndex.fromStoredFields(
                 "alice_123",
@@ -149,6 +159,20 @@ class PublicSocialModelsTest {
                 "alice_123",
                 "alice_123",
                 validFields + ("postIds" to listOf(validPostId, 42))
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedIndex.fromStoredFields(
+                "alice_123",
+                "alice_123",
+                validFields + ("accessGeneration" to -1L)
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedIndex.fromStoredFields(
+                "alice_123",
+                "alice_123",
+                validFields + ("accessGeneration" to "not-an-integer")
             )
         }
     }

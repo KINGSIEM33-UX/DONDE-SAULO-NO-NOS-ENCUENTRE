@@ -7,6 +7,9 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.base.FirestoreEmulatorTestBase
 import com.example.data.AppDatabase
+import com.example.data.PublicAccountBlock
+import com.example.data.PublicAccountBlocksSnapshot
+import com.example.data.PublicAccountBlocksStatus
 import com.example.data.PublicFeedPreferences
 import com.example.data.PublicFeedPreferencesStatus
 import com.example.data.PublicFeedState
@@ -242,6 +245,143 @@ class PublicFeedPreferencesViewModelTest : FirestoreEmulatorTestBase() {
         }
     }
 
+    @Test
+    fun blockListObserverFailurePurgesSavedBodiesAndFailsClosedUntilRecovery(): Unit = runBlocking {
+        val socialRepository = SocialRepository(firestore)
+        val uid = signInTestUser(testEmail("block-list-error"))
+        socialRepository.saveUserProfile(UserProfile(username = username("blockerr")), uid).getOrThrow()
+        socialRepository.setPublicProfileEnabled(true, uid).getOrThrow()
+        val postId = socialRepository.createPublicPost("Saved content must fail closed", uid).getOrThrow()
+        socialRepository.setOwnPublicPostSaved(postId, saved = true).getOrThrow()
+        val blockedUid = "blocked_account_001"
+        socialRepository.setPublicAccountBlocked(
+            targetUserId = blockedUid,
+            shouldBlock = true,
+            targetUsername = "Blocked",
+            targetAvatarUrl = "",
+            blockerId = uid
+        ).getOrThrow()
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val localDatabase = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val localRepository = Repository(
+            bibleSectionDao = localDatabase.bibleSectionDao(),
+            verseNoteDao = localDatabase.verseNoteDao(),
+            favoriteVerseDao = localDatabase.favoriteVerseDao(),
+            recentChapterDao = localDatabase.recentChapterDao(),
+            studyEventDao = localDatabase.studyEventDao(),
+            context = context
+        )
+        var failBlocks = false
+        val blocksObserver: (String) -> Flow<PublicAccountBlocksSnapshot> = { blockerId ->
+            if (failBlocks) {
+                flow {
+                    throw FirebaseFirestoreException(
+                        "Simulated private block-list failure",
+                        FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    )
+                }
+            } else {
+                socialRepository.observePublicAccountBlocks(blockerId)
+            }
+        }
+        val viewModel = MainViewModel(
+            localRepository,
+            socialRepository,
+            publicAccountBlocksObserver = blocksObserver
+        )
+        val viewModelStore = ViewModelStore().apply { put("public-block-list-error-test", viewModel) }
+        try {
+            awaitBlockState(viewModel) {
+                it.status == PublicAccountBlocksStatus.READY && blockedUid in it.blockedUserIds
+            }
+            awaitFeed(viewModel) { it.status == PublicFeedStatus.READY && it.posts.any { post -> post.id == postId } }
+            awaitSavedPosts(viewModel) {
+                it.items.any { item -> item.postId == postId && item.post?.text == "Saved content must fail closed" }
+            }
+
+            failBlocks = true
+            viewModel.retryPublicSocial()
+            awaitBlockState(viewModel) { it.status == PublicAccountBlocksStatus.ERROR }
+            assertThat(viewModel.publicAccountBlocksState.value.blocks).isEmpty()
+            val failedFeed = awaitFeed(viewModel) { it.status == PublicFeedStatus.ERROR && it.posts.isEmpty() }
+            val hiddenSavedPosts = awaitSavedPosts(viewModel) { it.status == SavedPostsStatus.ERROR }
+            assertThat(failedFeed.posts).isEmpty()
+            assertThat(hiddenSavedPosts.items.mapNotNull { it.post }).isEmpty()
+            assertThat(viewModel.publicProfileDetailState.value.posts).isEmpty()
+
+            failBlocks = false
+            viewModel.retryPublicSocial()
+            awaitBlockState(viewModel) {
+                it.status == PublicAccountBlocksStatus.READY && blockedUid in it.blockedUserIds
+            }
+            awaitSavedPosts(viewModel) {
+                it.items.any { item -> item.postId == postId && item.post?.text == "Saved content must fail closed" }
+            }
+            awaitFeed(viewModel) { it.status == PublicFeedStatus.READY && it.posts.any { post -> post.id == postId } }
+        } finally {
+            auth.signOut()
+            viewModelStore.clear()
+            localDatabase.close()
+        }
+    }
+
+    @Test
+    fun malformedBlockRowCanBeUnblockedByRouteIdAndThePrivateListRechecked(): Unit = runBlocking {
+        val socialRepository = SocialRepository(firestore)
+        val uid = signInTestUser(testEmail("malformed-block-recovery"))
+        val malformedTargetId = "broken_block_004"
+        var emitMalformedSnapshot = true
+        val blocksObserver: (String) -> Flow<PublicAccountBlocksSnapshot> = { blockerId ->
+            if (emitMalformedSnapshot) {
+                flow {
+                    emit(
+                        PublicAccountBlocksSnapshot(
+                            blockerId,
+                            listOf(PublicAccountBlock.malformedPlaceholder(blockerId, malformedTargetId))
+                        )
+                    )
+                }
+            } else {
+                socialRepository.observePublicAccountBlocks(blockerId)
+            }
+        }
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val localDatabase = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val localRepository = Repository(
+            bibleSectionDao = localDatabase.bibleSectionDao(),
+            verseNoteDao = localDatabase.verseNoteDao(),
+            favoriteVerseDao = localDatabase.favoriteVerseDao(),
+            recentChapterDao = localDatabase.recentChapterDao(),
+            studyEventDao = localDatabase.studyEventDao(),
+            context = context
+        )
+        val viewModel = MainViewModel(
+            localRepository,
+            socialRepository,
+            publicAccountBlocksObserver = blocksObserver
+        )
+        val viewModelStore = ViewModelStore().apply { put("malformed-block-recovery-test", viewModel) }
+        try {
+            awaitBlockState(viewModel) {
+                it.status == PublicAccountBlocksStatus.ERROR && malformedTargetId in it.blockedUserIds
+            }
+            emitMalformedSnapshot = false
+            viewModel.setPublicAccountBlocked(malformedTargetId, "", "", shouldBlock = false)
+            awaitBlockState(viewModel) {
+                it.status == PublicAccountBlocksStatus.READY && malformedTargetId !in it.blockedUserIds
+            }
+        } finally {
+            auth.signOut()
+            viewModelStore.clear()
+            localDatabase.close()
+        }
+    }
+
     private suspend fun awaitFeed(
         viewModel: MainViewModel,
         predicate: (PublicFeedState) -> Boolean
@@ -275,6 +415,19 @@ class PublicFeedPreferencesViewModelTest : FirestoreEmulatorTestBase() {
         while (true) {
             shadowOf(Looper.getMainLooper()).idle()
             val state = viewModel.savedPostsState.value
+            if (predicate(state)) return@withTimeout state
+            delay(50)
+        }
+        error("Unreachable")
+    }
+
+    private suspend fun awaitBlockState(
+        viewModel: MainViewModel,
+        predicate: (com.example.data.PublicAccountBlocksState) -> Boolean
+    ) = withTimeout(TEST_TIMEOUT_MS) {
+        while (true) {
+            shadowOf(Looper.getMainLooper()).idle()
+            val state = viewModel.publicAccountBlocksState.value
             if (predicate(state)) return@withTimeout state
             delay(50)
         }

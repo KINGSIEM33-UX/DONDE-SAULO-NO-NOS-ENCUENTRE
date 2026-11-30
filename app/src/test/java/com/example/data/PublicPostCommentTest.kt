@@ -149,4 +149,27 @@ class PublicPostCommentTest {
         assertThat(merged).hasSize(1)
         assertThat(merged.single().text).isEqualTo("Texto actualizado")
     }
+
+    @Test
+    fun commentVisibilityFiltersOnlyLocallyBlockedAuthors() {
+        val blockedId = "blocked_123"
+        val visible = PublicPostComment(
+            id = "public_comment_${"f".repeat(32)}",
+            postId = postId,
+            authorId = uid,
+            authorName = profile.username,
+            text = "Visible"
+        )
+        val hidden = visible.copy(
+            id = "public_comment_${"a".repeat(32)}",
+            authorId = blockedId,
+            authorName = "Blocked.user",
+            text = "Hidden"
+        )
+
+        assertThat(visiblePublicPostComments(listOf(visible, hidden), setOf(blockedId)))
+            .containsExactly(visible)
+        assertThat(visiblePublicPostComments(listOf(visible, hidden), emptySet()))
+            .containsExactly(visible, hidden)
+    }
 }

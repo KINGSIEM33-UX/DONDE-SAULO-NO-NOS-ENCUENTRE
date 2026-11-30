@@ -44,12 +44,20 @@ import com.example.data.PublicFeedStatus
 import com.example.data.PublicFeedPreferencesState
 import com.example.data.PublicFeedPreferencesStatus
 import com.example.data.PublicFeedPreferences
+import com.example.data.PublicAccountBlock
+import com.example.data.PublicAccountBlocksSnapshot
+import com.example.data.PublicAccountBlocksState
+import com.example.data.PublicAccountBlocksStatus
+import com.example.data.PublicAuthorAccessSnapshot
 import com.example.data.PublicFollowingFeedPaging
 import com.example.data.PublicPostEditState
 import com.example.data.SavedPostsPaging
+import com.example.data.SavedPostItem
 import com.example.data.SavedPostsState
 import com.example.data.SavedPostsStatus
 import com.example.data.mergeLiveSavedPostsPage
+import com.example.data.hideSavedPostsByAuthor
+import com.example.data.mergeOlderSavedPostsPage
 import com.example.data.PublicPost
 import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentCursor
@@ -67,6 +75,7 @@ import com.example.data.PublicProfileSearchState
 import com.example.data.effectivePublicFeedAuthors
 import com.example.data.mergePublicPostCommentPages
 import com.example.data.publicPostNewestFirstComparator
+import com.example.data.visiblePublicPostComments
 import com.example.data.RecentChapter
 import com.example.data.Repository
 import com.example.data.RsvpChoice
@@ -86,6 +95,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -98,10 +108,12 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -148,7 +160,8 @@ data class PublicPostLikeState(
 class MainViewModel(
     private val repository: Repository,
     private val socialRepository: SocialRepository? = repository.firestore?.let { SocialRepository(it) },
-    private val publicFeedPreferencesObserver: ((String) -> Flow<PublicFeedPreferences>)? = null
+    private val publicFeedPreferencesObserver: ((String) -> Flow<PublicFeedPreferences>)? = null,
+    private val publicAccountBlocksObserver: ((String) -> Flow<PublicAccountBlocksSnapshot>)? = null
 ) : ViewModel() {
 
     private companion object {
@@ -191,6 +204,7 @@ class MainViewModel(
     val followingEntries = MutableStateFlow<List<FollowingEntry>>(emptyList())
     val publicFeedState = MutableStateFlow(PublicFeedState())
     val publicFeedPreferencesState = MutableStateFlow(PublicFeedPreferencesState())
+    val publicAccountBlocksState = MutableStateFlow(PublicAccountBlocksState())
     val publicPostEditState = MutableStateFlow(PublicPostEditState())
     val publicPostLikeStates = MutableStateFlow<Map<String, PublicPostLikeState>>(emptyMap())
     val publicPostSaveStates = MutableStateFlow<Map<String, PublicPostSaveState>>(emptyMap())
@@ -229,10 +243,19 @@ class MainViewModel(
     private val publicPostSaveJobs = mutableMapOf<String, Job>()
     private var publicPostSaveSessionGeneration = 0L
     private var savedPostsObserverJob: Job? = null
+    private var savedPostsAccessObserverJob: Job? = null
     private var savedPostsLoadMoreJob: Job? = null
     private val savedPostsActionJobs = mutableSetOf<Job>()
     private var savedPostsLifecycleGeneration = 0L
     private var savedPostsObservedScope: String? = null
+    private var savedPostsAccessSessionGeneration = 0L
+    private var savedPostsAccessObserverGeneration = 0L
+    private var savedPostsAccessObservedScope: String? = null
+    private var savedPostsAccessObservedUserId: String? = null
+    private var savedPostsAccessObservedAuthors: Set<String> = emptySet()
+    private val savedPostsKnownAuthorsByPostId = mutableMapOf<String, String>()
+    private var savedPostsAccessStatesByAuthor: Map<String, PublicAuthorAccessSnapshot> = emptyMap()
+    private val savedPostsAccessUnavailableAuthors = mutableSetOf<String>()
     private var savedPostsRecentPageIds: List<String> = emptyList()
     private var savedPostsHasLoadedOlderPage = false
     private var publicPostCommentsObserverJob: Job? = null
@@ -240,6 +263,14 @@ class MainViewModel(
     private val publicPostCommentsMutationJobs = mutableSetOf<Job>()
     private var publicPostCommentsObservedScope: String? = null
     private var publicPostCommentsSessionGeneration = 0L
+    private var publicPostCommentsAccessObserverJob: Job? = null
+    private var publicPostCommentsAccessRecoveryJob: Job? = null
+    private var publicPostCommentsAccessObserverGeneration = 0L
+    private var publicPostCommentsAccessObservedScope: String? = null
+    private var publicPostCommentsAccessObservedAuthors: Set<String> = emptySet()
+    private var publicPostCommentsAccessStatesByAuthor: Map<String, PublicAuthorAccessSnapshot> = emptyMap()
+    private val publicPostCommentsAccessUnavailableAuthors = mutableSetOf<String>()
+    private var publicPostCommentsActiveParent: PublicPostComment? = null
     private var publicPostCommentsOlderCursor: PublicPostCommentCursor? = null
     private var publicPostCommentsRecent: List<PublicPostComment> = emptyList()
     private var publicPostCommentsOlder: List<PublicPostComment> = emptyList()
@@ -249,6 +280,9 @@ class MainViewModel(
     private var publicFeedObservedAuthors: List<String>? = null
     private var publicFeedObserverGeneration = 0L
     private var publicFeedPreferencesSessionGeneration = 0L
+    private var publicAccountBlocksSessionGeneration = 0L
+    private var publicAccountBlocksContentGeneration = 0L
+    private var publicAccountBlocksLastIdsForSession: Set<String>? = null
     private var publicFeedCandidateSnapshot: List<PublicPost> = emptyList()
     private var publicFeedLatestSnapshot: List<PublicPost> = emptyList()
     private var publicFeedVisiblePostCount = 0
@@ -1515,6 +1549,8 @@ class MainViewModel(
         publicProfileSearchJob?.cancel()
         publicProfileDetailJob?.cancel()
         publicFeedPreferencesSessionGeneration++
+        publicAccountBlocksSessionGeneration++
+        publicAccountBlocksContentGeneration++
         publicSocialActionJobs.toList().forEach { it.cancel() }
         publicSocialActionJobs.clear()
         profileJob = null
@@ -1543,6 +1579,7 @@ class MainViewModel(
         followingEntries.value = emptyList()
         publicFeedState.value = PublicFeedState(status = PublicFeedStatus.SIGNED_OUT)
         publicFeedPreferencesState.value = PublicFeedPreferencesState()
+        publicAccountBlocksState.value = PublicAccountBlocksState()
         publicProfileSearchState.value = PublicProfileSearchState()
         publicFeedObservedAuthors = null
     }
@@ -1572,6 +1609,16 @@ class MainViewModel(
         publicPostCommentsSessionGeneration++
         publicPostCommentsObserverJob?.cancel()
         publicPostCommentsObserverJob = null
+        publicPostCommentsAccessObserverGeneration++
+        publicPostCommentsAccessObserverJob?.cancel()
+        publicPostCommentsAccessObserverJob = null
+        publicPostCommentsAccessRecoveryJob?.cancel()
+        publicPostCommentsAccessRecoveryJob = null
+        publicPostCommentsAccessObservedScope = null
+        publicPostCommentsAccessObservedAuthors = emptySet()
+        publicPostCommentsAccessStatesByAuthor = emptyMap()
+        publicPostCommentsAccessUnavailableAuthors.clear()
+        publicPostCommentsActiveParent = null
         publicPostCommentsLoadMoreJob?.cancel()
         publicPostCommentsLoadMoreJob = null
         publicPostCommentsMutationJobs.toList().forEach { it.cancel() }
@@ -1596,11 +1643,194 @@ class MainViewModel(
         val parent = state.parentComment
         return currentUserId.value == uid &&
             socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicAccountBlocksState.value.status == PublicAccountBlocksStatus.READY &&
+            (parent == null || parent.authorId !in (
+                publicAccountBlocksState.value.blockedUserIds + publicPostCommentsAccessUnavailableAuthors
+            )) &&
             publicPostCommentsSessionGeneration == sessionGeneration &&
             publicPostCommentsObservedScope == expectedScope &&
             activePublicPost(postId) != null &&
             parent?.id.orEmpty() == parentCommentId &&
             (parent == null || (parent.parentCommentId.isEmpty() && parent.belongsToConversation(postId, "")))
+    }
+
+    private fun updatePublicPostCommentsAccessObserver(
+        uid: String,
+        postId: String,
+        parentCommentId: String,
+        sessionGeneration: Long
+    ) {
+        val repo = socialRepository ?: return
+        val state = publicPostCommentsStates.value[postId] ?: return
+        if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) return
+        val scope = "$uid::$postId::$parentCommentId"
+        val authors = buildSet {
+            state.parentComment?.authorId?.takeIf { it != uid }?.let(::add)
+            publicPostCommentsRecent.asSequence().map { it.authorId }.filter { it != uid }.forEach(::add)
+            publicPostCommentsOlder.asSequence().map { it.authorId }.filter { it != uid }.forEach(::add)
+            if (publicPostCommentsAccessObservedScope == scope) {
+                publicPostCommentsAccessObservedAuthors.filter { it != uid }.forEach(::add)
+            }
+        }.toSortedSet()
+        if (publicPostCommentsAccessObserverJob?.isActive == true &&
+            publicPostCommentsAccessObservedScope == scope &&
+            publicPostCommentsAccessObservedAuthors == authors
+        ) return
+
+        publicPostCommentsAccessObserverJob?.cancel()
+        val observerGeneration = ++publicPostCommentsAccessObserverGeneration
+        publicPostCommentsAccessObservedScope = scope
+        publicPostCommentsAccessObservedAuthors = authors
+        publicPostCommentsAccessStatesByAuthor = publicPostCommentsAccessStatesByAuthor.filterKeys { it in authors }
+        publicPostCommentsAccessUnavailableAuthors.retainAll(authors)
+        if (authors.isEmpty()) {
+            publicPostCommentsAccessObserverJob = null
+            publicPostCommentsAccessStatesByAuthor = emptyMap()
+            publicPostCommentsAccessUnavailableAuthors.clear()
+            return
+        }
+
+        publicPostCommentsAccessObserverJob = viewModelScope.launch {
+            repo.observePublicAuthorAccess(authors.toList())
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    if (!isCurrentPublicPostCommentsAccessScope(
+                            uid, postId, parentCommentId, sessionGeneration, observerGeneration, scope, authors
+                        )
+                    ) return@catch
+                    Log.w("MainViewModel", "Public comment author access observer error: ${error.message}")
+                    publicPostCommentsAccessStatesByAuthor = emptyMap()
+                    publicPostCommentsAccessUnavailableAuthors.addAll(authors)
+                    applyPublicPostCommentsAccessUnavailable(postId, authors)
+                    startPublicPostCommentsAccessRecovery(uid, postId, parentCommentId, sessionGeneration, authors)
+                }
+                .collect { accessByAuthor ->
+                    if (!isCurrentPublicPostCommentsAccessScope(
+                            uid, postId, parentCommentId, sessionGeneration, observerGeneration, scope, authors
+                        )
+                    ) return@collect
+                    val previouslyUnavailable = publicPostCommentsAccessUnavailableAuthors.intersect(authors)
+                    val deniedAuthors = (authors - accessByAuthor.keys) +
+                        accessByAuthor.filterValues { !it.canRead }.keys +
+                        (authors intersect publicAccountBlocksState.value.blockedUserIds)
+                    publicPostCommentsAccessStatesByAuthor = accessByAuthor.filterKeys { it in authors }
+                    publicPostCommentsAccessUnavailableAuthors.removeAll(authors)
+                    publicPostCommentsAccessUnavailableAuthors.addAll(deniedAuthors)
+
+                    if (deniedAuthors.isNotEmpty()) {
+                        applyPublicPostCommentsAccessUnavailable(postId, deniedAuthors)
+                        startPublicPostCommentsAccessRecovery(
+                            uid, postId, parentCommentId, sessionGeneration, deniedAuthors
+                        )
+                    }
+
+                    val recoveredAuthors = previouslyUnavailable - deniedAuthors
+                    if (recoveredAuthors.isNotEmpty()) {
+                        val activeParent = publicPostCommentsStates.value[postId]?.parentComment
+                        startPublicPostCommentsObserver(uid, postId, activeParent)
+                    }
+                }
+        }
+    }
+
+    private fun startPublicPostCommentsAccessRecovery(
+        uid: String,
+        postId: String,
+        parentCommentId: String,
+        sessionGeneration: Long,
+        unavailableAuthors: Set<String>
+    ) {
+        val repo = socialRepository ?: return
+        if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) return
+        val recoveryAuthors = (unavailableAuthors + publicPostCommentsAccessUnavailableAuthors)
+            .filter { it !in publicAccountBlocksState.value.blockedUserIds }
+            .toSortedSet()
+        if (recoveryAuthors.isEmpty()) return
+
+        publicPostCommentsAccessRecoveryJob?.cancel()
+        publicPostCommentsAccessRecoveryJob = viewModelScope.launch {
+            var retryDelayMs = 1_000L
+            var recovered = false
+            // Permission-denied snapshot listeners can terminate, so recheck the author index directly.
+            while (isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) {
+                try {
+                    val accessByAuthor = repo.fetchPublicAuthorAccess(recoveryAuthors.toList())
+                    if (recoveryAuthors.all { accessByAuthor[it]?.canRead == true }) {
+                        recovered = true
+                        break
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w("MainViewModel", "Public comment access recovery check failed: ${error.message}")
+                }
+                withContext(Dispatchers.IO) { delay(retryDelayMs) }
+                retryDelayMs = (retryDelayMs * 2).coerceAtMost(5_000L)
+            }
+            if (!recovered || !isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) {
+                return@launch
+            }
+            val activeParent = publicPostCommentsStates.value[postId]?.parentComment
+            publicPostCommentsAccessRecoveryJob = null
+            startPublicPostCommentsObserver(uid, postId, activeParent)
+        }
+    }
+
+    private fun isCurrentPublicPostCommentsAccessScope(
+        uid: String,
+        postId: String,
+        parentCommentId: String,
+        sessionGeneration: Long,
+        observerGeneration: Long = publicPostCommentsAccessObserverGeneration,
+        scope: String = "$uid::$postId::$parentCommentId",
+        authors: Set<String> = publicPostCommentsAccessObservedAuthors
+    ): Boolean = currentUserId.value == uid &&
+        socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+        publicAccountBlocksState.value.status == PublicAccountBlocksStatus.READY &&
+        publicPostCommentsSessionGeneration == sessionGeneration &&
+        publicPostCommentsAccessObserverGeneration == observerGeneration &&
+        publicPostCommentsObservedScope == scope &&
+        publicPostCommentsAccessObservedScope == scope &&
+        publicPostCommentsAccessObservedAuthors == authors &&
+        activePublicPost(postId) != null &&
+        publicPostCommentsStates.value[postId]?.parentComment?.id.orEmpty() == parentCommentId
+
+    private fun applyPublicPostCommentsAccessUnavailable(postId: String, unavailableAuthors: Set<String>) {
+        val state = publicPostCommentsStates.value[postId] ?: return
+        if (state.parentComment?.authorId in unavailableAuthors) {
+            stopPublicPostComments(clearState = true)
+            return
+        }
+        val unavailable = publicAccountBlocksState.value.blockedUserIds + publicPostCommentsAccessUnavailableAuthors
+        publicPostCommentsRecent = publicPostCommentsRecent.filterNot { it.authorId in unavailable }
+        publicPostCommentsOlder = publicPostCommentsOlder.filterNot { it.authorId in unavailable }
+        updatePublicPostCommentsState(postId) {
+            it.copy(
+                comments = visiblePublicPostComments(
+                    mergePublicPostCommentPages(publicPostCommentsRecent, publicPostCommentsOlder),
+                    unavailable
+                )
+            )
+        }
+    }
+
+    private fun isFirestorePermissionDenied(error: Throwable): Boolean {
+        var current: Throwable? = error
+        while (current != null) {
+            if (current is FirebaseFirestoreException &&
+                current.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+            ) return true
+            current = current.cause
+        }
+        return false
+    }
+
+    private fun publicCommentsRetryDelayMs(attempt: Long): Long {
+        var delayMs = 1_000L
+        repeat(attempt.coerceAtMost(5L).toInt()) {
+            delayMs = (delayMs * 2).coerceAtMost(30_000L)
+        }
+        return delayMs
     }
 
     private fun updatePublicPostCommentsState(
@@ -1628,7 +1858,12 @@ class MainViewModel(
     private fun startPublicSocialObservers(uid: String) {
         val repo = socialRepository ?: return
         val preferencesGeneration = ++publicFeedPreferencesSessionGeneration
+        val blocksGeneration = ++publicAccountBlocksSessionGeneration
+        publicAccountBlocksContentGeneration++
+        publicAccountBlocksLastIdsForSession = null
         publicFeedPreferencesState.value = PublicFeedPreferencesState(status = PublicFeedPreferencesStatus.LOADING)
+        publicAccountBlocksState.value = PublicAccountBlocksState(status = PublicAccountBlocksStatus.LOADING)
+        savedPostsState.value = savedPostsState.value.copy(items = savedPostsState.value.items.map { it.copy(post = null) })
         followingEntries.value = emptyList()
         publicFeedState.value = PublicFeedState(status = PublicFeedStatus.LOADING)
         publicProfileJob = viewModelScope.launch {
@@ -1656,43 +1891,112 @@ class MainViewModel(
                         publicFeedPreferencesObserver?.invoke(uid)
                             ?: repo.observePublicFeedPreferences(uid)
                     )
+                },
+                flow {
+                    emitAll(publicAccountBlocksObserver?.invoke(uid) ?: repo.observePublicAccountBlocks(uid))
                 }
-            ) { entries, preferences -> entries to preferences }
+            ) { entries, preferences, blocks -> Triple(entries, preferences, blocks) }
                 .catch { error ->
-                    Log.w("MainViewModel", "Following/preferences observer error: ${error.message}")
-                    failPublicFeedPreferencesSession(uid, preferencesGeneration)
+                    Log.w("MainViewModel", "Following/private-preferences/block observer error: ${error.message}")
+                    failPublicFeedPreferencesSession(uid, preferencesGeneration, blocksGeneration)
                 }
-                .collect { (entries, preferences) ->
-                    if (!isCurrentPublicFeedPreferencesSession(uid, preferencesGeneration)) return@collect
-                    if (preferences.viewerId != uid) {
-                        failPublicFeedPreferencesSession(uid, preferencesGeneration)
+                .collect { (entries, preferences, blocks) ->
+                    if (!isCurrentPublicFeedPreferencesSession(uid, preferencesGeneration) ||
+                        !isCurrentPublicAccountBlocksSession(uid, blocksGeneration)
+                    ) return@collect
+                    if (preferences.viewerId != uid || blocks.blockerId != uid) {
+                        failPublicFeedPreferencesSession(uid, preferencesGeneration, blocksGeneration)
+                        return@collect
+                    }
+                    if (blocks.isOverflow || blocks.hasMalformedRecords ||
+                        blocks.blocks.any { !it.belongsTo(uid, it.blockedUserId) }
+                    ) {
+                        failPublicFeedPreferencesSession(
+                            uid,
+                            preferencesGeneration,
+                            blocksGeneration,
+                            blockErrorMessage = "La lista privada de cuentas bloqueadas no es válida o supera el límite. El feed se ha pausado por seguridad.",
+                            blockRows = blocks.blocks
+                        )
                         return@collect
                     }
                     val validEntries = entries.filter { it.belongsTo(uid, it.followedId) }
                     followingEntries.value = validEntries
+                    val newBlockedIds = blocks.blocks.map { it.blockedUserId }.toSet()
+                    val blockSetChanged = publicAccountBlocksLastIdsForSession != newBlockedIds
+                    if (blockSetChanged) {
+                        publicAccountBlocksContentGeneration++
+                        applyPublicBlockVisibility(newBlockedIds)
+                        publicAccountBlocksLastIdsForSession = newBlockedIds
+                    }
+                    publicAccountBlocksState.value = publicAccountBlocksState.value.copy(
+                        status = PublicAccountBlocksStatus.READY,
+                        blocks = blocks.blocks,
+                        message = null
+                    )
                     publicFeedPreferencesState.value = publicFeedPreferencesState.value.copy(
                         status = PublicFeedPreferencesStatus.READY,
                         mutedAuthorIds = preferences.mutedAuthorIds
                     )
+                    if (blockSetChanged) retrySavedPublicPosts()
                     startPublicFeedObserver(
                         uid,
                         validEntries.map { it.followedId },
-                        preferences.mutedAuthorIds
+                        preferences.mutedAuthorIds,
+                        newBlockedIds
                     )
                 }
         }
     }
 
+    private fun isCurrentPublicAccountBlocksSession(uid: String, generation: Long): Boolean =
+        currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicAccountBlocksSessionGeneration == generation
+
     private fun isCurrentPublicFeedPreferencesSession(uid: String, generation: Long): Boolean =
         currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
             publicFeedPreferencesSessionGeneration == generation
 
-    private fun failPublicFeedPreferencesSession(uid: String, generation: Long) {
-        if (!isCurrentPublicFeedPreferencesSession(uid, generation)) return
-        val message = "No se pudieron cargar tus seguidos y preferencias privadas. El feed se ha pausado para no mostrar cuentas silenciadas. Revisa la conexión y vuelve a intentarlo."
+    private fun failPublicFeedPreferencesSession(
+        uid: String,
+        generation: Long,
+        blocksGeneration: Long,
+        blockErrorMessage: String? = null,
+        blockRows: List<PublicAccountBlock>? = null
+    ) {
+        if (!isCurrentPublicFeedPreferencesSession(uid, generation) ||
+            !isCurrentPublicAccountBlocksSession(uid, blocksGeneration)
+        ) return
+        val message = blockErrorMessage
+            ?: "No se pudieron cargar tus seguidos, preferencias privadas o cuentas bloqueadas. El feed se ha pausado por seguridad. Revisa la conexión y vuelve a intentarlo."
         followingEntries.value = emptyList()
         publicFeedPreferencesState.value = PublicFeedPreferencesState(
             status = PublicFeedPreferencesStatus.ERROR,
+            message = message
+        )
+        publicAccountBlocksState.value = PublicAccountBlocksState(
+            status = PublicAccountBlocksStatus.ERROR,
+            blocks = blockRows ?: emptyList(),
+            busyUserIds = emptySet(),
+            message = message
+        )
+        publicAccountBlocksContentGeneration++
+        publicAccountBlocksLastIdsForSession = null
+        publicProfileSearchState.value = publicProfileSearchState.value.copy(
+            profiles = emptyList(), isSearching = false, message = message
+        )
+        val detailPosts = publicProfileDetailState.value.posts
+        publicProfileDetailSessionGeneration++
+        publicProfileDetailJob?.cancel()
+        publicProfileDetailJob = null
+        publicProfileDetailState.value = PublicProfileDetailState()
+        releaseDetachedPublicProfilePosts(detailPosts)
+        stopPublicPostComments(clearState = true)
+        val hiddenSavedItems = savedPostsState.value.items.map { it.copy(post = null) }
+        stopSavedPostsObserver()
+        savedPostsState.value = SavedPostsState(
+            status = SavedPostsStatus.ERROR,
+            items = hiddenSavedItems,
             message = message
         )
         publicFeedJob?.cancel()
@@ -1709,13 +2013,15 @@ class MainViewModel(
         uid: String,
         followedIds: List<String>,
         mutedAuthorIds: Set<String>,
+        blockedAuthorIds: Set<String>,
         forceRestart: Boolean = false
     ) {
         val repo = socialRepository ?: return
         if (currentUserId.value != uid || socialSyncState.value.origin != DataOrigin.CLOUD_REAL ||
-            publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY
+            publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY ||
+            publicAccountBlocksState.value.status != PublicAccountBlocksStatus.READY
         ) return
-        val authors = effectivePublicFeedAuthors(uid, followedIds, mutedAuthorIds)
+        val authors = effectivePublicFeedAuthors(uid, followedIds, mutedAuthorIds, blockedAuthorIds)
         val sameScope = publicFeedObservedAuthors == authors
         if (sameScope && publicFeedJob?.isActive == true && !forceRestart) return
         publicFeedJob?.cancel()
@@ -1831,11 +2137,13 @@ class MainViewModel(
     private fun isCurrentPublicFeedScope(uid: String, authors: List<String>, generation: Long): Boolean =
         currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
             publicFeedPreferencesState.value.status == PublicFeedPreferencesStatus.READY &&
+            publicAccountBlocksState.value.status == PublicAccountBlocksStatus.READY &&
             publicFeedObserverGeneration == generation && publicFeedObservedAuthors == authors &&
             authors == effectivePublicFeedAuthors(
                 uid,
                 followingEntries.value.map { it.followedId },
-                publicFeedPreferencesState.value.mutedAuthorIds
+                publicFeedPreferencesState.value.mutedAuthorIds,
+                publicAccountBlocksState.value.blockedUserIds
             )
 
     private fun replacePublicFollowingFeedPost(post: PublicPost) {
@@ -1861,14 +2169,42 @@ class MainViewModel(
         )
     }
 
+    private fun removePublicFollowingFeedPostsByAuthor(authorId: String) {
+        val hiddenPostIds = (publicFeedCandidateSnapshot + publicFeedLatestSnapshot + publicFeedState.value.posts)
+            .filter { it.authorId == authorId }
+            .map { it.id }
+            .toSet()
+        if (hiddenPostIds.isEmpty()) return
+
+        publicFeedCandidateSnapshot = publicFeedCandidateSnapshot.filterNot { it.id in hiddenPostIds }
+        publicFeedLatestSnapshot = publicFeedLatestSnapshot.filterNot { it.id in hiddenPostIds }
+        publicFeedVisiblePostCount = minOf(publicFeedVisiblePostCount, publicFeedCandidateSnapshot.size)
+        val visiblePosts = publicFeedCandidateSnapshot.take(publicFeedVisiblePostCount)
+        publicFeedState.value = publicFeedState.value.copy(
+            status = if (visiblePosts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
+            posts = visiblePosts,
+            hasMore = publicFeedCandidateSnapshot.size > visiblePosts.size,
+            hasNewerPosts = publicFeedLatestSnapshot != publicFeedCandidateSnapshot
+        )
+        if (publicPostCommentsStates.value.keys.any { it in hiddenPostIds }) {
+            stopPublicPostComments(clearState = true)
+        }
+        clearPublicPostLikeStates()
+        clearPublicPostSaveStates()
+        invalidateUnavailablePublicPostConversation()
+    }
+
     fun loadMorePublicFollowingPosts() {
         val uid = currentUserId.value ?: return
         val authors = publicFeedObservedAuthors ?: return
-        if (publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY) return
+        if (publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY ||
+            publicAccountBlocksState.value.status != PublicAccountBlocksStatus.READY
+        ) return
         val expectedAuthors = effectivePublicFeedAuthors(
             uid,
             followingEntries.value.map { it.followedId },
-            publicFeedPreferencesState.value.mutedAuthorIds
+            publicFeedPreferencesState.value.mutedAuthorIds,
+            publicAccountBlocksState.value.blockedUserIds
         )
         if (authors != expectedAuthors ||
             !isCurrentPublicFeedScope(uid, authors, publicFeedObserverGeneration) ||
@@ -1898,12 +2234,14 @@ class MainViewModel(
         val authors = publicFeedObservedAuthors ?: return
         val followedIds = followingEntries.value.map { it.followedId }
         val mutedAuthorIds = publicFeedPreferencesState.value.mutedAuthorIds
+        val blockedAuthorIds = publicAccountBlocksState.value.blockedUserIds
         if (publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY ||
-            authors != effectivePublicFeedAuthors(uid, followedIds, mutedAuthorIds) ||
+            publicAccountBlocksState.value.status != PublicAccountBlocksStatus.READY ||
+            authors != effectivePublicFeedAuthors(uid, followedIds, mutedAuthorIds, blockedAuthorIds) ||
             !isCurrentPublicFeedScope(uid, authors, publicFeedObserverGeneration)
         ) return
         publicFeedAdoptNextSnapshotOnCollect = true
-        startPublicFeedObserver(uid, followedIds, mutedAuthorIds, forceRestart = true)
+        startPublicFeedObserver(uid, followedIds, mutedAuthorIds, blockedAuthorIds, forceRestart = true)
     }
 
     private fun launchPublicSocialAction(
@@ -1989,9 +2327,11 @@ class MainViewModel(
             }
             result.fold(
                 onSuccess = { profiles ->
-                    if (currentUserId.value == uid && publicProfileSearchState.value.query == cleanQuery) {
+                    if (currentUserId.value == uid && publicProfileSearchState.value.query == cleanQuery &&
+                        publicAccountBlocksState.value.status == PublicAccountBlocksStatus.READY
+                    ) {
                         publicProfileSearchState.value = publicProfileSearchState.value.copy(
-                            profiles = profiles,
+                            profiles = profiles.filterNot { it.userId in publicAccountBlocksState.value.blockedUserIds },
                             isSearching = false,
                             message = if (profiles.isEmpty()) "No se encontraron perfiles públicos con ese nombre." else null
                         )
@@ -2040,6 +2380,15 @@ class MainViewModel(
             )
             return
         }
+        if (publicAccountBlocksState.value.status != PublicAccountBlocksStatus.READY ||
+            cleanTargetId in publicAccountBlocksState.value.blockedUserIds
+        ) {
+            publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                status = PublicProfileDetailStatus.ERROR,
+                message = "Este perfil público no está disponible."
+            )
+            return
+        }
 
         val detailJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -2074,6 +2423,32 @@ class MainViewModel(
                     if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@collect
                     val validPosts = posts.filter { it.authorId == cleanTargetId && it.isValidPublicPost() }
                     val current = publicProfileDetailState.value
+                    if (validPosts.isEmpty() && cleanTargetId != uid) {
+                        // An empty snapshot can mean either "no posts" or that Rules just hid
+                        // this author's index. Recheck the profile so a new external block is
+                        // shown as unavailable rather than as a genuinely empty profile.
+                        val profileCheck = repo.getDiscoverablePublicProfile(cleanTargetId, uid)
+                        if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@collect
+                        if (profileCheck.isFailure || profileCheck.getOrNull() == null) {
+                            val hiddenCommentPost = publicPostCommentsStates.value.keys.any { postId ->
+                                activePublicPost(postId)?.authorId == cleanTargetId
+                            }
+                            val latest = publicProfileDetailState.value
+                            val detachedPosts = latest.posts
+                            publicProfileDetailState.value = latest.copy(
+                                status = PublicProfileDetailStatus.ERROR,
+                                profile = null,
+                                posts = emptyList(),
+                                message = "Este perfil público no está disponible."
+                            )
+                            removePublicFollowingFeedPostsByAuthor(cleanTargetId)
+                            retrySavedPublicPosts()
+                            if (hiddenCommentPost) stopPublicPostComments(clearState = true)
+                            releaseDetachedPublicProfilePosts(detachedPosts)
+                            invalidateUnavailablePublicPostConversation()
+                            return@collect
+                        }
+                    }
                     val detachedPosts = current.posts.filterNot { old -> validPosts.any { it.id == old.id } }
                     publicProfileDetailState.value = current.copy(
                         status = if (validPosts.isEmpty()) PublicProfileDetailStatus.EMPTY else PublicProfileDetailStatus.READY,
@@ -2118,6 +2493,8 @@ class MainViewModel(
     private fun isCurrentPublicProfileDetailScope(uid: String, targetUserId: String, generation: Long): Boolean =
         currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
             publicProfileDetailSessionGeneration == generation &&
+            publicAccountBlocksState.value.status == PublicAccountBlocksStatus.READY &&
+            targetUserId !in publicAccountBlocksState.value.blockedUserIds &&
             publicProfileDetailState.value.targetUserId == targetUserId
 
     private fun releaseDetachedPublicProfilePosts(posts: List<PublicPost>) {
@@ -2132,6 +2509,201 @@ class MainViewModel(
                 publicPostSaveJobs.remove(post.id)?.cancel()
                 publicPostSaveStates.value = publicPostSaveStates.value - post.id
             }
+        }
+    }
+
+    private fun applyPublicBlockVisibility(
+        blockedAuthorIds: Set<String>,
+        keepUnavailableProfileOpen: Boolean = false
+    ) {
+        val activeComments = publicPostCommentsStates.value.entries.firstOrNull()
+        if (activeComments != null) {
+            val (postId, state) = activeComments
+            val blockedCommentAuthors = blockedAuthorIds + publicPostCommentsAccessUnavailableAuthors
+            val blockedParent = state.parentComment?.authorId?.let { it in blockedCommentAuthors } == true
+            if (blockedParent) {
+                stopPublicPostComments(clearState = true)
+            } else {
+                val visibleComments = visiblePublicPostComments(
+                    mergePublicPostCommentPages(publicPostCommentsRecent, publicPostCommentsOlder),
+                    blockedCommentAuthors
+                )
+                publicPostCommentsStates.value = mapOf(postId to state.copy(comments = visibleComments))
+            }
+        }
+        if (blockedAuthorIds.isEmpty()) return
+        val detailPosts = publicProfileDetailState.value.posts
+        val knownPosts = publicFeedCandidateSnapshot + publicFeedLatestSnapshot +
+            publicFeedState.value.posts + detailPosts + savedPostsState.value.items.mapNotNull { it.post }
+        val savedPostIdsByBlockedAuthor = savedPostsKnownAuthorsByPostId
+            .filterValues { it in blockedAuthorIds }
+            .keys
+        val blockedPostIds = knownPosts.filter { it.authorId in blockedAuthorIds }
+            .map { it.id }
+            .toSet() + savedPostIdsByBlockedAuthor
+
+        publicFeedCandidateSnapshot = publicFeedCandidateSnapshot.filterNot { it.authorId in blockedAuthorIds }
+        publicFeedLatestSnapshot = publicFeedLatestSnapshot.filterNot { it.authorId in blockedAuthorIds }
+        publicFeedVisiblePostCount = minOf(publicFeedVisiblePostCount, publicFeedCandidateSnapshot.size)
+        val visiblePosts = publicFeedCandidateSnapshot.take(publicFeedVisiblePostCount)
+        if (blockedPostIds.isNotEmpty() || publicFeedState.value.posts.any { it.authorId in blockedAuthorIds }) {
+            val wasVisible = publicFeedState.value.status in setOf(PublicFeedStatus.READY, PublicFeedStatus.EMPTY)
+            publicFeedState.value = publicFeedState.value.copy(
+                status = if (!wasVisible) publicFeedState.value.status else
+                    if (visiblePosts.isEmpty()) PublicFeedStatus.EMPTY else PublicFeedStatus.READY,
+                posts = visiblePosts,
+                hasMore = publicFeedCandidateSnapshot.size > visiblePosts.size,
+                hasNewerPosts = publicFeedLatestSnapshot != publicFeedCandidateSnapshot
+            )
+        }
+        savedPostsState.value = hideSavedPostsByAuthor(savedPostsState.value, blockedAuthorIds).copy(
+            items = savedPostsState.value.items.map { item ->
+                if (item.postId in savedPostIdsByBlockedAuthor) item.copy(post = null) else item
+            }
+        )
+        publicProfileSearchState.value = publicProfileSearchState.value.copy(
+            profiles = publicProfileSearchState.value.profiles.filterNot { it.userId in blockedAuthorIds }
+        )
+        if (publicProfileDetailState.value.targetUserId in blockedAuthorIds) {
+            if (keepUnavailableProfileOpen) {
+                val previous = publicProfileDetailState.value
+                publicProfileDetailSessionGeneration++
+                publicProfileDetailJob?.cancel()
+                publicProfileDetailJob = null
+                publicProfileDetailState.value = previous.copy(
+                    status = PublicProfileDetailStatus.ERROR,
+                    profile = null,
+                    posts = emptyList(),
+                    message = "Este perfil público no está disponible."
+                )
+                releaseDetachedPublicProfilePosts(detailPosts)
+            } else {
+                closePublicProfileDetail()
+            }
+        } else if (detailPosts.any { it.authorId in blockedAuthorIds }) {
+            publicProfileDetailState.value = publicProfileDetailState.value.copy(
+                posts = detailPosts.filterNot { it.authorId in blockedAuthorIds }
+            )
+            releaseDetachedPublicProfilePosts(detailPosts.filter { it.authorId in blockedAuthorIds })
+        }
+        if (blockedPostIds.any { it in publicPostCommentsStates.value }) {
+            stopPublicPostComments(clearState = true)
+        }
+        if (blockedPostIds.isNotEmpty()) {
+            clearPublicPostLikeStates()
+            clearPublicPostSaveStates()
+        }
+        invalidateUnavailablePublicPostConversation()
+    }
+
+    fun setPublicAccountBlocked(
+        targetUserId: String,
+        targetUsername: String,
+        targetAvatarUrl: String,
+        shouldBlock: Boolean
+    ) {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        val targetId = targetUserId.trim()
+        val currentBlocks = publicAccountBlocksState.value
+        if (uid == null || repo == null || socialSyncState.value.origin != DataOrigin.CLOUD_REAL) {
+            publicAccountBlocksState.value = currentBlocks.copy(message = "Inicia sesión para gestionar las cuentas bloqueadas.")
+            return
+        }
+        val isRecoverableUnblock = !shouldBlock &&
+            currentBlocks.status == PublicAccountBlocksStatus.ERROR &&
+            targetId in currentBlocks.blockedUserIds
+        if (currentBlocks.status != PublicAccountBlocksStatus.READY && !isRecoverableUnblock) {
+            publicAccountBlocksState.value = currentBlocks.copy(
+                message = "La lista privada de cuentas bloqueadas no está disponible; inténtalo de nuevo."
+            )
+            return
+        }
+        if (!targetId.matches(Regex("^[a-zA-Z0-9_-]{1,128}$")) || targetId == uid) return
+        val isCurrentlyBlocked = targetId in currentBlocks.blockedUserIds
+        if (isCurrentlyBlocked == shouldBlock || targetId in currentBlocks.busyUserIds) return
+        if (shouldBlock && currentBlocks.blocks.size >= PublicAccountBlock.MAX_BLOCKED_PUBLIC_ACCOUNTS) {
+            publicAccountBlocksState.value = currentBlocks.copy(
+                message = "Has alcanzado el límite de ${PublicAccountBlock.MAX_BLOCKED_PUBLIC_ACCOUNTS} cuentas bloqueadas."
+            )
+            return
+        }
+
+        val generation = publicAccountBlocksSessionGeneration
+        publicAccountBlocksState.value = currentBlocks.copy(
+            busyUserIds = currentBlocks.busyUserIds + targetId,
+            message = null
+        )
+        fun finish(message: String) {
+            if (!isCurrentPublicAccountBlocksSession(uid, generation)) return
+            publicAccountBlocksState.value = publicAccountBlocksState.value.copy(
+                busyUserIds = publicAccountBlocksState.value.busyUserIds - targetId,
+                message = message
+            )
+            if (publicProfileDetailState.value.targetUserId == targetId) {
+                publicProfileDetailState.value = publicProfileDetailState.value.copy(actionMessage = message)
+            }
+        }
+        launchPublicSocialAction(uid, onUnexpectedFailure = { error ->
+            finish("No se pudo actualizar el bloqueo: ${error.localizedMessage ?: "error inesperado"}")
+        }) {
+            val result = repo.setPublicAccountBlocked(
+                targetUserId = targetId,
+                shouldBlock = shouldBlock,
+                targetUsername = targetUsername,
+                targetAvatarUrl = targetAvatarUrl,
+                blockerId = uid
+            )
+            if (!isCurrentPublicAccountBlocksSession(uid, generation)) return@launchPublicSocialAction
+            result.fold(
+                onSuccess = {
+                    val oldState = publicAccountBlocksState.value
+                    val isRecoveringInvalidList = !shouldBlock &&
+                        oldState.status != PublicAccountBlocksStatus.READY
+                    val updatedBlocks = if (shouldBlock) {
+                        if (targetId in oldState.blockedUserIds) oldState.blocks else oldState.blocks +
+                            PublicAccountBlock.pending(uid, targetId, targetUsername, targetAvatarUrl)
+                    } else {
+                        oldState.blocks.filterNot { it.blockedUserId == targetId }
+                    }
+                    val message = if (shouldBlock) {
+                        "Cuenta bloqueada. Sus perfiles y publicaciones públicas quedan ocultos para ambos. El seguimiento eliminado no se restaurará al desbloquear."
+                    } else {
+                        "Cuenta desbloqueada. El seguimiento eliminado no se ha restaurado."
+                    }
+                    publicAccountBlocksState.value = oldState.copy(
+                        status = if (isRecoveringInvalidList) oldState.status else PublicAccountBlocksStatus.READY,
+                        blocks = updatedBlocks,
+                        busyUserIds = oldState.busyUserIds - targetId,
+                        message = if (isRecoveringInvalidList) {
+                            "Registro eliminado. Se está volviendo a comprobar la lista privada."
+                        } else message
+                    )
+                    if (isRecoveringInvalidList) {
+                        retryPublicSocial()
+                        return@fold
+                    }
+                    val updatedBlockedIds = publicAccountBlocksState.value.blockedUserIds
+                    publicAccountBlocksLastIdsForSession = updatedBlockedIds
+                    publicAccountBlocksContentGeneration++
+                    applyPublicBlockVisibility(updatedBlockedIds)
+                    startPublicFeedObserver(
+                        uid = uid,
+                        followedIds = followingEntries.value.map { it.followedId },
+                        mutedAuthorIds = publicFeedPreferencesState.value.mutedAuthorIds,
+                        blockedAuthorIds = publicAccountBlocksState.value.blockedUserIds
+                    )
+                    if (publicProfileDetailState.value.targetUserId == targetId && shouldBlock) {
+                        closePublicProfileDetail()
+                    }
+                    // A block can revoke access to a previously hydrated saved-post body.
+                    // An unblock must also fetch fresh server data, never revive the old cache.
+                    retrySavedPublicPosts()
+                },
+                onFailure = { error ->
+                    finish("No se pudo ${if (shouldBlock) "bloquear" else "desbloquear"} esta cuenta: ${error.localizedMessage ?: "error de conexión o permisos"}")
+                }
+            )
         }
     }
 
@@ -2622,6 +3194,20 @@ class MainViewModel(
     }
 
     private fun stopSavedPostsObserver() {
+        stopSavedPostsMarkerObserver()
+        savedPostsAccessSessionGeneration++
+        savedPostsAccessObserverGeneration++
+        savedPostsAccessObserverJob?.cancel()
+        savedPostsAccessObserverJob = null
+        savedPostsAccessObservedScope = null
+        savedPostsAccessObservedUserId = null
+        savedPostsAccessObservedAuthors = emptySet()
+        savedPostsKnownAuthorsByPostId.clear()
+        savedPostsAccessStatesByAuthor = emptyMap()
+        savedPostsAccessUnavailableAuthors.clear()
+    }
+
+    private fun stopSavedPostsMarkerObserver() {
         savedPostsLifecycleGeneration++
         savedPostsObserverJob?.cancel()
         savedPostsObserverJob = null
@@ -2636,20 +3222,132 @@ class MainViewModel(
         invalidateUnavailablePublicPostConversation()
     }
 
+    private fun sanitizeSavedPostsForBlockState(state: SavedPostsState): SavedPostsState {
+        val blocks = publicAccountBlocksState.value
+        return if (blocks.status == PublicAccountBlocksStatus.READY) {
+            hideSavedPostsByAuthor(state, blocks.blockedUserIds + savedPostsAccessUnavailableAuthors)
+        } else {
+            state.copy(items = state.items.map { it.copy(post = null) })
+        }
+    }
+
+    private fun rememberSavedPostsAuthors(items: List<SavedPostItem>) {
+        val currentPostIds = items.mapTo(mutableSetOf()) { it.postId }
+        savedPostsKnownAuthorsByPostId.keys.retainAll(currentPostIds)
+        items.forEach { item ->
+            item.post?.authorId?.takeIf(String::isNotBlank)?.let { authorId ->
+                savedPostsKnownAuthorsByPostId[item.postId] = authorId
+            }
+        }
+    }
+
+    private fun updateSavedPostsAccessObserver(uid: String) {
+        val repo = socialRepository ?: return
+        val authors = savedPostsKnownAuthorsByPostId.values
+            .asSequence()
+            .filter { it != uid }
+            .toSortedSet()
+        val scope = "saved-access::$uid::$savedPostsAccessSessionGeneration"
+        if (authors.isEmpty()) {
+            savedPostsAccessObserverGeneration++
+            savedPostsAccessObserverJob?.cancel()
+            savedPostsAccessObserverJob = null
+            savedPostsAccessObservedScope = scope
+            savedPostsAccessObservedUserId = uid
+            savedPostsAccessObservedAuthors = emptySet()
+            savedPostsAccessStatesByAuthor = emptyMap()
+            savedPostsAccessUnavailableAuthors.clear()
+            return
+        }
+        if (savedPostsAccessObserverJob?.isActive == true &&
+            savedPostsAccessObservedScope == scope &&
+            savedPostsAccessObservedUserId == uid &&
+            savedPostsAccessObservedAuthors == authors
+        ) return
+
+        savedPostsAccessObserverJob?.cancel()
+        val observerGeneration = ++savedPostsAccessObserverGeneration
+        val sessionGeneration = savedPostsAccessSessionGeneration
+        savedPostsAccessObservedScope = scope
+        savedPostsAccessObservedUserId = uid
+        savedPostsAccessObservedAuthors = authors
+        savedPostsAccessStatesByAuthor = savedPostsAccessStatesByAuthor.filterKeys { it in authors }
+        savedPostsAccessUnavailableAuthors.retainAll(authors)
+
+        savedPostsAccessObserverJob = viewModelScope.launch {
+            repo.observePublicAuthorAccess(authors.toList())
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    if (isCurrentSavedPostsAccessScope(uid, scope, authors, observerGeneration, sessionGeneration)) {
+                        Log.w("MainViewModel", "Saved-post author access observer error: ${error.message}")
+                        savedPostsAccessUnavailableAuthors.addAll(authors)
+                        applyPublicBlockVisibility(authors, keepUnavailableProfileOpen = true)
+                        savedPostsState.value = savedPostsState.value.copy(
+                            message = "No se pudo comprobar el acceso a algunas publicaciones guardadas. Actualiza para volver a intentarlo."
+                        )
+                    }
+                }
+                .collect { accessByAuthor ->
+                    if (!isCurrentSavedPostsAccessScope(uid, scope, authors, observerGeneration, sessionGeneration)) {
+                        return@collect
+                    }
+                    val previousAccess = savedPostsAccessStatesByAuthor
+                    val previouslyUnavailable = savedPostsAccessUnavailableAuthors.intersect(authors)
+                    val deniedAuthors = (authors - accessByAuthor.keys) +
+                        accessByAuthor.filterValues { !it.canRead }.keys
+                    savedPostsAccessStatesByAuthor = accessByAuthor.filterKeys { it in authors }
+                    savedPostsAccessUnavailableAuthors.removeAll(authors)
+                    savedPostsAccessUnavailableAuthors.addAll(deniedAuthors)
+
+                    if (deniedAuthors.isNotEmpty()) {
+                        applyPublicBlockVisibility(deniedAuthors, keepUnavailableProfileOpen = true)
+                    } else {
+                        savedPostsState.value = sanitizeSavedPostsForBlockState(savedPostsState.value)
+                    }
+
+                    val accessRecoveredOrChanged = authors.any { authorId ->
+                        accessByAuthor[authorId]?.canRead == true &&
+                            (previousAccess[authorId] != accessByAuthor[authorId] || authorId in previouslyUnavailable)
+                    }
+                    if (accessRecoveredOrChanged && savedPostsState.value.status != SavedPostsStatus.LOADING) {
+                        retrySavedPublicPosts()
+                    }
+                }
+        }
+    }
+
+    private fun isCurrentSavedPostsAccessScope(
+        uid: String,
+        scope: String,
+        authors: Set<String>,
+        observerGeneration: Long,
+        sessionGeneration: Long
+    ): Boolean = currentUserId.value == uid &&
+        socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+        savedPostsAccessSessionGeneration == sessionGeneration &&
+        savedPostsAccessObserverGeneration == observerGeneration &&
+        savedPostsAccessObservedScope == scope &&
+        savedPostsAccessObservedUserId == uid &&
+        savedPostsAccessObservedAuthors == authors
+
     private fun startSavedPostsObserver(uid: String) {
         val repo = socialRepository ?: return
         if (savedPostsObserverJob?.isActive == true &&
             savedPostsObservedScope?.startsWith("saved::$uid::") == true
         ) return
-        stopSavedPostsObserver()
+        stopSavedPostsMarkerObserver()
         val lifecycleGeneration = savedPostsLifecycleGeneration
+        val blockGeneration = publicAccountBlocksContentGeneration
         val scope = "saved::$uid::$lifecycleGeneration"
         savedPostsObservedScope = scope
         savedPostsState.value = SavedPostsState(status = SavedPostsStatus.LOADING)
+        updateSavedPostsAccessObserver(uid)
         savedPostsObserverJob = viewModelScope.launch {
             repo.observeSavedPublicPosts(SavedPostsPaging.PAGE_SIZE)
                 .catch { error ->
-                    if (currentUserId.value == uid && savedPostsObservedScope == scope) {
+                    if (currentUserId.value == uid && savedPostsObservedScope == scope &&
+                        publicAccountBlocksContentGeneration == blockGeneration
+                    ) {
                         savedPostsState.value = SavedPostsState(
                             status = SavedPostsStatus.ERROR,
                             message = "No se pudieron cargar tus guardados. Vuelve a intentarlo."
@@ -2658,7 +3356,9 @@ class MainViewModel(
                     }
                 }
                 .collect { page ->
-                    if (currentUserId.value != uid || savedPostsObservedScope != scope) return@collect
+                    if (currentUserId.value != uid || savedPostsObservedScope != scope ||
+                        publicAccountBlocksContentGeneration != blockGeneration
+                    ) return@collect
                     val merge = mergeLiveSavedPostsPage(
                         currentState = savedPostsState.value,
                         page = page,
@@ -2672,7 +3372,9 @@ class MainViewModel(
                         savedPostsHasLoadedOlderPage = false
                     }
                     savedPostsRecentPageIds = merge.recentPageIds
-                    savedPostsState.value = merge.state
+                    rememberSavedPostsAuthors(merge.state.items)
+                    savedPostsState.value = sanitizeSavedPostsForBlockState(merge.state)
+                    updateSavedPostsAccessObserver(uid)
                     invalidateUnavailablePublicPostConversation()
                 }
         }
@@ -2680,7 +3382,7 @@ class MainViewModel(
 
     fun retrySavedPublicPosts() {
         val uid = currentUserId.value ?: return
-        stopSavedPostsObserver()
+        stopSavedPostsMarkerObserver()
         startSavedPostsObserver(uid)
     }
 
@@ -2692,24 +3394,28 @@ class MainViewModel(
         if (state.status != SavedPostsStatus.READY || !state.hasMore || state.isLoadingMore) return
         val scope = savedPostsObservedScope ?: return
         val lifecycleGeneration = savedPostsLifecycleGeneration
+        val blockGeneration = publicAccountBlocksContentGeneration
         if (savedPostsLoadMoreJob?.isActive == true) return
         savedPostsState.value = state.copy(isLoadingMore = true, message = null)
         savedPostsLoadMoreJob = viewModelScope.launch {
             try {
                 val result = repo.fetchOlderSavedPublicPostsPage(cursor, SavedPostsPaging.PAGE_SIZE)
                 if (currentUserId.value != uid || savedPostsLifecycleGeneration != lifecycleGeneration ||
+                    publicAccountBlocksContentGeneration != blockGeneration ||
                     savedPostsObservedScope != scope || savedPostsState.value.cursor !== cursor
                 ) return@launch
                 result.onSuccess { page ->
-                    val merged = (savedPostsState.value.items + page.items).distinctBy { it.postId }
+                    val merged = mergeOlderSavedPostsPage(savedPostsState.value.items, page.items)
                     savedPostsHasLoadedOlderPage = true
-                    savedPostsState.value = savedPostsState.value.copy(
+                    savedPostsState.value = sanitizeSavedPostsForBlockState(savedPostsState.value.copy(
                         status = if (merged.isEmpty()) SavedPostsStatus.EMPTY else SavedPostsStatus.READY,
                         items = merged,
                         cursor = page.nextCursor,
                         hasMore = page.hasMore,
                         isLoadingMore = false
-                    )
+                    ))
+                    rememberSavedPostsAuthors(merged)
+                    updateSavedPostsAccessObserver(uid)
                 }.onFailure {
                     savedPostsState.value = savedPostsState.value.copy(isLoadingMore = false, message = "No se pudieron cargar más guardados.")
                 }
@@ -2979,12 +3685,18 @@ class MainViewModel(
         postId: String,
         parentComment: PublicPostComment?
     ) {
-        if (currentUserId.value != uid || !isPublicPostAvailableForComments(postId)) return
+        if (currentUserId.value != uid || !isPublicPostAvailableForComments(postId) ||
+            publicAccountBlocksState.value.status != PublicAccountBlocksStatus.READY ||
+            parentComment?.authorId?.let {
+                it in (publicAccountBlocksState.value.blockedUserIds + publicPostCommentsAccessUnavailableAuthors)
+            } == true
+        ) return
         val parentCommentId = parentComment?.id.orEmpty()
         val scope = "$uid::$postId::$parentCommentId"
         stopPublicPostComments(clearState = false)
         val sessionGeneration = publicPostCommentsSessionGeneration
         publicPostCommentsObservedScope = scope
+        publicPostCommentsActiveParent = parentComment
         val previous = publicPostCommentsStates.value[postId] ?: PublicPostCommentsState()
         publicPostCommentsStates.value = mapOf(
             postId to previous.copy(
@@ -3014,14 +3726,46 @@ class MainViewModel(
             }
             return
         }
+        updatePublicPostCommentsAccessObserver(uid, postId, parentCommentId, sessionGeneration)
         publicPostCommentsObserverJob = viewModelScope.launch {
             repo.observePublicPostComments(postId, parentCommentId)
-                .catch { error ->
-                    if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) return@catch
-                    Log.w("MainViewModel", "Public post comments observer error: ${error::class.simpleName ?: "Unknown"}")
+                .retryWhen { error, attempt ->
+                    if (error is CancellationException) throw error
+                    if (!isFirestorePermissionDenied(error) ||
+                        !isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)
+                    ) return@retryWhen false
+                    Log.w("MainViewModel", "Public post comments access denied; retrying after backoff")
+                    publicPostCommentsRecent = emptyList()
+                    publicPostCommentsOlder = emptyList()
+                    publicPostCommentsOlderCursor = null
+                    publicPostCommentsHasStartedPagination = false
                     updatePublicPostCommentsState(postId) {
                         it.copy(
                             status = PublicPostCommentsStatus.ERROR,
+                            comments = emptyList(),
+                            nextCursor = null,
+                            hasMore = false,
+                            isLoadingMore = false,
+                            message = "Algunos comentarios no están disponibles. Se volverá a comprobar el acceso."
+                        )
+                    }
+                    delay(publicCommentsRetryDelayMs(attempt))
+                    true
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) return@catch
+                    Log.w("MainViewModel", "Public post comments observer error: ${error::class.simpleName ?: "Unknown"}")
+                    publicPostCommentsRecent = emptyList()
+                    publicPostCommentsOlder = emptyList()
+                    publicPostCommentsOlderCursor = null
+                    publicPostCommentsHasStartedPagination = false
+                    updatePublicPostCommentsState(postId) {
+                        it.copy(
+                            status = PublicPostCommentsStatus.ERROR,
+                            comments = emptyList(),
+                            nextCursor = null,
+                            hasMore = false,
                             isLoadingMore = false,
                             message = "No se pudieron cargar los comentarios. Comprueba tu acceso y vuelve a intentarlo."
                         )
@@ -3042,12 +3786,16 @@ class MainViewModel(
                     publicPostCommentsStates.value = mapOf(
                         postId to current.copy(
                             status = PublicPostCommentsStatus.READY,
-                            comments = mergePublicPostCommentPages(publicPostCommentsRecent, publicPostCommentsOlder),
+                            comments = visiblePublicPostComments(
+                                mergePublicPostCommentPages(publicPostCommentsRecent, publicPostCommentsOlder),
+                                publicAccountBlocksState.value.blockedUserIds + publicPostCommentsAccessUnavailableAuthors
+                            ),
                             nextCursor = publicPostCommentsOlderCursor,
                             hasMore = if (publicPostCommentsHasStartedPagination) current.hasMore else page.hasMore,
                             message = null
                         )
                     )
+                    updatePublicPostCommentsAccessObserver(uid, postId, parentCommentId, sessionGeneration)
                     invalidateUnavailablePublicContentReport()
                 }
         }
@@ -3073,22 +3821,40 @@ class MainViewModel(
         publicPostCommentsHasStartedPagination = true
         publicPostCommentsStates.value = mapOf(postId to state.copy(isLoadingMore = true, message = null))
         publicPostCommentsLoadMoreJob = viewModelScope.launch {
-            val result = repo.fetchOlderPublicPostCommentsPage(postId, parentCommentId, cursor)
+            var result = repo.fetchOlderPublicPostCommentsPage(postId, parentCommentId, cursor)
+            var retryAttempt = 0L
+            while (result.exceptionOrNull()?.let { isFirestorePermissionDenied(it) } == true &&
+                isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration) &&
+                publicPostCommentsOlderCursor === cursor
+            ) {
+                updatePublicPostCommentsState(postId) {
+                    it.copy(message = "Algunos comentarios no están disponibles. Se volverá a comprobar el acceso.")
+                }
+                delay(publicCommentsRetryDelayMs(retryAttempt++))
+                result = repo.fetchOlderPublicPostCommentsPage(postId, parentCommentId, cursor)
+            }
             if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration) ||
                 publicPostCommentsOlderCursor !== cursor
-            ) return@launch
+            ) {
+                publicPostCommentsLoadMoreJob = null
+                return@launch
+            }
             result.onSuccess { page ->
                 publicPostCommentsOlder = mergePublicPostCommentPages(page.comments, publicPostCommentsOlder)
                 publicPostCommentsOlderCursor = page.nextCursor
                 updatePublicPostCommentsState(postId) {
                     it.copy(
-                        comments = mergePublicPostCommentPages(publicPostCommentsRecent, publicPostCommentsOlder),
+                        comments = visiblePublicPostComments(
+                            mergePublicPostCommentPages(publicPostCommentsRecent, publicPostCommentsOlder),
+                            publicAccountBlocksState.value.blockedUserIds + publicPostCommentsAccessUnavailableAuthors
+                        ),
                         nextCursor = page.nextCursor,
                         hasMore = page.hasMore,
                         isLoadingMore = false,
                         message = null
                     )
                 }
+                updatePublicPostCommentsAccessObserver(uid, postId, parentCommentId, sessionGeneration)
             }.onFailure { error ->
                 Log.w("MainViewModel", "Public post comments pagination error: ${error::class.simpleName ?: "Unknown"}")
                 updatePublicPostCommentsState(postId) {
@@ -3160,7 +3926,15 @@ class MainViewModel(
     }
 
     private fun findPublicPostComment(state: PublicPostCommentsState, commentId: String): PublicPostComment? =
-        state.comments.firstOrNull { it.id == commentId } ?: state.parentComment?.takeIf { it.id == commentId }
+        state.comments.firstOrNull {
+            it.id == commentId && it.authorId !in (
+                publicAccountBlocksState.value.blockedUserIds + publicPostCommentsAccessUnavailableAuthors
+            )
+        } ?: state.parentComment?.takeIf {
+            it.id == commentId && it.authorId !in (
+                publicAccountBlocksState.value.blockedUserIds + publicPostCommentsAccessUnavailableAuthors
+            )
+        }
 
     private fun updateCachedPublicPostComment(
         commentId: String,

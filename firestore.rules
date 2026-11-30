@@ -684,14 +684,10 @@ service cloud.firestore {
     }
 
     function isValidPublicProfile(data, userId) {
-      return data.keys().hasAll([
+      return data.keys().hasOnly([
                'schemaVersion', 'userId', 'username', 'usernameLower', 'bio', 'avatarUrl',
                'discoverable', 'createdAt', 'updatedAt'
-             ]) &&
-             data.keys().hasOnly([
-               'schemaVersion', 'userId', 'username', 'usernameLower', 'bio', 'avatarUrl',
-               'discoverable', 'createdAt', 'updatedAt'
-             ]) &&
+             ]) && data.keys().size() == 9 &&
              data.schemaVersion == 1 &&
              data.userId == userId &&
              data.username is string && data.username.matches('^[a-zA-Z0-9_.-]{2,60}$') &&
@@ -760,10 +756,19 @@ service cloud.firestore {
 
     function isValidPublicFeedIndex(data, authorId) {
       return data.keys().hasAll(['authorId', 'postIds', 'updatedAt']) &&
-             data.keys().hasOnly(['authorId', 'postIds', 'updatedAt']) &&
+             data.keys().hasOnly(['authorId', 'postIds', 'updatedAt', 'accessGeneration']) &&
              isValidId(authorId) && data.authorId == authorId &&
              isValidPublicPostIdList(data.postIds) &&
-             data.updatedAt is timestamp;
+             data.updatedAt is timestamp &&
+             (!('accessGeneration' in data) ||
+              (data.accessGeneration is int && data.accessGeneration >= 0));
+    }
+
+    function isNextPublicFeedIndexAccessGeneration(oldData, newData) {
+      return 'accessGeneration' in newData && newData.accessGeneration is int &&
+             ((('accessGeneration' in oldData) && oldData.accessGeneration is int &&
+               newData.accessGeneration == oldData.accessGeneration + 1) ||
+              (!('accessGeneration' in oldData) && newData.accessGeneration == 1));
     }
 
     function isValidFollowingEntry(data, followerId, followedId) {
@@ -820,6 +825,45 @@ service cloud.firestore {
              isValidPublicFeedAuthorIds(data.mutedAuthorIds) &&
              !data.mutedAuthorIds.hasAny([viewerId]) &&
              data.updatedAt is timestamp;
+    }
+
+    function isValidPublicAccountBlock(data, blockerId, blockedUserId) {
+      return data.keys().hasOnly([
+               'schemaVersion', 'blockerId', 'blockedUserId', 'blockedUsername', 'blockedAvatarUrl', 'createdAt'
+             ]) && data.keys().size() == 6 &&
+             isValidId(blockerId) && isValidId(blockedUserId) && blockerId != blockedUserId &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             data.blockerId == blockerId && data.blockedUserId == blockedUserId &&
+             data.blockedUsername is string && data.blockedUsername.matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             isSafePublicAvatarUrl(data.blockedAvatarUrl) &&
+             data.createdAt is timestamp;
+    }
+
+    // Any document at either relationship path is fail-closed for public visibility.
+    // Owners can still remove malformed records from their private manager.
+    function hasPublicAccountBlock(blockerId, blockedUserId) {
+      return exists(/databases/$(database)/documents/social_graph/$(blockerId)/blocked/$(blockedUserId));
+    }
+
+    function isPublicBlockBetween(firstUserId, secondUserId) {
+      // Callers validate both UIDs at their boundary; repeating the regex checks
+      // for every directional block lookup needlessly expands comment Rules.
+      return firstUserId != secondUserId &&
+             (hasPublicAccountBlock(firstUserId, secondUserId) ||
+              hasPublicAccountBlock(secondUserId, firstUserId));
+    }
+
+    function isActivePublicAccountBlockBeforeOrAfter(blockerId, blockedUserId) {
+      let blockPath = /databases/$(database)/documents/social_graph/$(blockerId)/blocked/$(blockedUserId);
+      return hasPublicAccountBlock(blockerId, blockedUserId) ||
+             (isValidId(blockerId) && isValidId(blockedUserId) && blockerId != blockedUserId &&
+              existsAfter(blockPath) &&
+              isValidPublicAccountBlock(getAfter(blockPath).data, blockerId, blockedUserId));
+    }
+
+    function canViewerReadPublicAuthor(authorId) {
+      return isValidId(authorId) &&
+             (request.auth.uid == authorId || !isPublicBlockBetween(request.auth.uid, authorId));
     }
 
     // Reads validate stored shape; create/edit rules below bind write timestamps to request.time.
@@ -898,14 +942,10 @@ service cloud.firestore {
     }
 
     function isValidPublicPostComment(data, postId, commentId, parentCommentId) {
-      return data.keys().hasAll([
+      return data.keys().hasOnly([
                'schemaVersion', 'postId', 'parentCommentId', 'authorId', 'authorName',
                'authorAvatarUrl', 'text', 'isDeleted', 'createdAt', 'updatedAt'
-             ]) &&
-             data.keys().hasOnly([
-               'schemaVersion', 'postId', 'parentCommentId', 'authorId', 'authorName',
-               'authorAvatarUrl', 'text', 'isDeleted', 'createdAt', 'updatedAt'
-             ]) &&
+             ]) && data.keys().size() == 10 &&
              isValidPublicPostId(postId) && isValidPublicPostCommentId(commentId) &&
              data.schemaVersion is int && data.schemaVersion == 1 &&
              data.postId is string && data.postId == postId &&
@@ -918,6 +958,52 @@ service cloud.firestore {
              ((data.isDeleted && data.text == '') ||
               (!data.isDeleted && data.text.size() >= 1 && data.text.size() <= 1000)) &&
              data.createdAt is timestamp && data.updatedAt is timestamp;
+    }
+
+    function publicPostCommentDocumentPath(postId, commentId, parentCommentId) {
+      return parentCommentId == ''
+        ? /databases/$(database)/documents/public_posts/$(postId)/public_comments/$(commentId)
+        : /databases/$(database)/documents/public_posts/$(postId)/public_comments/$(parentCommentId)/public_replies/$(commentId);
+    }
+
+    function publicPostCommentIndexDocumentPath(postId, commentId, parentCommentId) {
+      let conversationId = parentCommentId == '' ? 'root' : parentCommentId;
+      return /databases/$(database)/documents/public_posts/$(postId)/public_comment_indexes/$(conversationId)/comments/$(commentId);
+    }
+
+    function isValidPublicPostCommentIndex(data, postId, commentId, parentCommentId) {
+      return data.keys().hasAll(['schemaVersion', 'postId', 'parentCommentId', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['schemaVersion', 'postId', 'parentCommentId', 'createdAt', 'updatedAt']) &&
+             data.keys().size() == 5 &&
+             isValidPublicPostId(postId) && isValidPublicPostCommentId(commentId) &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             data.postId is string && data.postId == postId &&
+             data.parentCommentId is string && data.parentCommentId == parentCommentId &&
+             (parentCommentId == '' || isValidPublicPostCommentId(parentCommentId)) &&
+             data.createdAt is timestamp && data.updatedAt is timestamp &&
+             data.updatedAt >= data.createdAt;
+    }
+
+    function isPublicPostCommentIndexOwnedByCaller(data, postId, commentId, conversationId) {
+      let parentCommentId = conversationId == 'root' ? '' : conversationId;
+      let commentPath = publicPostCommentDocumentPath(postId, commentId, parentCommentId);
+      return isValidPublicPostCommentIndexConversationId(conversationId) &&
+             isPublicPostCommentIndexPathMatches(conversationId, data.parentCommentId) &&
+             isValidPublicPostCommentIndex(data, postId, commentId, parentCommentId) &&
+             exists(commentPath) &&
+             isPublicPostCommentIndexLinkedToOwnedComment(data, get(commentPath).data);
+    }
+
+    function isPublicPostCommentIndexLinkedToOwnedComment(indexData, commentData) {
+      return commentData.authorId == request.auth.uid &&
+             publicPostCommentIndexMatchesComment(indexData, commentData);
+    }
+
+    function publicPostCommentIndexMatchesComment(indexData, commentData) {
+      return indexData.postId == commentData.postId &&
+             indexData.parentCommentId == commentData.parentCommentId &&
+             indexData.createdAt == commentData.createdAt &&
+             indexData.updatedAt == commentData.updatedAt;
     }
 
     function isValidPublicContentReport(data, reporterId) {
@@ -969,16 +1055,31 @@ service cloud.firestore {
 
     function publicPostCommentAuthorSnapshotMatches(data) {
       let profilePath = /databases/$(database)/documents/public_profiles/$(data.authorId);
+      let profileData = get(profilePath).data;
       return hasPrivateUserProfile(data.authorId) && exists(profilePath) &&
-             isValidPublicProfile(get(profilePath).data, data.authorId) &&
-             data.authorName == get(profilePath).data.username &&
-             data.authorAvatarUrl == get(profilePath).data.avatarUrl;
+             profileData.userId == data.authorId && profileData.discoverable == true &&
+             data.authorName == profileData.username &&
+             data.authorAvatarUrl == profileData.avatarUrl;
     }
 
     function isCurrentPublicPostForComment(postId) {
       let postPath = /databases/$(database)/documents/public_posts/$(postId);
       return isValidPublicPostId(postId) && exists(postPath) &&
              isValidPublicPost(get(postPath).data, postId);
+    }
+
+    // Reports intentionally use isCurrentPublicPostForComment without block checks.
+    function isVisiblePublicPostForComments(postId) {
+      let postPath = /databases/$(database)/documents/public_posts/$(postId);
+      return isCurrentPublicPostForComment(postId) &&
+             canViewerReadPublicAuthor(get(postPath).data.authorId);
+    }
+
+    function isVisiblePublicPostToViewer(postId) {
+      let postPath = /databases/$(database)/documents/public_posts/$(postId);
+      return isValidPublicPostId(postId) && exists(postPath) &&
+             isValidPublicPost(get(postPath).data, postId) &&
+             canViewerReadPublicAuthor(get(postPath).data.authorId);
     }
 
     function isValidStoredPublicPostCommentRoot(postId, parentCommentId) {
@@ -989,19 +1090,33 @@ service cloud.firestore {
 
     function isValidActivePublicPostCommentRoot(postId, parentCommentId) {
       let parentPath = /databases/$(database)/documents/public_posts/$(postId)/public_comments/$(parentCommentId);
-      return isValidStoredPublicPostCommentRoot(postId, parentCommentId) &&
-             get(parentPath).data.isDeleted == false;
+      let postPath = /databases/$(database)/documents/public_posts/$(postId);
+      // Roots are strict-rule-created and immutable in identity. A reply only needs to
+      // recheck the active conversation identity, not re-run the entire body validator.
+      return isValidPublicPostCommentId(parentCommentId) && exists(parentPath) &&
+             get(parentPath).data.postId == postId &&
+             get(parentPath).data.parentCommentId == '' &&
+             get(parentPath).data.isDeleted == false &&
+             isValidId(get(parentPath).data.authorId) &&
+             (get(parentPath).data.authorId == get(postPath).data.authorId ||
+              !isPublicBlockBetween(request.auth.uid, get(parentPath).data.authorId));
     }
 
     function isValidPublicPostCommentCreate(data, postId, commentId, parentCommentId) {
+      let indexPath = publicPostCommentIndexDocumentPath(postId, commentId, parentCommentId);
+      let indexData = getAfter(indexPath).data;
       return isValidPublicPostComment(data, postId, commentId, parentCommentId) &&
              data.authorId == request.auth.uid && data.isDeleted == false &&
              publicPostCommentAuthorSnapshotMatches(data) &&
-             data.createdAt == request.time && data.updatedAt == request.time;
+             data.createdAt == request.time && data.updatedAt == request.time &&
+             existsAfter(indexPath) &&
+             publicPostCommentIndexMatchesComment(indexData, data);
     }
 
     function isValidPublicPostCommentUpdate(data, oldData, postId, commentId, parentCommentId) {
       let changed = data.diff(oldData).affectedKeys();
+      let indexPath = publicPostCommentIndexDocumentPath(postId, commentId, parentCommentId);
+      let indexData = getAfter(indexPath).data;
       return isValidStoredPublicPostCommentForUpdate(oldData, postId, commentId, parentCommentId) &&
              oldData.authorId == request.auth.uid && oldData.isDeleted == false &&
              data.schemaVersion == oldData.schemaVersion &&
@@ -1009,6 +1124,8 @@ service cloud.firestore {
              data.authorId == oldData.authorId && data.authorName == oldData.authorName &&
              data.authorAvatarUrl == oldData.authorAvatarUrl &&
              data.createdAt == oldData.createdAt && data.updatedAt == request.time &&
+             existsAfter(indexPath) &&
+             publicPostCommentIndexMatchesComment(indexData, data) &&
              ((data.isDeleted == false && data.text is string &&
                data.text.size() >= 1 && data.text.size() <= 1000 &&
                changed.hasOnly(['text', 'updatedAt'])) ||
@@ -1033,6 +1150,42 @@ service cloud.firestore {
              isSafePublicAvatarUrl(data.authorAvatarUrl) &&
              data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
              data.createdAt is timestamp && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicPostCommentIndexCreate(data, postId, commentId, parentCommentId) {
+      let commentPath = publicPostCommentDocumentPath(postId, commentId, parentCommentId);
+      let commentData = getAfter(commentPath).data;
+      return existsAfter(commentPath) &&
+             isValidPublicPostCommentIndex(data, postId, commentId, parentCommentId) &&
+             commentData.authorId == request.auth.uid &&
+             commentData.postId == data.postId &&
+             commentData.parentCommentId == data.parentCommentId &&
+             commentData.createdAt == data.createdAt &&
+             commentData.updatedAt == data.updatedAt &&
+             data.createdAt == request.time && data.updatedAt == request.time;
+    }
+
+    function isValidPublicPostCommentIndexUpdate(data, oldData, postId, commentId, parentCommentId) {
+      let commentPath = publicPostCommentDocumentPath(postId, commentId, parentCommentId);
+      let commentData = getAfter(commentPath).data;
+      return existsAfter(commentPath) &&
+             isValidPublicPostCommentIndex(data, postId, commentId, parentCommentId) &&
+             commentData.authorId == request.auth.uid &&
+             commentData.postId == data.postId &&
+             commentData.parentCommentId == data.parentCommentId &&
+             commentData.createdAt == data.createdAt &&
+             commentData.updatedAt == data.updatedAt &&
+             data.createdAt == oldData.createdAt && data.updatedAt == request.time &&
+             data.diff(oldData).affectedKeys().hasOnly(['updatedAt']);
+    }
+
+    function isPublicPostCommentIndexPathMatches(conversationId, parentCommentId) {
+      return (parentCommentId == '' && conversationId == 'root') ||
+             (parentCommentId != '' && conversationId == parentCommentId);
+    }
+
+    function isValidPublicPostCommentIndexConversationId(conversationId) {
+      return conversationId == 'root' || isValidPublicPostCommentId(conversationId);
     }
 
     function publicPostAuthorSnapshotMatches(data) {
@@ -1103,7 +1256,8 @@ service cloud.firestore {
                     (request.auth.uid == userId
                       ? true
                       : (exists(/databases/$(database)/documents/public_profiles/$(userId))
-                          ? matchesDiscoverablePublicProfile(existing(), userId)
+                          ? (matchesDiscoverablePublicProfile(existing(), userId) &&
+                             !isPublicBlockBetween(request.auth.uid, userId))
                           : false));
       allow list: if false;
       allow create: if isSignedIn() && isValidId(userId) && request.auth.uid == userId &&
@@ -1129,8 +1283,9 @@ service cloud.firestore {
                     (!exists(/databases/$(database)/documents/public_profile_handles/$(handleId))
                       ? true
                       : (isValidPublicProfileHandle(existing(), handleId) &&
-                         (request.auth.uid == existing().userId ||
-                          publicProfileMatchesHandle(existing().userId, handleId))));
+                          (request.auth.uid == existing().userId ||
+                          (publicProfileMatchesHandle(existing().userId, handleId) &&
+                           !isPublicBlockBetween(request.auth.uid, existing().userId)))));
       allow list: if false;
       allow create: if isSignedIn() && isValidPublicProfileHandle(incoming(), handleId) &&
                        incoming().userId == request.auth.uid &&
@@ -1139,6 +1294,23 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidPublicProfileHandle(existing(), handleId) &&
                        existing().userId == request.auth.uid &&
                        !publicProfileMatchesHandleAfter(existing().userId, handleId);
+    }
+
+    match /social_graph/{blockerId}/blocked/{blockedUserId} {
+      // Lists return only the owner's private relationship snapshots. Malformed rows
+      // remain readable by their owner for safe-placeholder recovery, but public checks still fail closed.
+      allow get: if isSignedIn() && isValidId(blockerId) && isValidId(blockedUserId) &&
+                    blockerId == request.auth.uid && blockerId != blockedUserId;
+      allow list: if isSignedIn() && isValidId(blockerId) && blockerId == request.auth.uid &&
+                     request.query.limit <= 201;
+      allow create: if isSignedIn() && isValidId(blockerId) && isValidId(blockedUserId) &&
+                       blockerId == request.auth.uid && blockerId != blockedUserId && resource == null &&
+                       isValidPublicAccountBlock(incoming(), blockerId, blockedUserId) &&
+                       incoming().createdAt == request.time;
+      allow update: if false;
+      // Do not validate the stored body here: owners must be able to recover from malformed records.
+      allow delete: if isSignedIn() && isValidId(blockerId) && isValidId(blockedUserId) &&
+                       blockerId == request.auth.uid && blockerId != blockedUserId;
     }
 
     match /social_graph/{followerId}/following/{followedId} {
@@ -1151,6 +1323,7 @@ service cloud.firestore {
                        request.auth.uid == followerId &&
                        isValidFollowingEntry(incoming(), followerId, followedId) &&
                        incoming().createdAt == request.time &&
+                       !isPublicBlockBetween(followerId, followedId) &&
                        hasDiscoverablePublicProfile(followedId) &&
                        incoming().followedUsername == get(
                          /databases/$(database)/documents/public_profiles/$(followedId)
@@ -1160,8 +1333,11 @@ service cloud.firestore {
                        ).data.avatarUrl;
       allow update: if false;
       allow delete: if isSignedIn() && isValidId(followerId) && isValidId(followedId) &&
-                       request.auth.uid == followerId &&
-                       isValidFollowingEntry(existing(), followerId, followedId);
+                       ((request.auth.uid == followerId &&
+                         isValidFollowingEntry(existing(), followerId, followedId)) ||
+                        (request.auth.uid == followedId &&
+                         (resource == null || isValidFollowingEntry(existing(), followerId, followedId)) &&
+                         isActivePublicAccountBlockBeforeOrAfter(followedId, followerId)));
     }
 
     match /social_graph/{viewerId}/feed_preferences/{preferenceId} {
@@ -1189,15 +1365,21 @@ service cloud.firestore {
       // Do not compare updatedAt to request.time on reads: a live listener's request time predates later writes.
       allow get: if isSignedIn() && isValidId(authorId) &&
                     (exists(/databases/$(database)/documents/public_feed_indexes/$(authorId))
-                      ? isValidPublicFeedIndex(existing(), authorId)
+                      ? (isValidPublicFeedIndex(existing(), authorId) &&
+                         canViewerReadPublicAuthor(authorId))
                       : true);
       allow list: if false;
       allow create: if isSignedIn() && isValidId(authorId) && authorId == request.auth.uid &&
                        isValidPublicFeedIndex(incoming(), authorId) && incoming().updatedAt == request.time;
       allow update: if isSignedIn() && authorId == request.auth.uid &&
                        isValidPublicFeedIndex(incoming(), authorId) &&
-                       existing().authorId == authorId && incoming().updatedAt == request.time &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['postIds', 'updatedAt']);
+                       existing().authorId == authorId &&
+                       ((incoming().updatedAt == request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['postIds', 'updatedAt'])) ||
+                        (isValidPublicFeedIndex(existing(), authorId) &&
+                         incoming().updatedAt == existing().updatedAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['accessGeneration']) &&
+                         isNextPublicFeedIndexAccessGeneration(existing(), incoming())));
       allow delete: if false;
     }
 
@@ -1216,7 +1398,7 @@ service cloud.firestore {
                      isValidId(uid) && request.query.limit <= 21;
       allow create: if isSignedIn() && uid == request.auth.uid &&
                        isValidId(uid) && isValidPublicPostId(postId) &&
-                       isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
+                       isVisiblePublicPostToViewer(postId) &&
                        isNewPrivatePublicPostSave(incoming(), uid, postId);
       allow update: if false;
       allow delete: if isSignedIn() && uid == request.auth.uid &&
@@ -1240,7 +1422,8 @@ service cloud.firestore {
     }
 
     match /public_posts/{postId} {
-      allow get: if isSignedIn() && isValidPublicPost(existing(), postId);
+      allow get: if isSignedIn() && isValidPublicPost(existing(), postId) &&
+                    canViewerReadPublicAuthor(existing().authorId);
       allow list: if false;
       allow create: if isSignedIn() && isValidPublicPost(incoming(), postId) &&
                        !exists(/databases/$(database)/documents/public_post_tombstones/$(postId)) &&
@@ -1256,6 +1439,35 @@ service cloud.firestore {
                          getAfter(/databases/$(database)/documents/public_post_tombstones/$(postId)).data,
                          postId
                        );
+      match /public_comment_indexes/{conversationId}/comments/{commentId} {
+        // List only cursor metadata. The comment body is fetched with its own block-aware get rule.
+        // Transactions may check a valid random ID for absence. Existing index rows are
+        // directly readable only by the comment author so edits can verify index consistency.
+        allow get: if isSignedIn() && isValidPublicPostCommentId(commentId) &&
+                      isValidPublicPostCommentIndexConversationId(conversationId) &&
+                      isVisiblePublicPostForComments(postId) &&
+                      (resource == null || isPublicPostCommentIndexOwnedByCaller(
+                        existing(), postId, commentId, conversationId
+                      ));
+        allow list: if isSignedIn() && request.query.limit <= 21 &&
+                       isVisiblePublicPostForComments(postId) &&
+                       resource.data.schemaVersion == 1 &&
+                       resource.data.postId == postId &&
+                       isPublicPostCommentIndexPathMatches(conversationId, resource.data.parentCommentId);
+        // The paired body create/update rule enforces parent-post visibility. Keeping that
+        // check in only one side of the same atomic write avoids duplicate deep validation.
+        allow create: if isSignedIn() &&
+                         isPublicPostCommentIndexPathMatches(conversationId, incoming().parentCommentId) &&
+                         isValidPublicPostCommentIndexCreate(
+                           incoming(), postId, commentId, incoming().parentCommentId
+                         );
+        allow update: if isSignedIn() &&
+                         isPublicPostCommentIndexPathMatches(conversationId, existing().parentCommentId) &&
+                         isValidPublicPostCommentIndexUpdate(
+                           incoming(), existing(), postId, commentId, existing().parentCommentId
+                         );
+        allow delete: if false;
+      }
       match /likes/{uid} {
         // Likes are private owner-scoped markers. Rechecking the parent on every
         // operation makes orphaned subcollection documents inaccessible after
@@ -1263,27 +1475,26 @@ service cloud.firestore {
         allow get: if isSignedIn() &&
                       isValidPublicPostId(postId) && isValidId(uid) &&
                       uid == request.auth.uid &&
-                      isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
+                      isVisiblePublicPostToViewer(postId) &&
                       resource == null;
         allow get: if isSignedIn() &&
                       isValidPublicPostId(postId) && isValidId(uid) &&
                       uid == request.auth.uid &&
-                      isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
+                      isVisiblePublicPostToViewer(postId) &&
                       resource != null &&
                       isValidPublicPostLike(existing(), postId, uid);
         allow list: if false;
         allow create: if isSignedIn() &&
                          isValidPublicPostId(postId) && isValidId(uid) &&
                          uid == request.auth.uid &&
-                         isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
+                         isVisiblePublicPostToViewer(postId) &&
                          isValidPublicPostLike(incoming(), postId, uid) &&
                          incoming().createdAt == request.time &&
                          incoming().updatedAt == request.time;
         allow update: if false;
-        allow delete: if isSignedIn() &&
+      allow delete: if isSignedIn() &&
                          isValidPublicPostId(postId) && isValidId(uid) &&
                          uid == request.auth.uid &&
-                         isValidPublicPost(get(/databases/$(database)/documents/public_posts/$(postId)).data, postId) &&
                          isValidPublicPostLike(existing(), postId, uid);
       }
       match /public_comments/{commentId} {
@@ -1292,37 +1503,39 @@ service cloud.firestore {
         // direct gets; queries cannot prove an exact key set. Privileged writers
         // bypass rules and MUST validate the projection before writing it.
         // The client parser is additional defense, not a confidentiality control.
-        allow get: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
-                      isValidPublicPostComment(existing(), postId, commentId, '');
-        allow list: if isSignedIn() && request.query.limit <= 21 &&
-                       isCurrentPublicPostForComment(postId) &&
-                       resource.data.schemaVersion == 1 &&
-                       resource.data.postId == postId &&
-                       resource.data.parentCommentId == '';
-        allow create: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
+        allow get: if isSignedIn() && isValidPublicPostCommentId(commentId) &&
+                      isVisiblePublicPostForComments(postId) &&
+                      (resource == null ||
+                       (isValidPublicPostComment(existing(), postId, commentId, '') &&
+                        canViewerReadPublicAuthor(existing().authorId)));
+        // Bodies are never listed; the text-free sibling index is paginated instead.
+        allow list: if false;
+        allow create: if isSignedIn() && isVisiblePublicPostForComments(postId) &&
                          isValidPublicPostCommentCreate(incoming(), postId, commentId, '');
-        allow update: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
+        allow update: if isSignedIn() && isVisiblePublicPostForComments(postId) &&
                          isValidPublicPostCommentUpdate(
                            incoming(), existing(), postId, commentId, ''
                          );
         allow delete: if false;
 
         match /public_replies/{replyId} {
-          allow get: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
-                        isValidStoredPublicPostCommentRoot(postId, commentId) &&
-                        isValidPublicPostComment(existing(), postId, replyId, commentId);
-          allow list: if isSignedIn() && request.query.limit <= 21 &&
-                         isCurrentPublicPostForComment(postId) &&
-                         isValidStoredPublicPostCommentRoot(postId, commentId) &&
-                         resource.data.schemaVersion == 1 &&
-                         resource.data.postId == postId &&
-                         resource.data.parentCommentId == commentId;
-          allow create: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
+          allow get: if isSignedIn() && isValidPublicPostCommentId(replyId) &&
+                        isVisiblePublicPostForComments(postId) &&
+                        (resource == null ||
+                         (isValidStoredPublicPostCommentRoot(postId, commentId) &&
+                          canViewerReadPublicAuthor(get(
+                            /databases/$(database)/documents/public_posts/$(postId)/public_comments/$(commentId)
+                          ).data.authorId) &&
+                          isValidPublicPostComment(existing(), postId, replyId, commentId) &&
+                          canViewerReadPublicAuthor(existing().authorId)));
+          // Reply bodies are never listed; each is fetched separately through get rules.
+          allow list: if false;
+          allow create: if isSignedIn() && isVisiblePublicPostForComments(postId) &&
                            isValidActivePublicPostCommentRoot(postId, commentId) &&
                            isValidPublicPostCommentCreate(
                              incoming(), postId, replyId, commentId
                            );
-          allow update: if isSignedIn() && isCurrentPublicPostForComment(postId) &&
+          allow update: if isSignedIn() && isVisiblePublicPostForComments(postId) &&
                            isValidStoredPublicPostCommentRoot(postId, commentId) &&
                            isValidPublicPostCommentUpdate(
                              incoming(), existing(), postId, replyId, commentId

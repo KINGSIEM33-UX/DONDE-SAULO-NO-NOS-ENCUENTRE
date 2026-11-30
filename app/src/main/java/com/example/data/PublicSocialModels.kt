@@ -353,6 +353,71 @@ data class PublicPostComment(
     }
 }
 
+/**
+ * Public, text-free cursor metadata for a comment. Conversation queries list only these
+ * rows; each comment body is fetched separately so Rules can deny a blocked author without
+ * making the entire comments query fail or exposing that author's text in a list response.
+ */
+data class PublicPostCommentIndex(
+    val schemaVersion: Long = CURRENT_SCHEMA_VERSION,
+    val postId: String = "",
+    val parentCommentId: String = "",
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+) {
+    fun belongsToConversation(
+        documentId: String,
+        expectedPostId: String,
+        expectedParentCommentId: String
+    ): Boolean {
+        val cleanPostId = expectedPostId.trim()
+        val cleanParentId = expectedParentCommentId.trim()
+        return isValidPublicPostCommentId(documentId) &&
+            schemaVersion == CURRENT_SCHEMA_VERSION &&
+            isValidPublicPostId(cleanPostId) && postId == cleanPostId &&
+            (cleanParentId.isEmpty() || isValidPublicPostCommentId(cleanParentId)) &&
+            parentCommentId == cleanParentId && createdAt != null && updatedAt != null &&
+            updatedAt >= createdAt
+    }
+
+    fun matches(comment: PublicPostComment): Boolean =
+        postId == comment.postId && parentCommentId == comment.parentCommentId &&
+            createdAt == comment.createdAt && updatedAt == comment.updatedAt
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1L
+
+        fun toCreateMap(postId: String, parentCommentId: String): Map<String, Any> = mapOf(
+            "schemaVersion" to CURRENT_SCHEMA_VERSION,
+            "postId" to postId,
+            "parentCommentId" to parentCommentId,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+}
+
+internal fun parsePublicPostCommentIndex(
+    documentId: String,
+    expectedPostId: String,
+    expectedParentCommentId: String,
+    fields: Map<String, Any?>
+): PublicPostCommentIndex? {
+    if (fields.keys != PUBLIC_POST_COMMENT_INDEX_FIELDS) return null
+    val index = PublicPostCommentIndex(
+        schemaVersion = fields["schemaVersion"] as? Long ?: return null,
+        postId = fields["postId"] as? String ?: return null,
+        parentCommentId = fields["parentCommentId"] as? String ?: return null,
+        createdAt = fields["createdAt"] as? Timestamp ?: return null,
+        updatedAt = fields["updatedAt"] as? Timestamp ?: return null
+    )
+    return index.takeIf { it.belongsToConversation(documentId, expectedPostId, expectedParentCommentId) }
+}
+
+private val PUBLIC_POST_COMMENT_INDEX_FIELDS = setOf(
+    "schemaVersion", "postId", "parentCommentId", "createdAt", "updatedAt"
+)
+
 internal fun parsePublicPostComment(
     documentId: String,
     expectedPostId: String,
@@ -416,6 +481,11 @@ internal fun mergePublicPostCommentPages(
     )
 }
 
+internal fun visiblePublicPostComments(
+    comments: List<PublicPostComment>,
+    blockedAuthorIds: Set<String>
+): List<PublicPostComment> = comments.filterNot { it.authorId in blockedAuthorIds }
+
 enum class PublicPostCommentsStatus { LOADING, READY, ERROR }
 
 data class PublicPostCommentsState(
@@ -453,19 +523,24 @@ data class PublicFeedIndex(
     @DocumentId val id: String = "",
     val authorId: String = "",
     val postIds: List<String> = emptyList(),
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val accessGeneration: Long? = null
 ) {
     fun belongsTo(authorId: String): Boolean =
         id == authorId && this.authorId == authorId && isValidSocialId(authorId) &&
             postIds.size <= MAX_POST_IDS && postIds.all(::isValidPublicPostId) &&
-            postIds.distinct().size == postIds.size
+            postIds.distinct().size == postIds.size &&
+            (accessGeneration == null || accessGeneration >= 0L)
 
     companion object {
         const val MAX_POST_IDS = 60
         private val STORED_FIELDS = setOf("authorId", "postIds", "updatedAt")
+        private val OPTIONAL_STORED_FIELDS = setOf("accessGeneration")
 
         fun fromStoredFields(id: String, authorId: String, fields: Map<String, Any?>): PublicFeedIndex {
-            require(fields.keys == STORED_FIELDS) { "El índice del feed público tiene campos no válidos" }
+            require(fields.keys.containsAll(STORED_FIELDS) &&
+                fields.keys.all { it in STORED_FIELDS || it in OPTIONAL_STORED_FIELDS }
+            ) { "El índice del feed público tiene campos no válidos" }
             val rawPostIds = fields["postIds"] as? List<*>
                 ?: error("La lista de publicaciones del feed no es válida")
             require(rawPostIds.size <= MAX_POST_IDS) { "El índice del feed público supera el límite permitido" }
@@ -475,22 +550,37 @@ data class PublicFeedIndex(
                 ?: error("El autor del índice del feed no es válido")
             val updatedAt = fields["updatedAt"] as? Timestamp
                 ?: error("La fecha del índice del feed público no es válida")
-            val index = PublicFeedIndex(id, storedAuthorId, postIds, updatedAt)
+            val accessGeneration = if ("accessGeneration" in fields) {
+                val storedGeneration = fields["accessGeneration"] as? Long
+                require(storedGeneration != null && storedGeneration >= 0L) {
+                    "La versión de acceso del feed público no es válida"
+                }
+                storedGeneration
+            } else null
+            val index = PublicFeedIndex(id, storedAuthorId, postIds, updatedAt, accessGeneration)
             require(index.belongsTo(authorId)) { "El índice del feed público no es válido" }
             return index
         }
 
-        fun toCreateMap(authorId: String, postIds: List<String>): Map<String, Any> {
+        fun toCreateMap(
+            authorId: String,
+            postIds: List<String>,
+            accessGeneration: Long? = null
+        ): Map<String, Any> {
             val uniquePostIds = postIds.distinct()
             require(isValidSocialId(authorId) && uniquePostIds.size <= MAX_POST_IDS &&
-                postIds.all(::isValidPublicPostId)) {
+                postIds.all(::isValidPublicPostId) &&
+                (accessGeneration == null || accessGeneration >= 0L)
+            ) {
                 "El índice del feed público no es válido"
             }
-            return mapOf(
+            val fields = mutableMapOf<String, Any>(
                 "authorId" to authorId,
                 "postIds" to uniquePostIds,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            accessGeneration?.let { fields["accessGeneration"] = it }
+            return fields
         }
     }
 }
@@ -526,13 +616,16 @@ object PublicFollowingFeedPaging {
 internal fun effectivePublicFeedAuthors(
     viewerId: String,
     followedIds: List<String>,
-    mutedAuthorIds: Set<String>
+    mutedAuthorIds: Set<String>,
+    blockedAuthorIds: Set<String> = emptySet()
 ): List<String> {
     val cleanViewerId = viewerId.trim()
     require(isValidSocialId(cleanViewerId)) { "La cuenta no es válida" }
-    val mutedIds = mutedAuthorIds.filter { it != cleanViewerId && isValidSocialId(it) }.toSet()
+    val hiddenIds = (mutedAuthorIds + blockedAuthorIds)
+        .filter { it != cleanViewerId && isValidSocialId(it) }
+        .toSet()
     val followedAuthors = followedIds.map(String::trim)
-        .filter { isValidSocialId(it) && it != cleanViewerId && it !in mutedIds }
+        .filter { isValidSocialId(it) && it != cleanViewerId && it !in hiddenIds }
     return (followedAuthors + cleanViewerId).distinct()
 }
 
@@ -580,3 +673,141 @@ internal fun isValidPublicPostId(value: String): Boolean =
 
 private fun isValidPublicHandle(value: String): Boolean =
     value.matches(Regex("^[a-zA-Z0-9_.-]{2,60}$"))
+
+data class PublicAccountBlock(
+    val blockerId: String,
+    val blockedUserId: String,
+    val blockedUsername: String,
+    val blockedAvatarUrl: String,
+    val createdAt: Timestamp?,
+    val isMalformed: Boolean = false,
+    val isPending: Boolean = false
+) {
+    fun belongsTo(blockerId: String, blockedUserId: String): Boolean {
+        val cleanBlockerId = blockerId.trim()
+        val cleanBlockedUserId = blockedUserId.trim()
+        return !isMalformed && isValidSocialId(cleanBlockerId) && isValidSocialId(cleanBlockedUserId) &&
+            cleanBlockerId != cleanBlockedUserId && this.blockerId == cleanBlockerId &&
+            this.blockedUserId == cleanBlockedUserId && isValidPublicHandle(this.blockedUsername) &&
+            this.blockedAvatarUrl.length <= PublicProfile.MAX_AVATAR_URL_LENGTH &&
+            (this.blockedAvatarUrl.isBlank() ||
+                PublicProfile.sanitizePublicAvatarUrl(this.blockedAvatarUrl) == this.blockedAvatarUrl) &&
+            createdAt != null
+    }
+
+    val safeDisplayName: String
+        get() = if (isMalformed) "Registro no válido" else blockedUsername
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1L
+        const val MAX_BLOCKED_PUBLIC_ACCOUNTS = 200
+        private val STORED_FIELDS = setOf(
+            "schemaVersion", "blockerId", "blockedUserId", "blockedUsername", "blockedAvatarUrl", "createdAt"
+        )
+
+        fun fromStoredFields(
+            documentId: String,
+            blockerId: String,
+            fields: Map<String, Any?>
+        ): PublicAccountBlock {
+            val cleanBlockerId = blockerId.trim()
+            require(isValidSocialId(cleanBlockerId) && isValidSocialId(documentId) && documentId != cleanBlockerId) {
+                "La cuenta bloqueada no es válida"
+            }
+            require(fields.keys == STORED_FIELDS) { "El registro de bloqueo contiene campos no válidos" }
+            require(fields["schemaVersion"] == CURRENT_SCHEMA_VERSION) {
+                "La versión del registro de bloqueo no es válida"
+            }
+            val storedBlockerId = fields["blockerId"] as? String
+                ?: error("El propietario del bloqueo no es válido")
+            val storedBlockedUserId = fields["blockedUserId"] as? String
+                ?: error("La cuenta bloqueada no es válida")
+            val username = fields["blockedUsername"] as? String
+                ?: error("El nombre de la cuenta bloqueada no es válido")
+            val avatarUrl = fields["blockedAvatarUrl"] as? String
+                ?: error("El avatar de la cuenta bloqueada no es válido")
+            val createdAt = fields["createdAt"] as? Timestamp
+                ?: error("La fecha del bloqueo no es válida")
+            val block = PublicAccountBlock(
+                blockerId = storedBlockerId,
+                blockedUserId = storedBlockedUserId,
+                blockedUsername = username,
+                blockedAvatarUrl = avatarUrl,
+                createdAt = createdAt
+            )
+            require(block.belongsTo(cleanBlockerId, documentId)) {
+                "El registro de bloqueo no coincide con su propietario o ruta"
+            }
+            return block
+        }
+
+        fun toCreateMap(
+            blockerId: String,
+            blockedUserId: String,
+            blockedUsername: String,
+            blockedAvatarUrl: String
+        ): Map<String, Any> {
+            val cleanBlockerId = blockerId.trim()
+            val cleanBlockedUserId = blockedUserId.trim()
+            val username = blockedUsername.trim().take(PublicProfile.MAX_USERNAME_LENGTH).ifBlank { "Usuario" }
+            val avatarUrl = PublicProfile.sanitizePublicAvatarUrl(blockedAvatarUrl)
+            require(isValidSocialId(cleanBlockerId) && isValidSocialId(cleanBlockedUserId) &&
+                cleanBlockerId != cleanBlockedUserId && isValidPublicHandle(username)) {
+                "El registro de bloqueo no es válido"
+            }
+            return mapOf(
+                "schemaVersion" to CURRENT_SCHEMA_VERSION,
+                "blockerId" to cleanBlockerId,
+                "blockedUserId" to cleanBlockedUserId,
+                "blockedUsername" to username,
+                "blockedAvatarUrl" to avatarUrl,
+                "createdAt" to FieldValue.serverTimestamp()
+            )
+        }
+
+        fun malformedPlaceholder(blockerId: String, blockedUserId: String): PublicAccountBlock =
+            PublicAccountBlock(
+                blockerId = blockerId,
+                blockedUserId = blockedUserId,
+                blockedUsername = "",
+                blockedAvatarUrl = "",
+                createdAt = null,
+                isMalformed = true
+            )
+
+        fun pending(blockerId: String, blockedUserId: String, username: String, avatarUrl: String): PublicAccountBlock =
+            PublicAccountBlock(
+                blockerId = blockerId,
+                blockedUserId = blockedUserId,
+                blockedUsername = username.trim().take(PublicProfile.MAX_USERNAME_LENGTH).ifBlank { "Usuario" },
+                blockedAvatarUrl = PublicProfile.sanitizePublicAvatarUrl(avatarUrl),
+                createdAt = null,
+                isPending = true
+            )
+    }
+}
+
+data class PublicAccountBlocksSnapshot(
+    val blockerId: String,
+    val blocks: List<PublicAccountBlock>
+) {
+    val isOverflow: Boolean
+        get() = blocks.size > PublicAccountBlock.MAX_BLOCKED_PUBLIC_ACCOUNTS
+
+    val hasMalformedRecords: Boolean
+        get() = blocks.any { it.isMalformed }
+}
+
+enum class PublicAccountBlocksStatus { SIGNED_OUT, LOADING, READY, ERROR }
+
+data class PublicAccountBlocksState(
+    val status: PublicAccountBlocksStatus = PublicAccountBlocksStatus.SIGNED_OUT,
+    val blocks: List<PublicAccountBlock> = emptyList(),
+    val busyUserIds: Set<String> = emptySet(),
+    val message: String? = null
+) {
+    val blockedUserIds: Set<String>
+        get() = blocks.mapNotNull { block ->
+            block.blockedUserId.takeIf { isValidSocialId(it) && it != block.blockerId }
+        }.toSet()
+}
