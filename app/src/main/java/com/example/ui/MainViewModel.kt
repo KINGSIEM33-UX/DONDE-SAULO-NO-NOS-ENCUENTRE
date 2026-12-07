@@ -46,6 +46,9 @@ import com.example.data.PublicFeedStatus
 import com.example.data.PublicFeedPreferencesState
 import com.example.data.PublicFeedPreferencesStatus
 import com.example.data.PublicFeedPreferences
+import com.example.data.PublicStoryShare
+import com.example.data.PublicStorySharesState
+import com.example.data.PublicStorySharesStatus
 import com.example.data.PublicAccountBlock
 import com.example.data.PublicAccountBlocksSnapshot
 import com.example.data.PublicAccountBlocksState
@@ -118,6 +121,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.delay
@@ -221,6 +225,7 @@ class MainViewModel(
     val isUpdatingPublicProfile = MutableStateFlow(false)
     val followingEntries = MutableStateFlow<List<FollowingEntry>>(emptyList())
     val publicFeedState = MutableStateFlow(PublicFeedState())
+    val publicStorySharesState = MutableStateFlow(PublicStorySharesState())
     val publicFeedPreferencesState = MutableStateFlow(PublicFeedPreferencesState())
     val publicAccountBlocksState = MutableStateFlow(PublicAccountBlocksState())
     val publicPostEditState = MutableStateFlow(PublicPostEditState())
@@ -254,6 +259,10 @@ class MainViewModel(
     private var publicProfileJob: Job? = null
     private var followingJob: Job? = null
     private var publicFeedJob: Job? = null
+    private var publicStorySharesJob: Job? = null
+    private var publicStorySharesExpiryJob: Job? = null
+    private var publicStorySharesSessionGeneration = 0L
+    private var publicStorySharesObservedAuthors: List<String>? = null
     private var publicProfileSearchJob: Job? = null
     private var publicProfileDetailJob: Job? = null
     private var publicProfileDetailSessionGeneration = 0L
@@ -1580,6 +1589,7 @@ class MainViewModel(
         followingObserverGeneration++
         stopPublicPostComments(clearState = true)
         stopPublicSocialActivityObserver()
+        stopPublicStorySharesObserver()
         clearPublicPostEditState()
         clearPublicContentReportState()
         clearPublicPostLikeStates()
@@ -1635,6 +1645,7 @@ class MainViewModel(
         publicProfileDetailState.value = PublicProfileDetailState()
         followingEntries.value = emptyList()
         publicFeedState.value = PublicFeedState(status = PublicFeedStatus.SIGNED_OUT)
+        publicStorySharesState.value = PublicStorySharesState()
         publicFeedPreferencesState.value = PublicFeedPreferencesState()
         publicAccountBlocksState.value = PublicAccountBlocksState()
         publicProfileSearchState.value = PublicProfileSearchState()
@@ -2132,6 +2143,7 @@ class MainViewModel(
         savedPostsState.value = savedPostsState.value.copy(items = savedPostsState.value.items.map { it.copy(post = null) })
         followingEntries.value = emptyList()
         publicFeedState.value = PublicFeedState(status = PublicFeedStatus.LOADING)
+        publicStorySharesState.value = PublicStorySharesState(status = PublicStorySharesStatus.LOADING)
         publicProfileJob = viewModelScope.launch {
             flow { emitAll(repo.observePublicProfile(uid)) }
                 .catch { error ->
@@ -2313,6 +2325,11 @@ class MainViewModel(
         publicFeedJob = null
         publicFeedObserverGeneration++
         publicFeedObservedAuthors = null
+        stopPublicStorySharesObserver()
+        publicStorySharesState.value = PublicStorySharesState(
+            status = PublicStorySharesStatus.ERROR,
+            message = message
+        )
         clearPublicFollowingFeedPagination(clearDeletedPostIds = false)
         clearPublicPostLikeStates()
         clearPublicPostSaveStates()
@@ -2332,6 +2349,7 @@ class MainViewModel(
             publicAccountBlocksState.value.status != PublicAccountBlocksStatus.READY
         ) return
         val authors = effectivePublicFeedAuthors(uid, followedIds, mutedAuthorIds, blockedAuthorIds)
+        startPublicStorySharesObserver(uid, authors, forceRestart)
         val sameScope = publicFeedObservedAuthors == authors
         if (sameScope && publicFeedJob?.isActive == true && !forceRestart) return
         publicFeedJob?.cancel()
@@ -2455,6 +2473,197 @@ class MainViewModel(
                 publicFeedPreferencesState.value.mutedAuthorIds,
                 publicAccountBlocksState.value.blockedUserIds
             )
+
+    private fun stopPublicStorySharesObserver() {
+        publicStorySharesSessionGeneration++
+        publicStorySharesJob?.cancel()
+        publicStorySharesJob = null
+        publicStorySharesExpiryJob?.cancel()
+        publicStorySharesExpiryJob = null
+        publicStorySharesObservedAuthors = null
+        publicStorySharesState.value = PublicStorySharesState()
+    }
+
+    private fun startPublicStorySharesObserver(
+        uid: String,
+        authors: List<String>,
+        forceRestart: Boolean = false
+    ) {
+        val repo = socialRepository
+        if (repo == null || currentUserId.value != uid ||
+            socialSyncState.value.origin != DataOrigin.CLOUD_REAL ||
+            publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY ||
+            publicAccountBlocksState.value.status != PublicAccountBlocksStatus.READY ||
+            uid !in authors
+        ) return
+        val cleanAuthors = authors.map(String::trim).distinct()
+        val expectedAuthors = effectivePublicFeedAuthors(
+            uid,
+            followingEntries.value.map { it.followedId },
+            publicFeedPreferencesState.value.mutedAuthorIds,
+            publicAccountBlocksState.value.blockedUserIds
+        )
+        if (cleanAuthors != expectedAuthors) return
+
+        val sameScope = publicStorySharesObservedAuthors == cleanAuthors
+        if (sameScope && publicStorySharesJob?.isActive == true && !forceRestart) return
+        publicStorySharesJob?.cancel()
+        publicStorySharesExpiryJob?.cancel()
+        val generation = ++publicStorySharesSessionGeneration
+        publicStorySharesObservedAuthors = cleanAuthors
+        val previous = publicStorySharesState.value
+        publicStorySharesState.value = PublicStorySharesState(
+            status = PublicStorySharesStatus.LOADING,
+            shares = if (sameScope) previous.shares.filter { it.isActiveAt() } else emptyList(),
+            isSharing = previous.isSharing && sameScope && !forceRestart,
+            isRemoving = previous.isRemoving && sameScope && !forceRestart,
+            actionMessage = previous.actionMessage.takeIf { sameScope && !forceRestart }
+        )
+        publicStorySharesJob = viewModelScope.launch {
+            try {
+                repo.observePublicStoryShares(cleanAuthors, uid).collect { shares ->
+                    if (!isCurrentPublicStorySharesScope(uid, cleanAuthors, generation)) return@collect
+                    val visibleShares = shares.filter { it.authorId in cleanAuthors && it.isActiveAt() }
+                    publicStorySharesState.value = publicStorySharesState.value.copy(
+                        status = PublicStorySharesStatus.READY,
+                        shares = visibleShares,
+                        message = null
+                    )
+                    schedulePublicStoryShareExpiry(uid, cleanAuthors, generation)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("MainViewModel", "Public story shares observer error: ${error.message}")
+                if (isCurrentPublicStorySharesScope(uid, cleanAuthors, generation)) {
+                    publicStorySharesExpiryJob?.cancel()
+                    publicStorySharesExpiryJob = null
+                    publicStorySharesState.value = publicStorySharesState.value.copy(
+                        status = PublicStorySharesStatus.ERROR,
+                        shares = emptyList(),
+                        message = "No se pudieron cargar las historias públicas. Comprueba la conexión y vuelve a intentarlo."
+                    )
+                }
+            }
+        }
+    }
+
+    private fun isCurrentPublicStorySharesScope(uid: String, authors: List<String>, generation: Long): Boolean =
+        currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicFeedPreferencesState.value.status == PublicFeedPreferencesStatus.READY &&
+            publicAccountBlocksState.value.status == PublicAccountBlocksStatus.READY &&
+            publicStorySharesSessionGeneration == generation && publicStorySharesObservedAuthors == authors &&
+            authors == effectivePublicFeedAuthors(
+                uid,
+                followingEntries.value.map { it.followedId },
+                publicFeedPreferencesState.value.mutedAuthorIds,
+                publicAccountBlocksState.value.blockedUserIds
+            )
+
+    private fun schedulePublicStoryShareExpiry(uid: String, authors: List<String>, generation: Long) {
+        publicStorySharesExpiryJob?.cancel()
+        val nextExpiryMillis = publicStorySharesState.value.shares
+            .mapNotNull { it.expiresAt?.toDate()?.time }
+            .minOrNull() ?: return
+        publicStorySharesExpiryJob = viewModelScope.launch {
+            delay((nextExpiryMillis - System.currentTimeMillis()).coerceAtLeast(1L))
+            if (!isCurrentPublicStorySharesScope(uid, authors, generation)) return@launch
+            val current = publicStorySharesState.value
+            publicStorySharesState.value = current.copy(shares = current.shares.filter { it.isActiveAt() })
+            schedulePublicStoryShareExpiry(uid, authors, generation)
+        }
+    }
+
+    fun retryPublicStoryShares() {
+        val uid = currentUserId.value ?: return
+        if (publicFeedPreferencesState.value.status != PublicFeedPreferencesStatus.READY ||
+            publicAccountBlocksState.value.status != PublicAccountBlocksStatus.READY
+        ) return
+        val authors = effectivePublicFeedAuthors(
+            uid,
+            followingEntries.value.map { it.followedId },
+            publicFeedPreferencesState.value.mutedAuthorIds,
+            publicAccountBlocksState.value.blockedUserIds
+        )
+        startPublicStorySharesObserver(uid, authors, forceRestart = true)
+    }
+
+    fun sharePublicPostAsStory(postId: String) {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        val cleanPostId = postId.trim()
+        val state = publicStorySharesState.value
+        if (uid == null || repo == null || state.status != PublicStorySharesStatus.READY ||
+            !cleanPostId.matches(Regex("^public_post_[a-f0-9]{32}$"))
+        ) {
+            publicStorySharesState.value = state.copy(
+                actionMessage = "Las historias no están disponibles ahora. Comprueba la conexión e inténtalo de nuevo."
+            )
+            return
+        }
+        val post = activePublicPost(cleanPostId)
+        if (post == null || post.authorId != uid) {
+            publicStorySharesState.value = state.copy(
+                actionMessage = "Solo puedes compartir una publicación pública propia como historia."
+            )
+            return
+        }
+        if (state.isSharing || state.isRemoving) return
+        val authors = publicStorySharesObservedAuthors ?: return
+        val generation = publicStorySharesSessionGeneration
+        if (!isCurrentPublicStorySharesScope(uid, authors, generation)) return
+        publicStorySharesState.value = state.copy(isSharing = true, actionMessage = null)
+        launchPublicSocialAction(uid, onUnexpectedFailure = {
+            if (isCurrentPublicStorySharesScope(uid, authors, generation)) {
+                publicStorySharesState.value = publicStorySharesState.value.copy(
+                    isSharing = false,
+                    actionMessage = "No se pudo compartir la publicación como historia."
+                )
+            }
+        }) {
+            val result = repo.sharePublicPostAsStory(cleanPostId, uid)
+            if (!isCurrentPublicStorySharesScope(uid, authors, generation)) return@launchPublicSocialAction
+            publicStorySharesState.value = publicStorySharesState.value.copy(
+                isSharing = false,
+                actionMessage = result.fold(
+                    onSuccess = { "Publicación compartida en tu historia durante 24 h." },
+                    onFailure = { "No se pudo compartir la publicación como historia. Comprueba que siga disponible." }
+                )
+            )
+        }
+    }
+
+    fun deletePublicStoryShare() {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        val state = publicStorySharesState.value
+        if (uid == null || repo == null || state.status != PublicStorySharesStatus.READY ||
+            state.shares.none { it.authorId == uid }
+        ) return
+        if (state.isSharing || state.isRemoving) return
+        val authors = publicStorySharesObservedAuthors ?: return
+        val generation = publicStorySharesSessionGeneration
+        if (!isCurrentPublicStorySharesScope(uid, authors, generation)) return
+        publicStorySharesState.value = state.copy(isRemoving = true, actionMessage = null)
+        launchPublicSocialAction(uid, onUnexpectedFailure = {
+            if (isCurrentPublicStorySharesScope(uid, authors, generation)) {
+                publicStorySharesState.value = publicStorySharesState.value.copy(
+                    isRemoving = false,
+                    actionMessage = "No se pudo retirar tu historia."
+                )
+            }
+        }) {
+            val result = repo.deletePublicStoryShare(uid)
+            if (!isCurrentPublicStorySharesScope(uid, authors, generation)) return@launchPublicSocialAction
+            publicStorySharesState.value = publicStorySharesState.value.copy(
+                isRemoving = false,
+                actionMessage = result.fold(
+                    onSuccess = { "Tu historia se ha retirado." },
+                    onFailure = { "No se pudo retirar tu historia. Comprueba la conexión e inténtalo de nuevo." }
+                )
+            )
+        }
+    }
 
     private fun replacePublicFollowingFeedPost(post: PublicPost) {
         publicFeedCandidateSnapshot = publicFeedCandidateSnapshot.map { if (it.id == post.id) post else it }
@@ -2736,7 +2945,9 @@ class MainViewModel(
             try {
                 val profileResult = repo.getDiscoverablePublicProfile(cleanTargetId, uid)
                 if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@launch
-                if (profileResult.isFailure) {
+                // A focused post has its own block-aware read rule. A deleted or hidden profile
+                // may itself be unreadable to this viewer while an older public post remains visible.
+                if (profileResult.isFailure && cleanFocusedPostId == null) {
                     publicProfileDetailState.value = publicProfileDetailState.value.copy(
                         status = PublicProfileDetailStatus.ERROR,
                         message = "Este perfil público no está disponible o no se pudo cargar."
@@ -2744,7 +2955,7 @@ class MainViewModel(
                     return@launch
                 }
                 val profile = profileResult.getOrNull()
-                if (profile == null && cleanTargetId != uid) {
+                if (profile == null && cleanTargetId != uid && cleanFocusedPostId == null) {
                     publicProfileDetailState.value = publicProfileDetailState.value.copy(
                         status = PublicProfileDetailStatus.ERROR,
                         message = "Este perfil público ya no está disponible."
@@ -2752,7 +2963,13 @@ class MainViewModel(
                     return@launch
                 }
                 val notice = if (profile == null) {
-                    "Tu perfil público está desactivado. Las publicaciones anteriores siguen siendo públicas."
+                    if (cleanTargetId == uid) {
+                        "Tu perfil público está desactivado. Las publicaciones anteriores siguen siendo públicas."
+                    } else if (profileResult.isFailure) {
+                        "No se pudo mostrar el perfil público. Se comprobará si esta publicación sigue disponible."
+                    } else {
+                        "El perfil público ya no está disponible. Se comprobará si esta publicación sigue siendo pública."
+                    }
                 } else {
                     null
                 }
@@ -2772,8 +2989,13 @@ class MainViewModel(
                         }
                     }
                 } ?: flowOf(null)
-                val profilePostsFlow = repo.observePublicFeed(listOf(cleanTargetId))
-                focusedPostFlow.combine(profilePostsFlow) { focusedPost, posts -> focusedPost to posts }
+                val detailPostsFlow = if (profile == null && cleanTargetId != uid && cleanFocusedPostId != null) {
+                    focusedPostFlow.map { focusedPost -> focusedPost to emptyList() }
+                } else {
+                    val profilePostsFlow = repo.observePublicFeed(listOf(cleanTargetId))
+                    focusedPostFlow.combine(profilePostsFlow) { focusedPost, posts -> focusedPost to posts }
+                }
+                detailPostsFlow
                     .collect { (focusedPost, posts) ->
                         if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@collect
                         val feedPosts = posts.filter { it.authorId == cleanTargetId && it.isValidPublicPost() }
@@ -2781,7 +3003,9 @@ class MainViewModel(
                         if (cleanFocusedPostId != null && focusedPost == null && current.focusedPostId == cleanFocusedPostId) {
                             val profileCheck = repo.getDiscoverablePublicProfile(cleanTargetId, uid)
                             if (!isCurrentPublicProfileDetailScope(uid, cleanTargetId, generation)) return@collect
-                            if (cleanTargetId != uid && profileCheck.isSuccess && profileCheck.getOrNull() == null) {
+                            if (cleanTargetId != uid && cleanFocusedPostId == null &&
+                                profileCheck.isSuccess && profileCheck.getOrNull() == null
+                            ) {
                                 markPublicProfileDetailUnavailable(cleanTargetId)
                                 return@collect
                             }
@@ -2934,6 +3158,10 @@ class MainViewModel(
                 )
                 publicPostCommentsStates.value = mapOf(postId to state.copy(comments = visibleComments))
             }
+        }
+        val visibleStoryShares = publicStorySharesState.value.shares.filterNot { it.authorId in blockedAuthorIds }
+        if (visibleStoryShares.size != publicStorySharesState.value.shares.size) {
+            publicStorySharesState.value = publicStorySharesState.value.copy(shares = visibleStoryShares)
         }
         if (blockedAuthorIds.isEmpty()) return
         val detailPosts = publicProfileDetailState.value.posts

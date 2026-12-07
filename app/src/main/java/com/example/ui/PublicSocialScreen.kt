@@ -16,7 +16,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -85,6 +87,9 @@ import com.example.data.PublicAccountBlock
 import com.example.data.PublicAccountBlocksState
 import com.example.data.PublicAccountBlocksStatus
 import com.example.data.PublicPost
+import com.example.data.PublicStoryShare
+import com.example.data.PublicStorySharesState
+import com.example.data.PublicStorySharesStatus
 import com.example.data.DirectMessageInboxConversation
 import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentsPaging
@@ -155,6 +160,120 @@ internal fun LoadMorePublicFollowingPostsButton(hasMore: Boolean, onLoadMore: ()
 }
 
 @Composable
+internal fun PublicStoryRail(
+    state: PublicStorySharesState,
+    currentUid: String,
+    currentUserName: String,
+    currentAvatarUrl: String,
+    onOpenStory: (PublicStoryShare) -> Unit,
+    onRemoveOwnStory: () -> Unit,
+    onRetry: () -> Unit
+) {
+    when (state.status) {
+        PublicStorySharesStatus.SIGNED_OUT -> return
+        PublicStorySharesStatus.LOADING -> {
+            Row(
+                modifier = Modifier.fillMaxWidth().testTag("public_story_rail_loading"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                Text("Cargando historias…", style = MaterialTheme.typography.bodySmall)
+            }
+            return
+        }
+        PublicStorySharesStatus.ERROR -> {
+            RetrySocialMessage(state.message ?: "No se pudieron cargar las historias.", onRetry)
+            return
+        }
+        PublicStorySharesStatus.READY -> Unit
+    }
+
+    val ownStory = state.shares.firstOrNull { it.authorId == currentUid }
+    val otherStories = state.shares.filter { it.authorId != currentUid }
+    Column(
+        modifier = Modifier.fillMaxWidth().testTag("public_story_rail"),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text("Historias públicas · 24 h", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            item("own_public_story") {
+                PublicStoryChip(
+                    name = currentUserName.ifBlank { "Tú" },
+                    avatarUrl = currentAvatarUrl,
+                    label = if (ownStory == null) "Tu historia" else "Tu historia",
+                    testTag = "public_story_own",
+                    enabled = ownStory != null,
+                    onClick = { ownStory?.let(onOpenStory) }
+                )
+            }
+            items(otherStories, key = { it.authorId }) { story ->
+                PublicStoryChip(
+                    name = story.authorName,
+                    avatarUrl = story.authorAvatarUrl,
+                    label = "@${story.authorName}",
+                    testTag = "public_story_${story.authorId}",
+                    enabled = true,
+                    onClick = { onOpenStory(story) }
+                )
+            }
+        }
+        if (ownStory == null && otherStories.isEmpty()) {
+            Text(
+                "Comparte una publicación tuya como historia desde su tarjeta.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (ownStory != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onRemoveOwnStory,
+                    enabled = !state.isRemoving,
+                    modifier = Modifier.testTag("remove_public_story")
+                ) {
+                    if (state.isRemoving) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Text("Retirar mi historia")
+                }
+            }
+        }
+        state.actionMessage?.let { SocialInfoCard(it) }
+    }
+}
+
+@Composable
+private fun PublicStoryChip(
+    name: String,
+    avatarUrl: String,
+    label: String,
+    testTag: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .widthIn(min = 68.dp, max = 88.dp)
+            .clickable(enabled = enabled, onClick = onClick)
+            .testTag(testTag)
+            .semantics { contentDescription = if (enabled) "Abrir historia de $label" else label },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Box(
+            modifier = Modifier.size(58.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            PublicAvatar(name, avatarUrl, modifier = Modifier.size(48.dp))
+        }
+        Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+    }
+}
+
+@Composable
 fun PublicSocialScreen(
     viewModel: MainViewModel,
     directMessagesViewModel: DirectMessagesViewModel? = null,
@@ -168,6 +287,7 @@ fun PublicSocialScreen(
     val feed by viewModel.publicFeedState.collectAsStateWithLifecycle()
     val feedPreferences by viewModel.publicFeedPreferencesState.collectAsStateWithLifecycle()
     val accountBlocks by viewModel.publicAccountBlocksState.collectAsStateWithLifecycle()
+    val publicStories by viewModel.publicStorySharesState.collectAsStateWithLifecycle()
     val postLikeStates by viewModel.publicPostLikeStates.collectAsStateWithLifecycle()
     val postSaveStates by viewModel.publicPostSaveStates.collectAsStateWithLifecycle()
     val savedPosts by viewModel.savedPostsState.collectAsStateWithLifecycle()
@@ -182,6 +302,7 @@ fun PublicSocialScreen(
     val activeUid = uid
     val context = LocalContext.current
     val followingIds = remember(following) { following.map { it.followedId }.toSet() }
+    val ownStoryPostId = publicStories.shares.firstOrNull { it.authorId == activeUid }?.postId
 
     var mode by remember(uid) { mutableStateOf(PublicSocialMode.FOLLOWING) }
     var draft by remember(uid) { mutableStateOf("") }
@@ -375,6 +496,27 @@ fun PublicSocialScreen(
         }
         }
 
+        if (uid != null && selectedProfileUserId == null && !followingManagerOpen &&
+            mode == PublicSocialMode.FOLLOWING &&
+            feedPreferences.status == PublicFeedPreferencesStatus.READY &&
+            accountBlocks.status == PublicAccountBlocksStatus.READY
+        ) {
+            PublicStoryRail(
+                state = publicStories.copy(
+                    shares = publicStories.shares.filterNot { it.authorId in accountBlocks.blockedUserIds }
+                ),
+                currentUid = uid.orEmpty(),
+                currentUserName = ownProfile?.username ?: "Tú",
+                currentAvatarUrl = ownProfile?.avatarUrl.orEmpty(),
+                onOpenStory = { story ->
+                    selectedProfilePostId = story.postId
+                    selectedProfileUserId = story.authorId
+                },
+                onRemoveOwnStory = viewModel::deletePublicStoryShare,
+                onRetry = viewModel::retryPublicSocial
+            )
+        }
+
         if (uid == null) {
             SocialInfoCard("Inicia sesión desde Inicio para ver publicaciones y descubrir perfiles públicos.")
         } else if (selectedProfileUserId != null) {
@@ -403,6 +545,7 @@ fun PublicSocialScreen(
                             isBlockEnabled = accountBlocks.status == PublicAccountBlocksStatus.READY,
                             notice = profileDetail.notice,
                             actionMessage = profileDetail.actionMessage,
+                            isFocusedPostOnly = profileDetail.profile == null && profileDetail.focusedPostId != null,
                             onFollowChanged = viewModel::setFollowing,
                             onMuteChanged = { targetId, name, shouldMute ->
                                 viewModel.setPublicAuthorMuted(targetId, name, shouldMute)
@@ -459,6 +602,11 @@ fun PublicSocialScreen(
                             },
                             commentActions = publicPostCommentActions(viewModel, post.id),
                             onShare = if (canSharePublicPosts) ({ requestPostShare(post) }) else null,
+                            currentStoryPostId = ownStoryPostId,
+                            isStorySharing = publicStories.isSharing,
+                            onShareAsStory = if (post.authorId == activeUid &&
+                                publicStories.status == PublicStorySharesStatus.READY
+                            ) ({ viewModel.sharePublicPostAsStory(post.id) }) else null,
                             onOpenProfile = {
                                 selectedProfilePostId = null
                                 selectedProfileUserId = it
@@ -523,6 +671,11 @@ fun PublicSocialScreen(
                 commentActionsForPost = { postId -> publicPostCommentActions(viewModel, postId) },
                 onEdit = { viewModel.beginEditPublicPost(it) },
                 onSharePost = if (canSharePublicPosts) requestPostShare else null,
+                currentStoryPostId = ownStoryPostId,
+                isStorySharing = publicStories.isSharing,
+                onShareAsStory = if (publicStories.status == PublicStorySharesStatus.READY) {
+                    { post -> if (post.authorId == activeUid) viewModel.sharePublicPostAsStory(post.id) }
+                } else null,
                 onOpenProfile = {
                     selectedProfilePostId = null
                     selectedProfileUserId = it
@@ -750,6 +903,11 @@ fun PublicSocialScreen(
                                 },
                                 commentActions = publicPostCommentActions(viewModel, post.id),
                                 onShare = if (canSharePublicPosts) ({ requestPostShare(post) }) else null,
+                                currentStoryPostId = ownStoryPostId,
+                                isStorySharing = publicStories.isSharing,
+                                onShareAsStory = if (post.authorId == activeUid &&
+                                    publicStories.status == PublicStorySharesStatus.READY
+                                ) ({ viewModel.sharePublicPostAsStory(post.id) }) else null,
                                 onOpenProfile = {
                                     selectedProfilePostId = null
                                     selectedProfileUserId = it
@@ -1345,6 +1503,7 @@ internal fun PublicProfileDetailHeader(
     isMuteEnabled: Boolean,
     notice: String?,
     actionMessage: String?,
+    isFocusedPostOnly: Boolean = false,
     onFollowChanged: (PublicProfile, Boolean) -> Unit,
     onMuteChanged: (String, String, Boolean) -> Unit,
     isBlocked: Boolean = false,
@@ -1425,7 +1584,11 @@ internal fun PublicProfileDetailHeader(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Text("Publicaciones recientes · se muestran hasta 60", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                if (isFocusedPostOnly) "Publicación enlazada" else "Publicaciones recientes · se muestran hasta 60",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             actionMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
@@ -1480,6 +1643,9 @@ internal fun PublicPostCard(
     commentActions: PublicPostCommentActions? = null,
     onOpenProfile: ((String) -> Unit)? = null,
     onShare: (() -> Unit)? = null,
+    currentStoryPostId: String? = null,
+    isStorySharing: Boolean = false,
+    onShareAsStory: (() -> Unit)? = null,
     imageUrlLoader: suspend (String) -> String = { imagePath ->
         FirebaseStorage.getInstance().reference.child(imagePath).downloadUrl.await().toString()
     },
@@ -1565,6 +1731,21 @@ internal fun PublicPostCard(
                     Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(8.dp))
                     Text("Compartir")
+                }
+            }
+            if (isOwnPost && onShareAsStory != null) {
+                OutlinedButton(
+                    onClick = onShareAsStory,
+                    enabled = !isDeleting && !isStorySharing && currentStoryPostId != post.id,
+                    modifier = Modifier.fillMaxWidth().testTag("share_public_story_${post.id}")
+                ) {
+                    Text(
+                        when {
+                            currentStoryPostId == post.id -> "Ya está en tu historia"
+                            currentStoryPostId != null -> "Reemplazar mi historia"
+                            else -> "Compartir en mi historia"
+                        }
+                    )
                 }
             }
             if (commentActions != null) {
@@ -2337,6 +2518,9 @@ internal fun ColumnScope.SavedPostsList(
     commentActionsForPost: (String) -> PublicPostCommentActions? = { null },
     onEdit: (PublicPost) -> Unit = {},
     onSharePost: ((PublicPost) -> Unit)? = null,
+    currentStoryPostId: String? = null,
+    isStorySharing: Boolean = false,
+    onShareAsStory: ((PublicPost) -> Unit)? = null,
     onOpenProfile: (String) -> Unit = {}
 ) {
     when (state.status) {
@@ -2378,6 +2562,9 @@ internal fun ColumnScope.SavedPostsList(
                         canComment = canComment,
                         commentActions = commentActionsForPost(post.id),
                         onShare = onSharePost?.let { share -> { share(post) } },
+                        currentStoryPostId = currentStoryPostId,
+                        isStorySharing = isStorySharing,
+                        onShareAsStory = onShareAsStory?.let { share -> { share(post) } },
                         onOpenProfile = onOpenProfile
                     )
                 }

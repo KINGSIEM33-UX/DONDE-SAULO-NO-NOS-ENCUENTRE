@@ -1789,6 +1789,15 @@ class SocialRepository(
         return post
     }
 
+    private fun DocumentSnapshot.toValidPublicStoryShare(authorId: String): PublicStoryShare {
+        require(data?.keys == PUBLIC_STORY_SHARE_FIELDS) {
+            "La historia pública contiene campos no válidos"
+        }
+        val share = PublicStoryShare.fromStoredFields(id, data.orEmpty())
+        require(share.belongsTo(authorId)) { "La historia pública no pertenece a este autor" }
+        return share
+    }
+
     private fun DocumentSnapshot.toValidPublicCommentProfile(userId: String): PublicProfile {
         require(data?.keys == PUBLIC_PROFILE_FIELDS) { "El perfil público contiene campos no válidos" }
         val profile = toObject(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -2664,6 +2673,60 @@ class SocialRepository(
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun observePublicStoryShares(
+        authorIds: List<String>,
+        viewerId: String = requireUserId()
+    ): Flow<List<PublicStoryShare>> {
+        val cleanViewerId = requireValidSocialDocumentId(viewerId, "La cuenta no es válida")
+        check(cleanViewerId == requireUserId()) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+        val authors = authorIds.map { requireValidSocialDocumentId(it, "El autor no es válido") }.distinct()
+        require(cleanViewerId in authors) { "La lista de historias debe incluir tu propia cuenta" }
+        val shareFlows = authors.map { authorId ->
+            callbackFlow<PublicStoryShare?> {
+                val registration = db.collection(PublicStoryShare.COLLECTION)
+                    .document(authorId)
+                    .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+                        if (error != null) {
+                            close(error)
+                        } else if (snapshot != null && !snapshot.metadata.hasPendingWrites() &&
+                            !snapshot.metadata.isFromCache
+                        ) {
+                            try {
+                                check(cleanViewerId == requireUserId()) {
+                                    "La cuenta autenticada cambió; vuelve a intentarlo"
+                                }
+                                val share = if (snapshot.exists()) {
+                                    runCatching { snapshot.toValidPublicStoryShare(authorId) }.getOrNull()
+                                } else {
+                                    null
+                                }
+                                trySend(share)
+                            } catch (sessionError: Exception) {
+                                close(sessionError)
+                            }
+                        }
+                    }
+                awaitClose { registration.remove() }
+            }.retryWhen { error, attempt ->
+                if (!error.isFirestorePermissionDenied()) return@retryWhen false
+                emit(null)
+                waitForPublicAccessRetry(attempt)
+                true
+            }
+        }
+        return combine(shareFlows) { observations ->
+            observations.filterNotNull()
+                .filter { it.isActiveAt() }
+                .distinctBy { it.authorId }
+                .sortedWith(
+                    compareByDescending<PublicStoryShare> { it.createdAt?.seconds ?: Long.MIN_VALUE }
+                        .thenByDescending { it.createdAt?.nanoseconds ?: -1 }
+                        .thenBy { it.authorId }
+                )
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun observePublicFeed(
         authorIds: List<String>,
         pageSize: Int = PUBLIC_FEED_PAGE_SIZE
@@ -2736,6 +2799,49 @@ class SocialRepository(
                     }
                 }
             }
+    }
+
+    suspend fun sharePublicPostAsStory(
+        postId: String,
+        userId: String = requireUserId()
+    ): Result<Unit> {
+        return try {
+            val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+            val cleanPostId = requireValidPublicPostDocumentId(postId)
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
+            val storyRef = db.collection(PublicStoryShare.COLLECTION).document(cleanUserId)
+            db.runTransaction { transaction ->
+                check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+                val post = transaction.get(postRef).toValidPublicPost(cleanPostId)
+                check(post.authorId == cleanUserId) {
+                    "Solo puedes compartir una publicación pública propia como historia"
+                }
+                transaction.set(storyRef, PublicStoryShare.toCreateMap(cleanUserId, post))
+            }.await()
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            handleFirestoreError(error, OperationType.WRITE, PublicStoryShare.COLLECTION)
+            Result.failure(error)
+        }
+    }
+
+    suspend fun deletePublicStoryShare(userId: String = requireUserId()): Result<Unit> {
+        return try {
+            val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            db.collection(PublicStoryShare.COLLECTION).document(cleanUserId).delete().await()
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            handleFirestoreError(error, OperationType.DELETE, PublicStoryShare.COLLECTION)
+            Result.failure(error)
+        }
     }
 
     suspend fun createPublicPost(
@@ -2877,11 +2983,13 @@ class SocialRepository(
             val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
             val tombstoneRef = db.collection(PUBLIC_POST_TOMBSTONES_COLLECTION).document(cleanPostId)
             val feedIndexRef = db.collection(PUBLIC_FEED_INDEXES_COLLECTION).document(cleanUserId)
+            val storyRef = db.collection(PublicStoryShare.COLLECTION).document(cleanUserId)
             var imagePathToDelete = ""
             var videoPathToDelete = ""
             db.runTransaction { tx ->
                 val snapshot = tx.get(postRef)
                 val feedIndexSnapshot = tx.get(feedIndexRef)
+                val storySnapshot = tx.get(storyRef)
                 if (!snapshot.exists()) return@runTransaction
                 check(snapshot.exists()) { "La publicación no es válida" }
                 val post = snapshot.toValidPublicPost(cleanPostId)
@@ -2896,6 +3004,9 @@ class SocialRepository(
                 } else null
                 tx.delete(postRef)
                 tx.set(tombstoneRef, mapOf("postId" to cleanPostId))
+                if (storySnapshot.exists() && storySnapshot.getString("postId") == cleanPostId) {
+                    tx.delete(storyRef)
+                }
                 if (feedIndex != null) {
                     tx.set(
                         feedIndexRef,
@@ -3427,6 +3538,7 @@ class SocialRepository(
         const val PRIVATE_SAVES_COLLECTION = "private_saves"
         const val PRIVATE_SAVED_PUBLIC_POSTS_SUBCOLLECTION = "public_posts"
         const val PUBLIC_FEED_INDEXES_COLLECTION = "public_feed_indexes"
+        const val PUBLIC_STORY_SHARES_COLLECTION = PublicStoryShare.COLLECTION
         const val PUBLIC_PROFILE_SEARCH_LIMIT = 20
         const val PUBLIC_FEED_PAGE_SIZE = PublicFollowingFeedPaging.PAGE_SIZE
         const val PUBLIC_FEED_MAX_BATCHES = PublicFollowingFeedPaging.MAX_SNAPSHOT_POSTS / PublicFollowingFeedPaging.PAGE_SIZE
@@ -3449,6 +3561,9 @@ class SocialRepository(
         private val PUBLIC_POST_VIDEO_FIELDS = PUBLIC_POST_FIELDS + setOf("videoPath", "videoDurationMillis")
         private val PRIVATE_SAVED_PUBLIC_POST_FIELDS = setOf(
             "schemaVersion", "userId", "postId", "savedAt"
+        )
+        private val PUBLIC_STORY_SHARE_FIELDS = setOf(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "postId", "createdAt"
         )
     }
 }

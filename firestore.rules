@@ -1201,6 +1201,44 @@ service cloud.firestore {
              data.updatedAt is timestamp;
     }
 
+    // Expiration derives from the server-assigned createdAt, never a client clock.
+    function isValidPublicStoryShare(data, authorId) {
+      return data.keys().hasAll([
+               'schemaVersion', 'authorId', 'authorName', 'authorAvatarUrl', 'postId', 'createdAt'
+             ]) &&
+             data.keys().hasOnly([
+               'schemaVersion', 'authorId', 'authorName', 'authorAvatarUrl', 'postId', 'createdAt'
+             ]) &&
+             data.keys().size() == 6 &&
+             isValidId(authorId) && data.schemaVersion is int && data.schemaVersion == 1 &&
+             data.authorId == authorId &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
+             isSafePublicAvatarUrl(data.authorAvatarUrl) &&
+             isValidPublicPostId(data.postId) &&
+             data.createdAt is timestamp;
+    }
+
+    function isMatchingPublicStorySourcePost(post, story, authorId) {
+      return isValidPublicPost(post, story.postId) &&
+             post.authorId == authorId &&
+             post.authorName == story.authorName &&
+             post.authorAvatarUrl == story.authorAvatarUrl;
+    }
+
+    function isPublicStorySource(data, authorId) {
+      let postPath = /databases/$(database)/documents/public_posts/$(data.postId);
+      let tombstonePath = /databases/$(database)/documents/public_post_tombstones/$(data.postId);
+      return isValidPublicPostId(data.postId) && exists(postPath) && !exists(tombstonePath) &&
+             isMatchingPublicStorySourcePost(get(postPath).data, data, authorId);
+    }
+
+    function isNewPublicStoryShare(data, authorId) {
+      let postPath = /databases/$(database)/documents/public_posts/$(data.postId);
+      let tombstonePath = /databases/$(database)/documents/public_post_tombstones/$(data.postId);
+      return isValidPublicStoryShare(data, authorId) && data.createdAt == request.time &&
+             isPublicStorySource(data, authorId) && existsAfter(postPath) && !existsAfter(tombstonePath);
+    }
+
     function isValidPublicPostEdit(data, oldData, postId) {
       return isValidPublicPost(oldData, postId) &&
              isValidPublicPost(data, postId) &&
@@ -2068,6 +2106,26 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly(['accessGeneration']) &&
                          isNextPublicFeedIndexAccessGeneration(existing(), incoming())));
       allow delete: if false;
+    }
+
+    // One document per author; clients read only the known author path, never a global list.
+    // Missing paths are readable; non-owner shares must still have a live, matching public source post.
+    match /public_story_shares/{authorId} {
+      allow get: if isSignedIn() && isValidId(authorId) &&
+                    (authorId == request.auth.uid ||
+                     (canViewerReadPublicAuthor(authorId) &&
+                      (resource == null ||
+                       (isValidPublicStoryShare(existing(), authorId) &&
+                        existing().createdAt + duration.value(86400, 's') > request.time &&
+                        isPublicStorySource(existing(), authorId)))));
+      allow list: if false;
+      allow create: if isSignedIn() && authorId == request.auth.uid &&
+                       isNewPublicStoryShare(incoming(), authorId);
+      allow update: if isSignedIn() && authorId == request.auth.uid &&
+                       isValidPublicStoryShare(existing(), authorId) &&
+                       isNewPublicStoryShare(incoming(), authorId);
+      // Owners can retire malformed, expired, or orphaned references.
+      allow delete: if isSignedIn() && isValidId(authorId) && authorId == request.auth.uid;
     }
 
     // Private, owner-scoped references to public posts. The parent must be live

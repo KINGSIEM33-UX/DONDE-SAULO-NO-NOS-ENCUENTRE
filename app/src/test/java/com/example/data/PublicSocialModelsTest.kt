@@ -460,6 +460,69 @@ class PublicSocialModelsTest {
         assertThat(effectivePublicFeedAuthors("alice_123", emptyList(), emptySet()))
             .containsExactly("alice_123")
         assertThrows(IllegalArgumentException::class.java) {
+            PublicFeedPreferences.toWriteMap("alice_123", setOf("alice_123"))
+        }
+    }
+
+    @Test
+    fun publicStorySharePayloadIsOwnerBoundAndExpiresAfterAboutOneDay() {
+        val createdAt = Timestamp(1_700_000_000, 123_000_000)
+        val post = PublicPost(
+            id = validPostId,
+            authorId = "alice_123",
+            authorName = "alice",
+            text = "Una publicación pública",
+            createdAt = createdAt
+        )
+        val payload = PublicStoryShare.toCreateMap("alice_123", post)
+
+        assertThat(payload.keys).containsExactly(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "postId", "createdAt"
+        )
+        assertThat(payload["authorId"]).isEqualTo("alice_123")
+        assertThat(payload["postId"]).isEqualTo(validPostId)
+        assertThat(payload["createdAt"]).isInstanceOf(com.google.firebase.firestore.FieldValue::class.java)
+        val stored = payload + ("createdAt" to createdAt)
+        val share = PublicStoryShare.fromStoredFields("alice_123", stored)
+        val expiresAt = checkNotNull(share.expiresAt)
+        assertThat(expiresAt.seconds - createdAt.seconds).isEqualTo(PublicStoryShare.DURATION_MILLIS / 1000)
+        assertThat(expiresAt.nanoseconds).isEqualTo(createdAt.nanoseconds)
+        assertThat(share.belongsTo("alice_123")).isTrue()
+        assertThat(share.isActiveAt(expiresAt.toDate().time - 1)).isTrue()
+        assertThat(share.isActiveAt(expiresAt.toDate().time)).isFalse()
+        assertThat(share.isActiveAt(expiresAt.toDate().time + 1)).isFalse()
+        val unicodeAuthorPost = post.copy(authorName = "É")
+        val unicodeAuthorPayload = PublicStoryShare.toCreateMap("alice_123", unicodeAuthorPost)
+        val unicodeAuthorShare = PublicStoryShare.fromStoredFields(
+            "alice_123", unicodeAuthorPayload + ("createdAt" to createdAt)
+        )
+        assertThat(unicodeAuthorShare.authorName).isEqualTo("É")
+        assertThat(unicodeAuthorShare.belongsTo("alice_123")).isTrue()
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.fromStoredFields("bob_456", stored)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.fromStoredFields("alice_123", stored + ("privateData" to "must not exist"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.fromStoredFields("alice_123", stored + ("schemaVersion" to 1.25))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.toCreateMap("bob_456", post)
+        }
+    }
+
+    @Test
+    fun publicFollowingStoryObserverScopeIncludesSelfAndExcludesMutedOrBlockedAuthors() {
+        val authors = effectivePublicFeedAuthors(
+            viewerId = "alice_123",
+            followedIds = listOf("bob_456", "carol_789", "bob_456", "bad/id", "alice_123"),
+            mutedAuthorIds = setOf("carol_789"),
+            blockedAuthorIds = setOf("dave_012")
+        )
+
+        assertThat(authors).containsExactly("bob_456", "alice_123").inOrder()
+        assertThrows(IllegalArgumentException::class.java) {
             effectivePublicFeedAuthors("bad/id", emptyList(), emptySet())
         }
     }

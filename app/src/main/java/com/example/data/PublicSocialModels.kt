@@ -306,6 +306,80 @@ data class PublicPost(
 }
 
 @IgnoreExtraProperties
+data class PublicStoryShare(
+    @DocumentId val id: String = "",
+    val schemaVersion: Long = CURRENT_SCHEMA_VERSION,
+    val authorId: String = "",
+    val authorName: String = "",
+    val authorAvatarUrl: String = "",
+    val postId: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+) {
+    val expiresAt: Timestamp?
+        get() = createdAt?.let { Timestamp(it.seconds + DURATION_MILLIS / 1000, it.nanoseconds) }
+
+    fun belongsTo(expectedAuthorId: String): Boolean {
+        val uid = expectedAuthorId.trim()
+        val created = createdAt?.toDate()?.time ?: return false
+        val expires = expiresAt?.toDate()?.time ?: return false
+        val duration = expires - created
+        return isValidSocialId(uid) && id == uid && authorId == uid &&
+            schemaVersion == CURRENT_SCHEMA_VERSION && isValidPublicPostId(postId) &&
+            authorName.isNotBlank() && authorName.length <= PublicProfile.MAX_USERNAME_LENGTH &&
+            authorAvatarUrl.length <= PublicProfile.MAX_AVATAR_URL_LENGTH &&
+            (authorAvatarUrl.isBlank() || PublicProfile.sanitizePublicAvatarUrl(authorAvatarUrl) == authorAvatarUrl) &&
+            duration == DURATION_MILLIS
+    }
+
+    fun isActiveAt(nowMillis: Long = System.currentTimeMillis()): Boolean =
+        belongsTo(authorId) && (expiresAt?.toDate()?.time ?: Long.MIN_VALUE) > nowMillis
+
+    companion object {
+        const val COLLECTION = "public_story_shares"
+        const val CURRENT_SCHEMA_VERSION = 1L
+        const val DURATION_MILLIS = 24L * 60 * 60 * 1000
+        private val STORED_FIELDS = setOf(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "postId", "createdAt"
+        )
+
+        fun fromStoredFields(documentId: String, fields: Map<String, Any?>): PublicStoryShare {
+            require(fields.keys == STORED_FIELDS) { "La historia pública contiene campos no válidos" }
+            val share = PublicStoryShare(
+                id = documentId,
+                schemaVersion = fields["schemaVersion"] as? Long
+                    ?: throw IllegalArgumentException("La versión de la historia pública no es válida"),
+                authorId = fields["authorId"] as? String ?: error("El autor de la historia no es válido"),
+                authorName = fields["authorName"] as? String ?: error("El nombre del autor no es válido"),
+                authorAvatarUrl = fields["authorAvatarUrl"] as? String
+                    ?: error("El avatar del autor no es válido"),
+                postId = fields["postId"] as? String ?: error("La publicación de la historia no es válida"),
+                createdAt = fields["createdAt"] as? Timestamp ?: error("La fecha de la historia no es válida")
+            )
+            require(share.belongsTo(documentId)) { "La historia pública no coincide con su autor o ruta" }
+            return share
+        }
+
+        fun toCreateMap(
+            authenticatedUserId: String,
+            post: PublicPost
+        ): Map<String, Any> {
+            val uid = authenticatedUserId.trim()
+            require(isValidSocialId(uid) && post.isValidPublicPost() && post.authorId == uid) {
+                "Solo puedes compartir una publicación pública propia como historia"
+            }
+            return mapOf(
+                "schemaVersion" to CURRENT_SCHEMA_VERSION,
+                "authorId" to uid,
+                "authorName" to post.authorName,
+                "authorAvatarUrl" to post.authorAvatarUrl,
+                "postId" to post.id,
+                "createdAt" to FieldValue.serverTimestamp()
+            )
+        }
+    }
+}
+
+@IgnoreExtraProperties
 data class PublicPostLike(
     @DocumentId val id: String = "",
     val schemaVersion: Long = CURRENT_SCHEMA_VERSION,
@@ -668,6 +742,17 @@ data class PublicFeedState(
     val publishSuccessToken: Long = 0L,
     val hasMore: Boolean = false,
     val hasNewerPosts: Boolean = false
+)
+
+enum class PublicStorySharesStatus { SIGNED_OUT, LOADING, READY, ERROR }
+
+data class PublicStorySharesState(
+    val status: PublicStorySharesStatus = PublicStorySharesStatus.SIGNED_OUT,
+    val shares: List<PublicStoryShare> = emptyList(),
+    val isSharing: Boolean = false,
+    val isRemoving: Boolean = false,
+    val message: String? = null,
+    val actionMessage: String? = null
 )
 
 object PublicFollowingFeedPaging {

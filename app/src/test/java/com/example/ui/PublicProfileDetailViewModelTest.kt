@@ -217,6 +217,63 @@ class PublicProfileDetailViewModelTest : FirestoreEmulatorTestBase() {
     }
 
     @Test
+    fun focusedPostCanOpenAfterItsAuthorDisablesTheirPublicProfile() = runBlocking {
+        val socialRepository = SocialRepository(firestore)
+        val viewerEmail = testEmail("focused-viewer")
+        val viewerUid = signInTestUser(viewerEmail)
+        socialRepository.saveUserProfile(UserProfile(username = username("viewer")), viewerUid).getOrThrow()
+        socialRepository.setPublicProfileEnabled(true, viewerUid).getOrThrow()
+
+        auth.signOut()
+        val authorUid = signInTestUser(testEmail("focused-author"))
+        socialRepository.saveUserProfile(UserProfile(username = username("author")), authorUid).getOrThrow()
+        socialRepository.setPublicProfileEnabled(true, authorUid).getOrThrow()
+        val postId = socialRepository.createPublicPost("Sigue siendo pública aunque el perfil se desactive", authorUid)
+            .getOrThrow()
+        socialRepository.setPublicProfileEnabled(false, authorUid).getOrThrow()
+
+        auth.signOut()
+        signInTestUser(viewerEmail)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val localDatabase = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val localRepository = Repository(
+            bibleSectionDao = localDatabase.bibleSectionDao(),
+            verseNoteDao = localDatabase.verseNoteDao(),
+            favoriteVerseDao = localDatabase.favoriteVerseDao(),
+            recentChapterDao = localDatabase.recentChapterDao(),
+            studyEventDao = localDatabase.studyEventDao(),
+            context = context
+        )
+        val viewModel = MainViewModel(localRepository, socialRepository)
+        val viewModelStore = ViewModelStore().apply { put("focused-post-disabled-profile-test", viewModel) }
+        try {
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicFeedState.first { it.status == PublicFeedStatus.EMPTY }
+            }
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicAccountBlocksState.first { it.status == PublicAccountBlocksStatus.READY }
+            }
+            viewModel.openPublicProfileDetail(authorUid, postId)
+            val detail = withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicProfileDetailState.first { state ->
+                    state.targetUserId == authorUid && state.focusedPostId == postId &&
+                        state.status == PublicProfileDetailStatus.READY && state.posts.any { it.id == postId }
+                }
+            }
+
+            assertThat(detail.profile).isNull()
+            assertThat(detail.posts.map { it.id }).containsExactly(postId)
+            assertThat(detail.notice).contains("esta publicación sigue disponible")
+        } finally {
+            auth.signOut()
+            viewModelStore.clear()
+            localDatabase.close()
+        }
+    }
+
+    @Test
     fun blockPurgesProfileFeedAndSavedBodiesAndUnblockRequiresFreshHydration() = runBlocking {
         val socialRepository = SocialRepository(firestore)
         val viewerEmail = testEmail("block-viewer")

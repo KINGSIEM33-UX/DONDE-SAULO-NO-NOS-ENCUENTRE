@@ -2314,6 +2314,18 @@ function validPublicPostPayload(authorId, authorName, overrides = {}) {
   };
 }
 
+function validPublicStorySharePayload(authorId, authorName, postId, overrides = {}) {
+  return {
+    schemaVersion: 1,
+    authorId,
+    authorName,
+    authorAvatarUrl: "",
+    postId,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
 function validPublicPostLikePayload(userId, postId, overrides = {}) {
   return {
     schemaVersion: 1,
@@ -3001,6 +3013,98 @@ test("Blocking is symmetric for public visibility and atomically removes both fo
   }));
   await assertFails(aliceDb.collection("social_graph").doc(BOB_UID).collection("following")
     .doc(ALICE_UID).delete());
+});
+
+test("Public story shares are author-scoped, short-lived, post-bound and block-aware", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  const alicePostId = PUBLIC_POST_ID;
+  const aliceReplacementPostId = "public_post_" + "e".repeat(32);
+  const unicodeAuthorPostId = "public_post_" + "d".repeat(32);
+  const bobPostId = "public_post_" + "f".repeat(32);
+  const carolPostId = "public_post_" + "1".repeat(32);
+  const orphanedPostId = "public_post_" + "2".repeat(32);
+
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const adminDb = context.firestore();
+    await adminDb.collection("public_posts").doc(alicePostId)
+      .set(validPublicPostPayload(ALICE_UID, "Alice"));
+    await adminDb.collection("public_posts").doc(aliceReplacementPostId)
+      .set(validPublicPostPayload(ALICE_UID, "Alice"));
+    await adminDb.collection("public_posts").doc(unicodeAuthorPostId)
+      .set(validPublicPostPayload(ALICE_UID, "É"));
+    await adminDb.collection("public_posts").doc(bobPostId)
+      .set(validPublicPostPayload(BOB_UID, "Bob"));
+    await adminDb.collection("public_posts").doc(carolPostId)
+      .set(validPublicPostPayload(CAROL_UID, "Carol"));
+    await adminDb.collection("public_story_shares").doc(CAROL_UID).set(
+      validPublicStorySharePayload(CAROL_UID, "Carol", carolPostId, {
+        createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+      })
+    );
+    await adminDb.collection("public_story_shares").doc(EVE_UID).set(
+      validPublicStorySharePayload(EVE_UID, "Eve", orphanedPostId)
+    );
+  });
+
+  const aliceStory = aliceDb.collection("public_story_shares").doc(ALICE_UID);
+  const bobViewOfAliceStory = bobDb.collection("public_story_shares").doc(ALICE_UID);
+  const carolStory = carolDb.collection("public_story_shares").doc(CAROL_UID);
+  const bobViewOfCarolStory = bobDb.collection("public_story_shares").doc(CAROL_UID);
+  const eveStory = eveDb.collection("public_story_shares").doc(EVE_UID);
+  await assertSucceeds(aliceStory.set(validPublicStorySharePayload(ALICE_UID, "Alice", alicePostId)));
+  assert.equal((await assertSucceeds(bobViewOfAliceStory.get())).get("postId"), alicePostId);
+  await assertSucceeds(aliceStory.set(
+    validPublicStorySharePayload(ALICE_UID, "É", unicodeAuthorPostId)
+  ));
+  assert.equal((await assertSucceeds(bobViewOfAliceStory.get())).get("authorName"), "É");
+  await assertFails(bobDb.collection("public_story_shares").get());
+  await assertFails(anonymousDb.collection("public_story_shares").doc(ALICE_UID).get());
+  await assertFails(bobDb.collection("public_story_shares").doc(ALICE_UID)
+    .set(validPublicStorySharePayload(BOB_UID, "Bob", alicePostId)));
+  await assertFails(bobViewOfAliceStory.update({ postId: bobPostId }));
+  await assertFails(bobViewOfAliceStory.delete());
+  await assertFails(aliceStory.set(validPublicStorySharePayload(ALICE_UID, "Alice", bobPostId)));
+  await assertFails(aliceStory.set(validPublicStorySharePayload(ALICE_UID, "Alice", orphanedPostId)));
+  await assertFails(aliceStory.set(validPublicStorySharePayload(ALICE_UID, "Alice", alicePostId, {
+    privateField: "not allowed",
+  })));
+  await assertFails(aliceStory.set(validPublicStorySharePayload(ALICE_UID, "Alice", alicePostId, {
+    expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+  })));
+  await assertFails(aliceStory.set(validPublicStorySharePayload(ALICE_UID, "Alice", alicePostId, {
+    createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+  })));
+
+  await assertSucceeds(aliceStory.set(
+    validPublicStorySharePayload(ALICE_UID, "Alice", aliceReplacementPostId)
+  ));
+  assert.equal((await assertSucceeds(bobViewOfAliceStory.get())).get("postId"), aliceReplacementPostId);
+
+  await assertSucceeds(aliceDb.collection("social_graph").doc(ALICE_UID).collection("blocked").doc(BOB_UID)
+    .set(validPublicAccountBlockPayload(ALICE_UID, BOB_UID, "Bob")));
+  await assertFails(bobViewOfAliceStory.get());
+  await assertSucceeds(aliceStory.get());
+  await assertSucceeds(aliceDb.collection("social_graph").doc(ALICE_UID).collection("blocked").doc(BOB_UID)
+    .delete());
+  await assertSucceeds(bobDb.collection("social_graph").doc(BOB_UID).collection("blocked").doc(ALICE_UID)
+    .set(validPublicAccountBlockPayload(BOB_UID, ALICE_UID, "Alice")));
+  await assertFails(bobViewOfAliceStory.get());
+  await assertSucceeds(bobDb.collection("social_graph").doc(BOB_UID).collection("blocked").doc(ALICE_UID)
+    .delete());
+  await assertFails(bobViewOfCarolStory.get());
+  await assertSucceeds(carolStory.get());
+  await assertSucceeds(carolStory.delete());
+  await assertSucceeds(aliceStory.delete());
+
+  await assertSucceeds(aliceStory.set(validPublicStorySharePayload(ALICE_UID, "Alice", alicePostId)));
+  await assertFails(bobDb.collection("public_story_shares").doc(EVE_UID).get());
+  await assertSucceeds(eveStory.get());
+  await assertSucceeds(eveStory.delete());
+  await assertFails(bobDb.collection("public_posts").doc(orphanedPostId).get());
 });
 
 test("Blocking stops new public interactions but preserves broad comment queries, private cleanup, and reports", async () => {
