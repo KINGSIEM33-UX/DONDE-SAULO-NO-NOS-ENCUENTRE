@@ -352,6 +352,7 @@ data class PublicPostComment(
     val authorAvatarUrl: String = "",
     val text: String = "",
     val isDeleted: Boolean = false,
+    val removedBy: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -364,6 +365,7 @@ data class PublicPostComment(
             parentCommentId == cleanParentId && isValidSocialId(authorId) &&
             isValidPublicHandle(authorName) && authorAvatarUrl.length <= PublicProfile.MAX_AVATAR_URL_LENGTH &&
             (authorAvatarUrl.isBlank() || PublicProfile.sanitizePublicAvatarUrl(authorAvatarUrl) == authorAvatarUrl) &&
+            (removedBy.isBlank() || (isDeleted && isValidSocialId(removedBy))) &&
             (if (isDeleted) text.isEmpty() else
                 text.isNotBlank() && text.length <= PublicPostCommentsPaging.MAX_TEXT_LENGTH)
     }
@@ -481,7 +483,7 @@ internal fun parsePublicPostComment(
     expectedParentCommentId: String,
     fields: Map<String, Any?>
 ): PublicPostComment? {
-    if (fields.keys != PUBLIC_POST_COMMENT_FIELDS) return null
+    if (fields.keys != PUBLIC_POST_COMMENT_FIELDS && fields.keys != PUBLIC_POST_COMMENT_FIELDS_WITH_REMOVED_BY) return null
     val comment = PublicPostComment(
         id = documentId,
         schemaVersion = fields["schemaVersion"] as? Long ?: return null,
@@ -492,6 +494,7 @@ internal fun parsePublicPostComment(
         authorAvatarUrl = fields["authorAvatarUrl"] as? String ?: return null,
         text = fields["text"] as? String ?: return null,
         isDeleted = fields["isDeleted"] as? Boolean ?: return null,
+        removedBy = if ("removedBy" in fields) fields["removedBy"] as? String ?: return null else "",
         createdAt = fields["createdAt"] as? Timestamp ?: return null,
         updatedAt = fields["updatedAt"] as? Timestamp ?: return null
     )
@@ -505,6 +508,8 @@ private val PUBLIC_POST_COMMENT_FIELDS = setOf(
     "schemaVersion", "postId", "parentCommentId", "authorId", "authorName", "authorAvatarUrl",
     "text", "isDeleted", "createdAt", "updatedAt"
 )
+
+private val PUBLIC_POST_COMMENT_FIELDS_WITH_REMOVED_BY = PUBLIC_POST_COMMENT_FIELDS + "removedBy"
 
 internal fun isValidPublicPostCommentId(value: String): Boolean =
     value.matches(Regex("^public_comment_[a-f0-9]{32}$"))

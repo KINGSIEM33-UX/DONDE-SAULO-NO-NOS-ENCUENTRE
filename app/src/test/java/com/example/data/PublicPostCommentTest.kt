@@ -89,6 +89,9 @@ class PublicPostCommentTest {
         assertThat(root.copy(authorAvatarUrl = "https://cdn.example/a.jpg?token=secret").belongsToConversation(postId, "")).isFalse()
         assertThat(root.copy(isDeleted = true).belongsToConversation(postId, "")).isFalse()
         assertThat(root.copy(isDeleted = true, text = "").belongsToConversation(postId, "")).isTrue()
+        assertThat(root.copy(isDeleted = true, text = "", removedBy = uid).belongsToConversation(postId, "")).isTrue()
+        assertThat(root.copy(removedBy = uid).belongsToConversation(postId, "")).isFalse()
+        assertThat(root.copy(isDeleted = true, text = "", removedBy = "bad/uid").belongsToConversation(postId, "")).isFalse()
 
         val reply = root.copy(id = parentId, parentCommentId = parentId)
         assertThat(reply.belongsToConversation(postId, parentId)).isTrue()
@@ -113,6 +116,16 @@ class PublicPostCommentTest {
 
         val parsed = parsePublicPostComment("public_comment_${"c".repeat(32)}", postId, "", storedFields)
         assertThat(parsed?.text).isEqualTo("Hola")
+        assertThat(parsed?.removedBy).isEmpty()
+        val removedFields = storedFields + mapOf("text" to "", "isDeleted" to true, "removedBy" to uid)
+        assertThat(parsePublicPostComment("public_comment_${"c".repeat(32)}", postId, "", removedFields)?.removedBy)
+            .isEqualTo(uid)
+        assertThat(parsePublicPostComment(
+            "public_comment_${"c".repeat(32)}", postId, "", removedFields + ("removedBy" to "bad/uid")
+        )).isNull()
+        assertThat(parsePublicPostComment(
+            "public_comment_${"c".repeat(32)}", postId, "", storedFields + ("removedBy" to uid)
+        )).isNull()
         assertThat(parsePublicPostComment(
             "public_comment_${"c".repeat(32)}", postId, "", storedFields + ("privateNote" to "secreto")
         )).isNull()
@@ -125,6 +138,12 @@ class PublicPostCommentTest {
         assertThat(parsePublicPostComment(
             "public_comment_${"c".repeat(32)}", postId, "", storedFields + ("schemaVersion" to 1.5)
         )).isNull()
+        val legacyRemovedFields = storedFields + mapOf("text" to "", "isDeleted" to true)
+        val legacyRemoved = parsePublicPostComment(
+            "public_comment_${"c".repeat(32)}", postId, "", legacyRemovedFields
+        )
+        assertThat(legacyRemoved?.isDeleted).isTrue()
+        assertThat(legacyRemoved?.removedBy).isEmpty()
         assertThat(parsePublicPostComment(
             "public_comment_${"c".repeat(32)}", postId, parentId, storedFields
         )).isNull()

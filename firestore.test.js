@@ -4055,14 +4055,17 @@ test("Public post comment indexes expose only metadata and protect individual bo
   await assertSucceeds(updatePublicPostCommentWithIndex(
     aliceDb, PUBLIC_POST_ID, "", rootId, rootRef, { text: "Editado por Alice" }
   ));
-  await assertFails(bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
-    .collection("public_comments").doc(rootId).update({
+    await assertFails(bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
+      .collection("public_comments").doc(rootId).update({
       text: "Editado por otra cuenta",
       updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
     }));
+  await assertFails(publicPostCommentIndexRef(bobDb, PUBLIC_POST_ID, "", rootId).update({
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
   await assertFails(rootRef.delete());
   await assertSucceeds(updatePublicPostCommentWithIndex(
-    aliceDb, PUBLIC_POST_ID, "", rootId, rootRef, { text: "", isDeleted: true }
+    aliceDb, PUBLIC_POST_ID, "", rootId, rootRef, { text: "", isDeleted: true, removedBy: ALICE_UID }
   ));
   await assertFails(updatePublicPostCommentWithIndex(
     aliceDb, PUBLIC_POST_ID, "", rootId, rootRef, { text: "Restaurado", isDeleted: false }
@@ -4086,6 +4089,7 @@ test("Public post comment indexes expose only metadata and protect individual bo
     { ...validPublicPostCommentPayload({ postId: PUBLIC_POST_ID, authorId: ALICE_UID, authorName: "Bob" }) },
     { ...validPublicPostCommentPayload({ postId: PUBLIC_POST_ID, authorId: BOB_UID, authorName: "Alice" }) },
     { ...validPublicPostCommentPayload({ postId: PUBLIC_POST_ID, authorId: ALICE_UID, authorName: "Alice" }), authorAvatarUrl: "https://cdn.example/avatar.jpg?token=secret" },
+    { ...validPublicPostCommentPayload({ postId: PUBLIC_POST_ID, authorId: ALICE_UID, authorName: "Alice" }), removedBy: ALICE_UID },
     { ...validPublicPostCommentPayload({ postId: PUBLIC_POST_ID, authorId: ALICE_UID, authorName: "Alice" }), createdAt: new Date(0) },
     { ...validPublicPostCommentPayload({ postId: PUBLIC_POST_ID, authorId: ALICE_UID, authorName: "Alice" }), updatedAt: new Date(Date.now() + 60_000) },
     validPublicPostCommentPayload({ postId: "public_post_" + "f".repeat(32), authorId: ALICE_UID, authorName: "Alice" }),
@@ -4131,6 +4135,309 @@ test("Public post comment indexes expose only metadata and protect individual bo
   await assertFails(commentsRef.doc("public_comment_" + "a".repeat(32)).set(
     validPublicPostCommentPayload({ postId: PUBLIC_POST_ID, authorId: ALICE_UID, authorName: "Alice" })
   ));
+});
+
+test("Public post authors can remove visible foreign comments and replies with immutable attribution", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  await seedPublicCommentUser(aliceDb, ALICE_UID, "Alice");
+  await seedPublicCommentUser(bobDb, BOB_UID, "Bob");
+  await seedPublicCommentUser(carolDb, CAROL_UID, "Carol");
+  await seedPublicCommentUser(eveDb, EVE_UID, "Eve");
+
+  const alicePostRef = aliceDb.collection("public_posts").doc(PUBLIC_POST_ID);
+  const evePostId = "public_post_" + "e".repeat(32);
+  const evePostRef = eveDb.collection("public_posts").doc(evePostId);
+  await assertSucceeds(alicePostRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+  await assertSucceeds(evePostRef.set(validPublicPostPayload(EVE_UID, "Eve")));
+
+  const rootId = "public_comment_" + "a".repeat(32);
+  const replyId = "public_comment_" + "b".repeat(32);
+  const blockedCommentId = "public_comment_" + "c".repeat(32);
+  const otherPostCommentId = "public_comment_" + "d".repeat(32);
+  const ownerCommentId = "public_comment_" + "f".repeat(32);
+  const aliceComments = alicePostRef.collection("public_comments");
+  const rootRef = aliceComments.doc(rootId);
+  const replyRef = rootRef.collection("public_replies").doc(replyId);
+  const ownerCommentRef = aliceComments.doc(ownerCommentId);
+  const bobRootRef = bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("public_comments").doc(rootId);
+  const bobBlockedCommentRef = bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("public_comments").doc(blockedCommentId);
+  const bobOwnerCommentRef = bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .collection("public_comments").doc(ownerCommentId);
+  const bobOtherPostCommentRef = bobDb.collection("public_posts").doc(evePostId)
+    .collection("public_comments").doc(otherPostCommentId);
+  const aliceOtherPostCommentRef = aliceDb.collection("public_posts").doc(evePostId)
+    .collection("public_comments").doc(otherPostCommentId);
+  const eveOtherPostCommentRef = eveDb.collection("public_posts").doc(evePostId)
+    .collection("public_comments").doc(otherPostCommentId);
+
+  await assertSucceeds(createPublicPostCommentWithIndex(bobDb, bobRootRef, validPublicPostCommentPayload({
+    postId: PUBLIC_POST_ID,
+    authorId: BOB_UID,
+    authorName: "Bob",
+    text: "Comentario de Bob",
+  })));
+  // Seed a third-party reply so this test isolates update visibility from reply creation rules.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminDb = ctx.firestore();
+    const adminReplyRef = adminDb.collection("public_posts").doc(PUBLIC_POST_ID)
+      .collection("public_comments").doc(rootId).collection("public_replies").doc(replyId);
+    await createPublicPostCommentWithIndex(adminDb, adminReplyRef, validPublicPostCommentPayload({
+      postId: PUBLIC_POST_ID,
+      parentCommentId: rootId,
+      authorId: CAROL_UID,
+      authorName: "Carol",
+      text: "Respuesta de Carol",
+    }));
+  });
+  const blockedCommentRef = aliceComments.doc(blockedCommentId);
+  await assertSucceeds(createPublicPostCommentWithIndex(bobDb, bobBlockedCommentRef, validPublicPostCommentPayload({
+    postId: PUBLIC_POST_ID,
+    authorId: BOB_UID,
+    authorName: "Bob",
+    text: "Comentario con bloqueo",
+  })));
+  await assertSucceeds(createPublicPostCommentWithIndex(bobDb, bobOtherPostCommentRef, validPublicPostCommentPayload({
+    postId: evePostId,
+    authorId: BOB_UID,
+    authorName: "Bob",
+    text: "Comentario en otro post",
+  })));
+  await assertSucceeds(createPublicPostCommentWithIndex(aliceDb, ownerCommentRef, validPublicPostCommentPayload({
+    postId: PUBLIC_POST_ID,
+    authorId: ALICE_UID,
+    authorName: "Alice",
+    text: "Comentario de la dueña del post",
+  })));
+
+  await assertFails(updatePublicPostCommentWithIndex(
+    aliceDb, PUBLIC_POST_ID, "", rootId, rootRef,
+    { text: "Edición ajena", updatedAt: firebase.firestore.FieldValue.serverTimestamp() }
+  ));
+  await assertFails(updatePublicPostCommentWithIndex(
+    aliceDb, evePostId, "", otherPostCommentId, aliceOtherPostCommentRef,
+    { text: "Retirada fuera del post propio", isDeleted: true, removedBy: ALICE_UID }
+  ));
+  await assertFails(updatePublicPostCommentWithIndex(
+    bobDb, PUBLIC_POST_ID, "", ownerCommentId, bobOwnerCommentRef,
+    { text: "", isDeleted: true, removedBy: BOB_UID }
+  ));
+
+  const bobBlockRef = bobDb.collection("social_graph").doc(BOB_UID)
+    .collection("blocked").doc(ALICE_UID);
+  await assertSucceeds(bobBlockRef.set(validPublicAccountBlockPayload(BOB_UID, ALICE_UID, "Alice")));
+  await assertFails(rootRef.get());
+  await assertFails(replyRef.get());
+  await assertFails(updatePublicPostCommentWithIndex(
+    aliceDb, PUBLIC_POST_ID, rootId, replyId, replyRef,
+    { text: "", isDeleted: true, removedBy: ALICE_UID }
+  ));
+  await assertFails(updatePublicPostCommentWithIndex(
+    aliceDb, PUBLIC_POST_ID, "", blockedCommentId, blockedCommentRef,
+    { text: "", isDeleted: true, removedBy: ALICE_UID }
+  ));
+  await assertSucceeds(bobBlockRef.delete());
+
+  await assertSucceeds(updatePublicPostCommentWithIndex(
+    aliceDb, PUBLIC_POST_ID, "", rootId, rootRef,
+    { text: "", isDeleted: true, removedBy: ALICE_UID }
+  ));
+  const removedRoot = await assertSucceeds(rootRef.get());
+  assert.equal(removedRoot.get("text"), "");
+  assert.equal(removedRoot.get("isDeleted"), true);
+  assert.equal(removedRoot.get("removedBy"), ALICE_UID);
+  assert.equal(removedRoot.get("authorId"), BOB_UID);
+  await assertFails(updatePublicPostCommentWithIndex(
+    bobDb, PUBLIC_POST_ID, "", rootId, bobRootRef,
+    { text: "Restaurado", isDeleted: false, removedBy: "" }
+  ));
+
+  const replyAfterRootRemoval = await assertSucceeds(replyRef.get());
+  assert.equal(replyAfterRootRemoval.get("text"), "Respuesta de Carol");
+  await assertSucceeds(updatePublicPostCommentWithIndex(
+    aliceDb, PUBLIC_POST_ID, rootId, replyId, replyRef,
+    { text: "", isDeleted: true, removedBy: ALICE_UID }
+  ));
+  const removedReply = await assertSucceeds(replyRef.get());
+  assert.equal(removedReply.get("removedBy"), ALICE_UID);
+  assert.equal(removedReply.get("authorId"), CAROL_UID);
+
+  await assertSucceeds(updatePublicPostCommentWithIndex(
+    eveDb, evePostId, "", otherPostCommentId, eveOtherPostCommentRef,
+    { text: "", isDeleted: true, removedBy: EVE_UID }
+  ));
+});
+
+test("Replies are inaccessible when their public root projection is malformed", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  await seedPublicCommentUser(aliceDb, ALICE_UID, "Alice");
+  await seedPublicCommentUser(bobDb, BOB_UID, "Bob");
+  await seedPublicCommentUser(carolDb, CAROL_UID, "Carol");
+
+  const rootId = "public_comment_" + "9".repeat(32);
+  const replyId = "public_comment_" + "8".repeat(32);
+  const postRef = aliceDb.collection("public_posts").doc(PUBLIC_POST_ID);
+  const rootRef = postRef.collection("public_comments").doc(rootId);
+  const replyRef = rootRef.collection("public_replies").doc(replyId);
+  await assertSucceeds(postRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminDb = ctx.firestore();
+    const adminRootRef = adminDb.collection("public_posts").doc(PUBLIC_POST_ID)
+      .collection("public_comments").doc(rootId);
+    await adminRootRef.set({
+      ...validPublicPostCommentPayload({
+        postId: PUBLIC_POST_ID,
+        authorId: BOB_UID,
+        authorName: "Bob",
+      }),
+      privateNote: "Campo privilegiado no permitido en el esquema público",
+    });
+    const adminReplyRef = adminRootRef.collection("public_replies").doc(replyId);
+    await createPublicPostCommentWithIndex(adminDb, adminReplyRef, validPublicPostCommentPayload({
+      postId: PUBLIC_POST_ID,
+      parentCommentId: rootId,
+      authorId: CAROL_UID,
+      authorName: "Carol",
+    }));
+  });
+
+  await assertFails(rootRef.get());
+  await assertFails(replyRef.get());
+  await assertFails(updatePublicPostCommentWithIndex(
+    aliceDb, PUBLIC_POST_ID, rootId, replyId, replyRef,
+    { text: "", isDeleted: true, removedBy: ALICE_UID }
+  ));
+
+  const incompleteRootId = "public_comment_" + "7".repeat(32);
+  const incompleteReplyId = "public_comment_" + "6".repeat(32);
+  const incompleteRootRef = postRef.collection("public_comments").doc(incompleteRootId);
+  const incompleteReplyRef = incompleteRootRef.collection("public_replies").doc(incompleteReplyId);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminDb = ctx.firestore();
+    const adminRootRef = adminDb.collection("public_posts").doc(PUBLIC_POST_ID)
+      .collection("public_comments").doc(incompleteRootId);
+    const incompleteRoot = validPublicPostCommentPayload({
+      postId: PUBLIC_POST_ID,
+      authorId: BOB_UID,
+      authorName: "Bob",
+    });
+    delete incompleteRoot.authorAvatarUrl;
+    await adminRootRef.set(incompleteRoot);
+    const adminReplyRef = adminRootRef.collection("public_replies").doc(incompleteReplyId);
+    await createPublicPostCommentWithIndex(adminDb, adminReplyRef, validPublicPostCommentPayload({
+      postId: PUBLIC_POST_ID,
+      parentCommentId: incompleteRootId,
+      authorId: CAROL_UID,
+      authorName: "Carol",
+    }));
+  });
+
+  await assertFails(incompleteRootRef.get());
+  await assertFails(incompleteReplyRef.get());
+  await assertFails(updatePublicPostCommentWithIndex(
+    aliceDb, PUBLIC_POST_ID, incompleteRootId, incompleteReplyId, incompleteReplyRef,
+    { text: "", isDeleted: true, removedBy: ALICE_UID }
+  ));
+
+  const invalidValueRootId = "public_comment_" + "5".repeat(32);
+  const invalidValueReplyId = "public_comment_" + "4".repeat(32);
+  const invalidValueRootRef = postRef.collection("public_comments").doc(invalidValueRootId);
+  const invalidValueReplyRef = invalidValueRootRef.collection("public_replies").doc(invalidValueReplyId);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminDb = ctx.firestore();
+    const adminRootRef = adminDb.collection("public_posts").doc(PUBLIC_POST_ID)
+      .collection("public_comments").doc(invalidValueRootId);
+    await adminRootRef.set({
+      ...validPublicPostCommentPayload({
+        postId: PUBLIC_POST_ID,
+        authorId: BOB_UID,
+        authorName: "Bob",
+      }),
+      text: 42,
+    });
+    const adminReplyRef = adminRootRef.collection("public_replies").doc(invalidValueReplyId);
+    await createPublicPostCommentWithIndex(adminDb, adminReplyRef, validPublicPostCommentPayload({
+      postId: PUBLIC_POST_ID,
+      parentCommentId: invalidValueRootId,
+      authorId: CAROL_UID,
+      authorName: "Carol",
+    }));
+  });
+
+  await assertFails(invalidValueRootRef.get());
+  await assertFails(invalidValueReplyRef.get());
+  await assertFails(updatePublicPostCommentWithIndex(
+    aliceDb, PUBLIC_POST_ID, invalidValueRootId, invalidValueReplyId, invalidValueReplyRef,
+    { text: "", isDeleted: true, removedBy: ALICE_UID }
+  ));
+
+  const malformedPrimitiveCases = [
+    ["schemaVersion", "1"],
+    ["postId", 42],
+    ["parentCommentId", 42],
+    ["authorId", 42],
+    ["authorId", "bad/id"],
+    ["authorName", 42],
+    ["authorAvatarUrl", 42],
+    ["isDeleted", "false"],
+    ["createdAt", "not-a-timestamp"],
+    ["updatedAt", "not-a-timestamp"],
+    ["removedBy", 42],
+  ];
+  for (const [index, [field, value]] of malformedPrimitiveCases.entries()) {
+    const caseRootId = `public_comment_${(index + 10).toString(16).padStart(32, "0")}`;
+    const caseReplyId = `public_comment_${(index + 40).toString(16).padStart(32, "0")}`;
+    const caseRootRef = postRef.collection("public_comments").doc(caseRootId);
+    const caseReplyRef = caseRootRef.collection("public_replies").doc(caseReplyId);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      const adminRootRef = adminDb.collection("public_posts").doc(PUBLIC_POST_ID)
+        .collection("public_comments").doc(caseRootId);
+      const malformedRoot = validPublicPostCommentPayload({
+        postId: PUBLIC_POST_ID,
+        authorId: BOB_UID,
+        authorName: "Bob",
+      });
+      if (field === "removedBy") {
+        malformedRoot.text = "";
+        malformedRoot.isDeleted = true;
+      }
+      malformedRoot[field] = value;
+      await adminRootRef.set(malformedRoot);
+      const adminReplyRef = adminRootRef.collection("public_replies").doc(caseReplyId);
+      await createPublicPostCommentWithIndex(adminDb, adminReplyRef, validPublicPostCommentPayload({
+        postId: PUBLIC_POST_ID,
+        parentCommentId: caseRootId,
+        authorId: CAROL_UID,
+        authorName: "Carol",
+      }));
+    });
+    await assertFails(caseRootRef.get());
+    await assertFails(caseReplyRef.get());
+  }
+
+  const orphanRootId = "public_comment_" + "3".repeat(32);
+  const orphanReplyId = "public_comment_" + "2".repeat(32);
+  const orphanReplyRef = postRef.collection("public_comments").doc(orphanRootId)
+    .collection("public_replies").doc(orphanReplyId);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("public_posts").doc(PUBLIC_POST_ID)
+      .collection("public_comments").doc(orphanRootId)
+      .collection("public_replies").doc(orphanReplyId)
+      .set(validPublicPostCommentPayload({
+        postId: PUBLIC_POST_ID,
+        parentCommentId: orphanRootId,
+        authorId: CAROL_UID,
+        authorName: "Carol",
+      }));
+  });
+  await assertFails(orphanReplyRef.get());
 });
 
 test("Public comment author snapshots still require the private user profile", async () => {
@@ -4215,7 +4522,7 @@ test("Public comment retirement racing a reply never permits replies to a retire
   })));
   const [retirement, creation] = await Promise.allSettled([
     updatePublicPostCommentWithIndex(aliceDb, PUBLIC_POST_ID, "", rootId, root, {
-      text: "", isDeleted: true,
+      text: "", isDeleted: true, removedBy: ALICE_UID,
     }),
     bobDb.runTransaction(async (transaction) => {
       const parent = await transaction.get(bobRoot);
@@ -4481,7 +4788,8 @@ test("Public content reports are private, create-only, deduplicated per account 
       authorName: "Bob",
     })));
   await assertSucceeds(updatePublicPostCommentWithIndex(
-    bobDb, postId, "", deletedRootId, deletedRootRef, { text: "", isDeleted: true }
+    bobDb, postId, "", deletedRootId, deletedRootRef,
+    { text: "", isDeleted: true, removedBy: BOB_UID }
   ));
   await assertFails(alicePostReport.collection("comments").doc(deletedRootId)
     .set(validPublicContentReportPayload(ALICE_UID, "HARASSMENT")));

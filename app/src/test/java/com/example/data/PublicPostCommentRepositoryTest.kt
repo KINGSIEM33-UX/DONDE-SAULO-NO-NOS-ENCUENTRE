@@ -130,6 +130,58 @@ class PublicPostCommentRepositoryTest : FirestoreEmulatorTestBase() {
         }.isFailure).isTrue()
     }
 
+    @Test
+    fun postAuthorCanSoftDeleteForeignCommentsAndRepliesWithAttribution() = runBlocking {
+        val repository = SocialRepository(firestore)
+        val aliceEmail = testEmail()
+        val aliceUid = signInTestUser(aliceEmail)
+        val postId = withTimeout(TEST_TIMEOUT_MS) { createPublicPost(repository, aliceUid) }
+
+        auth.signOut()
+        val bobUid = signInTestUser(testEmail())
+        val bobName = "comment${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        repository.saveUserProfile(UserProfile(username = bobName), bobUid).getOrThrow()
+        repository.setPublicProfileEnabled(true, bobUid).getOrThrow()
+        val rootId = repository.createPublicPostComment(postId, "Comentario de Bob", userId = bobUid).getOrThrow()
+        val replyId = repository.createPublicPostComment(postId, "Respuesta de Bob", rootId, bobUid).getOrThrow()
+
+        assertThat(withTimeout(TEST_TIMEOUT_MS) {
+            repository.softDeletePublicPostCommentAsPostAuthor(postId, rootId, "", bobUid)
+        }.isFailure).isTrue()
+
+        auth.signOut()
+        assertThat(signInTestUser(aliceEmail)).isEqualTo(aliceUid)
+        assertThat(withTimeout(TEST_TIMEOUT_MS) {
+            repository.softDeletePublicPostComment(postId, rootId, "", aliceUid)
+        }.isFailure).isTrue()
+        repository.softDeletePublicPostCommentAsPostAuthor(postId, rootId, "", aliceUid).getOrThrow()
+
+        val removedRoot = withTimeout(TEST_TIMEOUT_MS) {
+            repository.observePublicPostComments(postId).first { page ->
+                page.comments.any { it.id == rootId && it.isDeleted }
+            }
+        }.comments.single { it.id == rootId }
+        assertThat(removedRoot.text).isEmpty()
+        assertThat(removedRoot.authorId).isEqualTo(bobUid)
+        assertThat(removedRoot.removedBy).isEqualTo(aliceUid)
+
+        val repliesAfterRootRemoval = withTimeout(TEST_TIMEOUT_MS) {
+            repository.observePublicPostComments(postId, rootId).first { page ->
+                page.comments.any { it.id == replyId }
+            }
+        }
+        assertThat(repliesAfterRootRemoval.comments.single { it.id == replyId }.text).isEqualTo("Respuesta de Bob")
+
+        repository.softDeletePublicPostCommentAsPostAuthor(postId, replyId, rootId, aliceUid).getOrThrow()
+        val removedReply = withTimeout(TEST_TIMEOUT_MS) {
+            repository.observePublicPostComments(postId, rootId).first { page ->
+                page.comments.any { it.id == replyId && it.isDeleted }
+            }
+        }.comments.single { it.id == replyId }
+        assertThat(removedReply.removedBy).isEqualTo(aliceUid)
+        assertThat(removedReply.authorId).isEqualTo(bobUid)
+    }
+
     private suspend fun createPublicPost(repository: SocialRepository, uid: String): String {
         val username = "comment${UUID.randomUUID().toString().replace("-", "").take(16)}"
         repository.saveUserProfile(UserProfile(username = username), uid).getOrThrow()

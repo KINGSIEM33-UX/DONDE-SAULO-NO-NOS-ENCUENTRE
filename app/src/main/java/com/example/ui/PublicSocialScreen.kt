@@ -118,6 +118,7 @@ private fun publicPostCommentActions(viewModel: MainViewModel, postId: String): 
         cancelEdit = { viewModel.cancelEditPublicPostComment(postId) },
         saveEdit = { viewModel.saveEditPublicPostComment(postId, it) },
         softDelete = { viewModel.softDeletePublicPostComment(postId, it) },
+        removeAsPostAuthor = { viewModel.removePublicPostCommentAsPostAuthor(postId, it) },
         report = { comment ->
             viewModel.openPublicContentReport(
                 PublicContentReportTarget.comment(
@@ -1585,6 +1586,8 @@ internal fun PublicPostCard(
             if (commentsState != null && commentActions != null) {
                 PublicPostCommentsPanel(
                     postId = post.id,
+                    postAuthorId = post.authorId,
+                    isPostAuthor = isOwnPost && currentUid != null && post.authorId == currentUid,
                     currentUid = currentUid,
                     canComment = canComment,
                     state = commentsState,
@@ -1752,12 +1755,15 @@ internal data class PublicPostCommentActions(
     val cancelEdit: () -> Unit,
     val saveEdit: (String) -> Unit,
     val softDelete: (String) -> Unit,
+    val removeAsPostAuthor: (String) -> Unit = {},
     val report: (PublicPostComment) -> Unit = {}
 )
 
 @Composable
 private fun PublicPostCommentsPanel(
     postId: String,
+    postAuthorId: String,
+    isPostAuthor: Boolean,
     currentUid: String?,
     canComment: Boolean,
     state: PublicPostCommentsState,
@@ -1777,6 +1783,8 @@ private fun PublicPostCommentsPanel(
             }
             PublicPostCommentRow(
                 postId = postId,
+                postAuthorId = postAuthorId,
+                isPostAuthor = isPostAuthor,
                 comment = state.parentComment,
                 currentUid = currentUid,
                 state = state,
@@ -1811,6 +1819,8 @@ private fun PublicPostCommentsPanel(
                         state.comments.forEach { comment ->
                             PublicPostCommentRow(
                                 postId = postId,
+                                postAuthorId = postAuthorId,
+                                isPostAuthor = isPostAuthor,
                                 comment = comment,
                                 currentUid = currentUid,
                                 state = state,
@@ -1879,12 +1889,24 @@ private fun PublicPostCommentsPanel(
     commentToDelete?.let { comment ->
         AlertDialog(
             onDismissRequest = { commentToDelete = null },
-            title = { Text("¿Retirar comentario?") },
-            text = { Text("Se ocultará el texto y se conservarán las respuestas del hilo.") },
+            title = {
+                Text(if (isPostAuthor && comment.authorId != currentUid) {
+                    "¿Retirar comentario de tu publicación?"
+                } else "¿Retirar comentario?")
+            },
+            text = {
+                Text(if (isPostAuthor && comment.authorId != currentUid) {
+                    "Se ocultará el texto, se conservarán las respuestas y quedará constancia de que lo retiraste."
+                } else "Se ocultará el texto y se conservarán las respuestas del hilo.")
+            },
             confirmButton = {
                 TextButton(onClick = {
                     commentToDelete = null
-                    actions.softDelete(comment.id)
+                    if (isPostAuthor && comment.authorId != currentUid) {
+                        actions.removeAsPostAuthor(comment.id)
+                    } else {
+                        actions.softDelete(comment.id)
+                    }
                 }, modifier = Modifier.testTag("confirm_public_post_comment_delete")) { Text("Retirar") }
             },
             dismissButton = {
@@ -1897,6 +1919,8 @@ private fun PublicPostCommentsPanel(
 @Composable
 private fun PublicPostCommentRow(
     postId: String,
+    postAuthorId: String,
+    isPostAuthor: Boolean,
     comment: PublicPostComment,
     currentUid: String?,
     state: PublicPostCommentsState,
@@ -1941,7 +1965,12 @@ private fun PublicPostCommentRow(
             }
         } else {
             Text(
-                if (comment.isDeleted) "Comentario retirado" else comment.text,
+                when {
+                    !comment.isDeleted -> comment.text
+                    comment.removedBy == postAuthorId && comment.authorId != postAuthorId ->
+                        "Comentario retirado por quien publicó"
+                    else -> "Comentario retirado"
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = if (comment.isDeleted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
             )
@@ -1956,6 +1985,15 @@ private fun PublicPostCommentRow(
                     TextButton(
                         onClick = { onDeleteRequested(comment) },
                         enabled = comment.id !in state.deletingCommentIds
+                    ) {
+                        if (comment.id in state.deletingCommentIds) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Text("Retirar")
+                    }
+                } else if (isPostAuthor && comment.authorId != currentUid && !comment.isDeleted) {
+                    TextButton(
+                        onClick = { onDeleteRequested(comment) },
+                        enabled = comment.id !in state.deletingCommentIds,
+                        modifier = Modifier.testTag("moderate_public_post_comment_${comment.id}")
                     ) {
                         if (comment.id in state.deletingCommentIds) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                         Text("Retirar")

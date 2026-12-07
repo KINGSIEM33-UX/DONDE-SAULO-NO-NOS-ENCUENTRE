@@ -171,6 +171,27 @@ class PublicContentReportViewModelTest : FirestoreEmulatorTestBase() {
                 }
             }
 
+            viewModel.removePublicPostCommentAsPostAuthor(ownPostId, foreignCommentOnOwnPost)
+            val moderatedComment = withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicPostCommentsStates.first { states ->
+                    states[ownPostId]?.comments?.any {
+                        it.id == foreignCommentOnOwnPost && it.isDeleted && it.removedBy == aliceUid
+                    } == true
+                }
+            }.getValue(ownPostId).comments.single { it.id == foreignCommentOnOwnPost }
+            assertThat(moderatedComment.authorId).isEqualTo(bobUid)
+
+            viewModel.togglePublicPostComments(postId)
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicPostCommentsStates.first { states ->
+                    states[postId]?.status == PublicPostCommentsStatus.READY &&
+                        states[postId]?.comments?.any { it.id == commentId && !it.isDeleted } == true
+                }
+            }
+            viewModel.removePublicPostCommentAsPostAuthor(postId, commentId)
+            assertThat(viewModel.publicPostCommentsStates.value.getValue(postId).comments
+                .single { it.id == commentId }.isDeleted).isFalse()
+
             auth.signOut()
             withTimeout(TEST_TIMEOUT_MS) {
                 viewModel.publicContentReportState.first { it.target == null && it.submission == null }

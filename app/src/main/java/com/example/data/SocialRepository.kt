@@ -1143,7 +1143,7 @@ class SocialRepository(
         parentCommentId: String,
         text: String,
         userId: String = requireUserId()
-    ): Result<Unit> = mutateOwnPublicPostComment(
+    ): Result<Unit> = mutatePublicPostComment(
         postId = postId,
         commentId = commentId,
         parentCommentId = parentCommentId,
@@ -1166,7 +1166,7 @@ class SocialRepository(
         commentId: String,
         parentCommentId: String,
         userId: String = requireUserId()
-    ): Result<Unit> = mutateOwnPublicPostComment(
+    ): Result<Unit> = mutatePublicPostComment(
         postId = postId,
         commentId = commentId,
         parentCommentId = parentCommentId,
@@ -1176,16 +1176,47 @@ class SocialRepository(
         check(!comment.isDeleted) { "El comentario ya se ha retirado" }
         transaction.update(
             commentRef,
-            mapOf("text" to "", "isDeleted" to true, "updatedAt" to FieldValue.serverTimestamp())
+            mapOf(
+                "text" to "",
+                "isDeleted" to true,
+                "removedBy" to userId.trim(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
         )
     }
 
-    private suspend fun mutateOwnPublicPostComment(
+    suspend fun softDeletePublicPostCommentAsPostAuthor(
+        postId: String,
+        commentId: String,
+        parentCommentId: String,
+        userId: String = requireUserId()
+    ): Result<Unit> = mutatePublicPostComment(
+        postId = postId,
+        commentId = commentId,
+        parentCommentId = parentCommentId,
+        userId = userId,
+        operation = OperationType.UPDATE,
+        requirePostAuthor = true
+    ) { transaction, commentRef, comment ->
+        check(!comment.isDeleted) { "El comentario ya se ha retirado" }
+        transaction.update(
+            commentRef,
+            mapOf(
+                "text" to "",
+                "isDeleted" to true,
+                "removedBy" to userId.trim(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        )
+    }
+
+    private suspend fun mutatePublicPostComment(
         postId: String,
         commentId: String,
         parentCommentId: String,
         userId: String,
         operation: OperationType,
+        requirePostAuthor: Boolean = false,
         update: (com.google.firebase.firestore.Transaction, com.google.firebase.firestore.DocumentReference, PublicPostComment) -> Unit
     ): Result<Unit> {
         return try {
@@ -1207,14 +1238,21 @@ class SocialRepository(
                 val commentSnapshot = transaction.get(commentRef)
                 val commentIndexSnapshot = transaction.get(commentIndexRef)
                 val parentSnapshot = parentRef?.let(transaction::get)
-                postSnapshot.toValidPublicPost(cleanPostId)
+                val post = postSnapshot.toValidPublicPost(cleanPostId)
                 val comment = commentSnapshot.toValidPublicPostComment(cleanPostId, cleanParentId)
                 val commentIndex = commentIndexSnapshot.data?.let { fields ->
                     parsePublicPostCommentIndex(cleanCommentId, cleanPostId, cleanParentId, fields)
                 } ?: error("El índice del comentario no es válido")
                 check(commentIndex.matches(comment)) { "El índice del comentario no coincide con su contenido" }
-                check(comment.id == cleanCommentId && comment.authorId == cleanUid) {
-                    "Solo puedes modificar tus propios comentarios"
+                check(comment.id == cleanCommentId) { "El comentario no es válido" }
+                if (requirePostAuthor) {
+                    check(post.authorId == cleanUid && comment.authorId != cleanUid) {
+                        "Solo quien publicó puede retirar comentarios ajenos"
+                    }
+                } else {
+                    check(comment.authorId == cleanUid) {
+                        "Solo puedes modificar tus propios comentarios"
+                    }
                 }
                 if (parentRef != null) {
                     checkNotNull(parentSnapshot).toValidPublicPostComment(cleanPostId, "")

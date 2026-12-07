@@ -8,7 +8,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -194,5 +197,120 @@ class PublicPostCommentsUiTest {
         composeTestRule.onNodeWithText("Activa tu perfil público desde Inicio para publicar comentarios.")
             .performScrollTo()
             .assertIsDisplayed()
+    }
+
+    @Test
+    fun postAuthorCanConfirmRemovalOfForeignCommentButDoesNotEditIt() {
+        val removedByPostAuthor = AtomicReference<String?>(null)
+        val foreignComment = comment(authorId = "bob_456")
+        val isPostOwner = mutableStateOf(true)
+        val viewerAccountKey = mutableStateOf("alice_123")
+        val viewerUid = mutableStateOf("alice_123")
+        val actions = PublicPostCommentActions(
+            toggle = {},
+            retry = {},
+            loadMore = {},
+            openThread = {},
+            returnToRoot = {},
+            draftChanged = {},
+            publish = {},
+            beginEdit = {},
+            editDraftChanged = {},
+            cancelEdit = {},
+            saveEdit = {},
+            softDelete = {},
+            removeAsPostAuthor = { removedByPostAuthor.set(it) }
+        )
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    PublicPostCard(
+                        post = post,
+                        isOwnPost = isPostOwner.value,
+                        isDeleting = false,
+                        likeState = PublicPostLikeState(PublicPostLikeStatus.READY),
+                        accountKey = viewerAccountKey.value,
+                        onLoadLike = {},
+                        onToggleLike = {},
+                        onDelete = {},
+                        commentsState = PublicPostCommentsState(
+                            status = PublicPostCommentsStatus.READY,
+                            comments = listOf(foreignComment)
+                        ),
+                        currentUid = viewerUid.value,
+                        canComment = true,
+                        commentActions = actions
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithTag("moderate_public_post_comment_${foreignComment.id}")
+            .performScrollTo().assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithText("¿Retirar comentario de tu publicación?").assertIsDisplayed()
+        composeTestRule.runOnIdle { assertThat(removedByPostAuthor.get()).isNull() }
+        composeTestRule.onNodeWithText("Cancelar").performClick()
+        composeTestRule.runOnIdle { assertThat(removedByPostAuthor.get()).isNull() }
+
+        composeTestRule.onNodeWithTag("moderate_public_post_comment_${foreignComment.id}")
+            .performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("confirm_public_post_comment_delete").performClick()
+        composeTestRule.runOnIdle { assertThat(removedByPostAuthor.get()).isEqualTo(foreignComment.id) }
+        composeTestRule.onAllNodesWithText("Editar").assertCountEquals(0)
+        composeTestRule.runOnIdle {
+            isPostOwner.value = false
+            viewerAccountKey.value = "viewer_123"
+            viewerUid.value = "viewer_123"
+        }
+        composeTestRule.onAllNodesWithTag("moderate_public_post_comment_${foreignComment.id}")
+            .assertCountEquals(0)
+    }
+
+    @Test
+    fun removedCommentShowsPostAuthorAttributionWithoutRestoringItsText() {
+        val removed = comment(authorId = "bob_456").copy(
+            text = "",
+            isDeleted = true,
+            removedBy = post.authorId
+        )
+        val actions = PublicPostCommentActions(
+            toggle = {},
+            retry = {},
+            loadMore = {},
+            openThread = {},
+            returnToRoot = {},
+            draftChanged = {},
+            publish = {},
+            beginEdit = {},
+            editDraftChanged = {},
+            cancelEdit = {},
+            saveEdit = {},
+            softDelete = {}
+        )
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    PublicPostCard(
+                        post = post,
+                        isOwnPost = false,
+                        isDeleting = false,
+                        likeState = PublicPostLikeState(PublicPostLikeStatus.READY),
+                        accountKey = "viewer_123",
+                        onLoadLike = {},
+                        onToggleLike = {},
+                        onDelete = {},
+                        commentsState = PublicPostCommentsState(
+                            status = PublicPostCommentsStatus.READY,
+                            comments = listOf(removed)
+                        ),
+                        currentUid = "viewer_123",
+                        canComment = true,
+                        commentActions = actions
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithText("Comentario retirado por quien publicó").performScrollTo().assertIsDisplayed()
     }
 }

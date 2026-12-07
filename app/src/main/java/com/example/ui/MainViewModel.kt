@@ -4508,13 +4508,23 @@ class MainViewModel(
     }
 
     fun softDeletePublicPostComment(postId: String, commentId: String) {
+        removePublicPostComment(postId, commentId, asPostAuthor = false)
+    }
+
+    fun removePublicPostCommentAsPostAuthor(postId: String, commentId: String) {
+        removePublicPostComment(postId, commentId, asPostAuthor = true)
+    }
+
+    private fun removePublicPostComment(postId: String, commentId: String, asPostAuthor: Boolean) {
         val uid = currentUserId.value ?: return
         val state = publicPostCommentsStates.value[postId] ?: return
         val comment = findPublicPostComment(state, commentId) ?: return
+        val post = activePublicPost(postId) ?: return
         val parentCommentId = state.parentComment?.id.orEmpty()
         val repo = socialRepository ?: return
         val sessionGeneration = publicPostCommentsSessionGeneration
-        if (comment.authorId != uid || comment.isDeleted || state.isSavingEdit ||
+        val canRemove = if (asPostAuthor) post.authorId == uid && comment.authorId != uid else comment.authorId == uid
+        if (!canRemove || comment.isDeleted || state.isSavingEdit ||
             commentId in state.deletingCommentIds ||
             !isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)
         ) return
@@ -4522,22 +4532,33 @@ class MainViewModel(
             it.copy(deletingCommentIds = it.deletingCommentIds + commentId, message = null)
         }
         val mutationJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            val result = repo.softDeletePublicPostComment(
-                postId = postId,
-                commentId = commentId,
-                parentCommentId = comment.parentCommentId,
-                userId = uid
-            )
+            val result = if (asPostAuthor) {
+                repo.softDeletePublicPostCommentAsPostAuthor(
+                    postId = postId,
+                    commentId = commentId,
+                    parentCommentId = comment.parentCommentId,
+                    userId = uid
+                )
+            } else {
+                repo.softDeletePublicPostComment(
+                    postId = postId,
+                    commentId = commentId,
+                    parentCommentId = comment.parentCommentId,
+                    userId = uid
+                )
+            }
             if (!isCurrentPublicPostCommentsScope(uid, postId, parentCommentId, sessionGeneration)) return@launch
             result.onSuccess {
-                updateCachedPublicPostComment(commentId) { it.copy(text = "", isDeleted = true) }
+                updateCachedPublicPostComment(commentId) {
+                    it.copy(text = "", isDeleted = true, removedBy = uid)
+                }
                 updatePublicPostCommentsState(postId) { current ->
                     current.copy(
                         comments = current.comments.map {
-                            if (it.id == commentId) it.copy(text = "", isDeleted = true) else it
+                            if (it.id == commentId) it.copy(text = "", isDeleted = true, removedBy = uid) else it
                         },
                         parentComment = current.parentComment?.let {
-                            if (it.id == commentId) it.copy(text = "", isDeleted = true) else it
+                            if (it.id == commentId) it.copy(text = "", isDeleted = true, removedBy = uid) else it
                         },
                         deletingCommentIds = current.deletingCommentIds - commentId,
                         editingCommentId = current.editingCommentId.takeUnless { it == commentId },
