@@ -958,6 +958,16 @@ service cloud.firestore {
              dataAfter.updatedAt == parentAfter.updatedAt;
     }
 
+    function hasDirectMessagePeerInboxActivityAfter(ownerId, peerId, conversationId, parentAfter) {
+      let peerInboxPath = /databases/$(database)/documents/social_graph/$(peerId)/direct_message_inbox/$(conversationId);
+      return existsAfter(peerInboxPath) &&
+             getAfter(peerInboxPath).data.ownerId == peerId &&
+             getAfter(peerInboxPath).data.peerId == ownerId &&
+             getAfter(peerInboxPath).data.conversationId == conversationId &&
+             getAfter(peerInboxPath).data.updatedAt == parentAfter.updatedAt &&
+             (!exists(peerInboxPath) || get(peerInboxPath).data.updatedAt != parentAfter.updatedAt);
+    }
+
     function isDirectMessageInboxReadUpdate(dataBefore, dataAfter, ownerId, parentData) {
       let changed = dataAfter.diff(dataBefore).affectedKeys();
       return request.auth.uid == ownerId &&
@@ -977,8 +987,26 @@ service cloud.firestore {
              isDirectMessageInboxEntry(
                dataAfter, ownerId, dataBefore.peerId, conversationId, parentAfterData
              ) && request.auth.uid in parentData.participantIds &&
-             (isDirectMessageInboxActivityUpdate(dataBefore, dataAfter, parentAfterData) ||
+             ((isDirectMessageInboxActivityUpdate(dataBefore, dataAfter, parentAfterData) &&
+               (ownerId != request.auth.uid || hasDirectMessagePeerInboxActivityAfter(
+                 ownerId, dataAfter.peerId, conversationId, parentAfterData
+               ))) ||
               isDirectMessageInboxReadUpdate(dataBefore, dataAfter, ownerId, parentData));
+    }
+
+    function hasDirectMessageSenderInboxAfter(conversationId, parentAfter) {
+      let firstUserId = parentAfter.participantIds[0];
+      let secondUserId = parentAfter.participantIds[1];
+      let senderInboxPath = request.auth.uid == firstUserId
+        ? /databases/$(database)/documents/social_graph/$(firstUserId)/direct_message_inbox/$(conversationId)
+        : /databases/$(database)/documents/social_graph/$(secondUserId)/direct_message_inbox/$(conversationId);
+      let peerId = request.auth.uid == firstUserId ? secondUserId : firstUserId;
+      return existsAfter(senderInboxPath) &&
+             getAfter(senderInboxPath).data.ownerId == request.auth.uid &&
+             getAfter(senderInboxPath).data.peerId == peerId &&
+             getAfter(senderInboxPath).data.conversationId == conversationId &&
+             getAfter(senderInboxPath).data.updatedAt == parentAfter.updatedAt &&
+             (!exists(senderInboxPath) || get(senderInboxPath).data.updatedAt != parentAfter.updatedAt);
     }
 
     function isValidNewDirectMessageConversation(data, conversationId) {
@@ -1056,11 +1084,43 @@ service cloud.firestore {
 
     function isValidDirectMessage(data, messageId) {
       return data.keys().hasAll(['senderId', 'text', 'createdAt']) &&
-             data.keys().hasOnly(['senderId', 'text', 'createdAt']) &&
+             (data.keys().hasOnly(['senderId', 'text', 'createdAt']) ||
+              (data.keys().hasAll(['sharedPostId', 'sharedPostAuthorId']) &&
+               data.keys().hasOnly([
+                 'senderId', 'text', 'createdAt', 'sharedPostId', 'sharedPostAuthorId'
+               ]) && isValidPublicPostId(data.sharedPostId) &&
+               isValidId(data.sharedPostAuthorId) && data.text == 'Publicación compartida')) &&
              isValidDirectMessageId(messageId) && isValidId(data.senderId) &&
              data.text is string && data.text.size() >= 1 && data.text.size() <= 2000 &&
              data.text.matches('^[\\s\\S]*[^\\s][\\s\\S]*$') &&
              data.createdAt is timestamp;
+    }
+
+    function isValidDirectMessageShareTarget(data, conversationId) {
+      return !data.keys().hasAny(['sharedPostId', 'sharedPostAuthorId']) ||
+             (data.keys().hasAll(['sharedPostId', 'sharedPostAuthorId']) &&
+              isValidPublicPostId(data.sharedPostId) && isValidId(data.sharedPostAuthorId) &&
+              data.text == 'Publicación compartida' &&
+              isDirectMessageShareVisibleToBothParticipants(
+                data.sharedPostId, data.sharedPostAuthorId, conversationId
+              ));
+    }
+
+    function isDirectMessageShareVisibleToBothParticipants(postId, authorId, conversationId) {
+      let conversationPath = /databases/$(database)/documents/direct_conversations/$(conversationId);
+      let postPath = /databases/$(database)/documents/public_posts/$(postId);
+      let conversation = get(conversationPath).data;
+      let post = get(postPath).data;
+      // Messages store only a reference, never post content. This budget-conscious check
+      // confirms the referenced author and public audience plus live block visibility.
+      // Opening content still requires the full public_posts read validator below.
+      return exists(conversationPath) && exists(postPath) &&
+             post.authorId == authorId && post.visibility == 'PUBLIC' &&
+             conversation.participantIds is list && conversation.participantIds.size() == 2 &&
+             (conversation.participantIds[0] == authorId ||
+              !isPublicBlockBetween(conversation.participantIds[0], authorId)) &&
+             (conversation.participantIds[1] == authorId ||
+              !isPublicBlockBetween(conversation.participantIds[1], authorId));
     }
 
     function isLinkedDirectMessageSend(conversationId) {
@@ -1112,6 +1172,12 @@ service cloud.firestore {
 
     // Reads validate stored shape; create/edit rules below bind write timestamps to request.time.
     function isValidPublicPost(data, postId) {
+      let hasImage = 'imagePath' in data;
+      let hasVideo = 'videoPath' in data;
+      let hasVideoDuration = 'videoDurationMillis' in data;
+      let validText = data.text is string && data.text.matches('(?s).*\\S.*') && data.text.size() >= 1;
+      let validImage = hasImage && isValidPublicPostImagePath(data, postId);
+      let validVideo = hasVideo && isValidPublicPostVideo(data, postId);
       return data.keys().hasAll([
                'schemaVersion', 'authorId', 'authorName', 'authorAvatarUrl', 'text', 'visibility',
                'createdAt', 'updatedAt'
@@ -1125,13 +1191,11 @@ service cloud.firestore {
              data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
              isSafePublicAvatarUrl(data.authorAvatarUrl) &&
              data.text is string && data.text.size() <= 2000 &&
-             ((data.text.matches('(?s).*\\S.*') && data.text.size() >= 1) ||
-              isValidPublicPostImagePath(data, postId) ||
-              isValidPublicPostVideo(data, postId)) &&
-             (!('imagePath' in data) || isValidPublicPostImagePath(data, postId)) &&
-             (!('imagePath' in data) || !('videoPath' in data)) &&
-             (('videoPath' in data && isValidPublicPostVideo(data, postId)) ||
-              (!('videoPath' in data) && !('videoDurationMillis' in data))) &&
+             (validText || validImage || validVideo) &&
+             (!hasImage || validImage) &&
+             (!hasImage || !hasVideo) &&
+             (!hasVideo || validVideo) &&
+             (hasVideo || !hasVideoDuration) &&
              data.visibility == 'PUBLIC' &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;
@@ -1586,7 +1650,8 @@ service cloud.firestore {
                        hasNoDirectMessageBlockBeforeOrAfter(incoming());
       allow update: if isSignedIn() &&
                        canReadDirectMessageConversation(existing(), conversationId) &&
-                       isValidDirectMessageConversation(incoming(), conversationId) &&
+                       // The existing canonical shape is fully validated above; only message
+                       // fields may change, and the linked child validates the new message body.
                        incoming().participantIds == existing().participantIds &&
                        incoming().participantNames == existing().participantNames &&
                        incoming().schemaVersion == existing().schemaVersion &&
@@ -1596,6 +1661,7 @@ service cloud.firestore {
                        request.auth.uid in existing().participantIds &&
                        incoming().lastMessageSenderId == request.auth.uid &&
                        hasNoDirectMessageBlockBeforeOrAfter(existing()) &&
+                       hasDirectMessageSenderInboxAfter(conversationId, incoming()) &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'lastMessageId', 'lastMessageText', 'lastMessageSenderId', 'updatedAt'
                        ]) &&
@@ -1612,6 +1678,7 @@ service cloud.firestore {
         allow list: if isSignedIn() && request.query.limit <= 50 && request.query.limit > 0 &&
                        canReadDirectMessageHistoryById(conversationId);
         allow create: if isSignedIn() && isValidDirectMessage(incoming(), messageId) &&
+                         isValidDirectMessageShareTarget(incoming(), conversationId) &&
                          incoming().senderId == request.auth.uid &&
                          incoming().createdAt == request.time &&
                          exists(/databases/$(database)/documents/direct_conversations/$(conversationId)) &&
@@ -1650,7 +1717,13 @@ service cloud.firestore {
                        isDirectMessageInboxEntry(
                          incoming(), ownerId, incoming().peerId, conversationId,
                          getAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)).data
-                       );
+                       ) &&
+                       (ownerId != request.auth.uid ||
+                        getAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)).data.lastMessageId == '' ||
+                        hasDirectMessagePeerInboxActivityAfter(
+                          ownerId, incoming().peerId, conversationId,
+                          getAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)).data
+                        ));
       allow update: if canUpdateDirectMessageInbox(existing(), incoming(), ownerId, conversationId);
       allow delete: if false;
     }

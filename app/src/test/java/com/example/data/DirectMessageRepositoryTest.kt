@@ -131,6 +131,52 @@ class DirectMessageRepositoryTest : FirestoreEmulatorTestBase() {
             .get(Source.SERVER).await().exists()).isFalse()
     }
 
+    @Test
+    fun mutuallyFollowingUsersCanShareAVisiblePublicPostInAnExistingThread() = runBlocking {
+        val aliceEmail = testEmail("share-alice")
+        val aliceUid = signInTestUser(aliceEmail)
+        val aliceSocial = SocialRepository(firestore)
+        enableProfile(aliceSocial, aliceUid, "sharealice")
+
+        val bobEmail = testEmail("share-bob")
+        val bobUid = signInTestUser(bobEmail)
+        val bobSocial = SocialRepository(firestore)
+        enableProfile(bobSocial, bobUid, "sharebob")
+        bobSocial.setFollowing(aliceUid, shouldFollow = true, userId = bobUid).getOrThrow()
+
+        signInTestUser(aliceEmail)
+        aliceSocial.setFollowing(bobUid, shouldFollow = true, userId = aliceUid).getOrThrow()
+        val aliceMessages = DirectMessageRepository(firestore, auth)
+        val conversation = aliceMessages.openConversation(bobUid, aliceUid).getOrThrow()
+
+        signInTestUser(bobEmail)
+        val postId = bobSocial.createPublicPost("Publicación para compartir", bobUid).getOrThrow()
+
+        signInTestUser(aliceEmail)
+        aliceMessages.sharePublicPost(conversation.id, postId, aliceUid).getOrThrow()
+        val shared = withTimeout(TEST_TIMEOUT_MS) {
+            aliceMessages.observeMessages(conversation.id, aliceUid).first { messages ->
+                messages.any { it.sharedPostId == postId }
+            }.single { it.sharedPostId == postId }
+        }
+
+        assertThat(shared.senderId).isEqualTo(aliceUid)
+        assertThat(shared.sharedPostAuthorId).isEqualTo(bobUid)
+        assertThat(shared.text).isEqualTo(DirectMessage.PUBLIC_POST_SHARE_TEXT)
+        val parent = firestore.collection("direct_conversations").document(conversation.id)
+            .get(Source.SERVER).await()
+        assertThat(parent.getString("lastMessageId")).isEqualTo(shared.id)
+        assertThat(parent.getString("lastMessageText")).isEqualTo(DirectMessage.PUBLIC_POST_SHARE_TEXT)
+
+        val aliceInbox = firestore.collection("social_graph").document(aliceUid)
+            .collection("direct_message_inbox").document(conversation.id).get(Source.SERVER).await()
+        assertThat(aliceInbox.getTimestamp("updatedAt")).isEqualTo(parent.getTimestamp("updatedAt"))
+        signInTestUser(bobEmail)
+        val bobInbox = firestore.collection("social_graph").document(bobUid)
+            .collection("direct_message_inbox").document(conversation.id).get(Source.SERVER).await()
+        assertThat(bobInbox.getTimestamp("updatedAt")).isEqualTo(parent.getTimestamp("updatedAt"))
+    }
+
     private suspend fun enableProfile(repository: SocialRepository, uid: String, prefix: String): String {
         val username = "${prefix}_${UUID.randomUUID().toString().replace("-", "").take(16)}"
         repository.saveUserProfile(UserProfile(username = username), uid).getOrThrow()

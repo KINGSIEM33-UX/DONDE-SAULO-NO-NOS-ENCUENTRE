@@ -53,7 +53,8 @@ import java.util.Date
 fun DirectMessagesScreen(
     viewModel: DirectMessagesViewModel,
     blockStatus: PublicAccountBlocksStatus,
-    blockedUserIds: Set<String>
+    blockedUserIds: Set<String>,
+    onOpenSharedPost: (SharedPublicPostNavigation) -> Unit = {}
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val blocksReady = blockStatus == PublicAccountBlocksStatus.READY
@@ -97,7 +98,8 @@ fun DirectMessagesScreen(
                 onDraftChanged = viewModel::updateDraft,
                 onSend = viewModel::sendMessage,
                 onRetry = viewModel::retryMessages,
-                onDismissMessage = viewModel::dismissMessage
+                onDismissMessage = viewModel::dismissMessage,
+                onOpenSharedPost = onOpenSharedPost
             )
         } else {
             DirectMessageInbox(
@@ -255,7 +257,8 @@ private fun ColumnScope.DirectMessageThread(
     onDraftChanged: (String) -> Unit,
     onSend: () -> Unit,
     onRetry: () -> Unit,
-    onDismissMessage: () -> Unit
+    onDismissMessage: () -> Unit,
+    onOpenSharedPost: (SharedPublicPostNavigation) -> Unit
 ) {
     val userId = state.sessionUserId.orEmpty()
     val messageListState = rememberLazyListState()
@@ -286,7 +289,7 @@ private fun ColumnScope.DirectMessageThread(
                 state = messageListState
             ) {
                 items(state.messages, key = { it.id }) { message ->
-                    DirectMessageBubble(message, userId)
+                    DirectMessageBubble(message, userId, onOpenSharedPost)
                 }
             }
             Row(
@@ -316,7 +319,11 @@ private fun ColumnScope.DirectMessageThread(
 }
 
 @Composable
-private fun DirectMessageBubble(message: DirectMessage, userId: String) {
+private fun DirectMessageBubble(
+    message: DirectMessage,
+    userId: String,
+    onOpenSharedPost: (SharedPublicPostNavigation) -> Unit
+) {
     val own = message.senderId == userId
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -330,7 +337,21 @@ private fun DirectMessageBubble(message: DirectMessage, userId: String) {
             )
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(message.text, style = MaterialTheme.typography.bodyMedium)
+                if (message.sharedPostId != null && message.sharedPostAuthorId != null) {
+                    Text("Publicación compartida", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    TextButton(
+                        onClick = {
+                            onOpenSharedPost(
+                                SharedPublicPostNavigation(message.sharedPostId, message.sharedPostAuthorId)
+                            )
+                        },
+                        modifier = Modifier.testTag("open_shared_post_${message.id}")
+                    ) {
+                        Text("Abrir publicación")
+                    }
+                } else {
+                    Text(message.text, style = MaterialTheme.typography.bodyMedium)
+                }
                 message.createdAt?.let { timestamp ->
                     Text(
                         DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(timestamp.toDate().time)),

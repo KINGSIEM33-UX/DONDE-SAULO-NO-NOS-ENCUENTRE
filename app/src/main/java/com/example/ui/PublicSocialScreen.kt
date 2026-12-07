@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MailOutline
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -84,6 +85,7 @@ import com.example.data.PublicAccountBlock
 import com.example.data.PublicAccountBlocksState
 import com.example.data.PublicAccountBlocksStatus
 import com.example.data.PublicPost
+import com.example.data.DirectMessageInboxConversation
 import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentsPaging
 import com.example.data.PublicPostCommentsState
@@ -98,6 +100,8 @@ import com.example.data.PublicSocialActivityStatus
 import java.text.DateFormat
 
 private enum class PublicSocialMode { FOLLOWING, DISCOVER, SAVED, ACTIVITY }
+
+data class SharedPublicPostNavigation(val postId: String, val authorId: String)
 
 private fun publicPostCommentActions(viewModel: MainViewModel, postId: String): PublicPostCommentActions =
     PublicPostCommentActions(
@@ -152,7 +156,9 @@ internal fun LoadMorePublicFollowingPostsButton(hasMore: Boolean, onLoadMore: ()
 fun PublicSocialScreen(
     viewModel: MainViewModel,
     directMessagesViewModel: DirectMessagesViewModel? = null,
-    onOpenMessages: () -> Unit = {}
+    onOpenMessages: () -> Unit = {},
+    requestedSharedPostNavigation: SharedPublicPostNavigation? = null,
+    onRequestedSharedPostConsumed: () -> Unit = {}
 ) {
     val uid by viewModel.currentUserId.collectAsStateWithLifecycle()
     val ownProfile by viewModel.publicProfile.collectAsStateWithLifecycle()
@@ -170,6 +176,7 @@ fun PublicSocialScreen(
     val profileDetail by viewModel.publicProfileDetailState.collectAsStateWithLifecycle()
     val activity by viewModel.publicSocialActivityState.collectAsStateWithLifecycle()
     val profileMessage by viewModel.publicProfileActionMessage.collectAsStateWithLifecycle()
+    val directMessagesState = directMessagesViewModel?.state?.collectAsStateWithLifecycle()?.value
     val activeUid = uid
     val context = LocalContext.current
     val followingIds = remember(following) { following.map { it.followedId }.toSet() }
@@ -180,7 +187,16 @@ fun PublicSocialScreen(
     var selectedVideoUri by remember(uid) { mutableStateOf<Uri?>(null) }
     var selectedProfileUserId by remember(uid) { mutableStateOf<String?>(null) }
     var selectedProfilePostId by remember(uid) { mutableStateOf<String?>(null) }
+    var selectedSharePost by remember(uid) { mutableStateOf<PublicPost?>(null) }
+    var selectedShareConversationId by remember(uid) { mutableStateOf<String?>(null) }
     var followingManagerOpen by remember(uid) { mutableStateOf(false) }
+    val canSharePublicPosts = directMessagesViewModel != null && uid != null &&
+        accountBlocks.status == PublicAccountBlocksStatus.READY
+    val requestPostShare: (PublicPost) -> Unit = { post ->
+        selectedSharePost = post
+        selectedShareConversationId = null
+        directMessagesViewModel?.resetShareStatus()
+    }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             selectedImageUri = uri
@@ -214,6 +230,22 @@ fun PublicSocialScreen(
             selectedProfileUserId?.let { viewModel.openPublicProfileDetail(it, selectedProfilePostId) }
         } else {
             viewModel.closePublicProfileDetail()
+        }
+    }
+    LaunchedEffect(requestedSharedPostNavigation) {
+        requestedSharedPostNavigation?.let { requested ->
+            selectedProfilePostId = requested.postId
+            selectedProfileUserId = requested.authorId
+            onRequestedSharedPostConsumed()
+        }
+    }
+    LaunchedEffect(accountBlocks.status, accountBlocks.blockedUserIds, directMessagesViewModel) {
+        if (accountBlocks.status == PublicAccountBlocksStatus.READY) {
+            directMessagesViewModel?.updateBlockedPeerIds(accountBlocks.blockedUserIds)
+        } else {
+            selectedSharePost = null
+            selectedShareConversationId = null
+            directMessagesViewModel?.clearForUnavailableBlockState()
         }
     }
     DisposableEffect(viewModel) {
@@ -424,6 +456,7 @@ fun PublicSocialScreen(
                                 viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
                             },
                             commentActions = publicPostCommentActions(viewModel, post.id),
+                            onShare = if (canSharePublicPosts) ({ requestPostShare(post) }) else null,
                             onOpenProfile = {
                                 selectedProfilePostId = null
                                 selectedProfileUserId = it
@@ -479,6 +512,7 @@ fun PublicSocialScreen(
                 canComment = activeUid?.let { ownProfile?.belongsTo(it) } == true,
                 commentActionsForPost = { postId -> publicPostCommentActions(viewModel, postId) },
                 onEdit = { viewModel.beginEditPublicPost(it) },
+                onSharePost = if (canSharePublicPosts) requestPostShare else null,
                 onOpenProfile = {
                     selectedProfilePostId = null
                     selectedProfileUserId = it
@@ -705,6 +739,7 @@ fun PublicSocialScreen(
                                     viewModel.openPublicContentReport(PublicContentReportTarget.post(post.id))
                                 },
                                 commentActions = publicPostCommentActions(viewModel, post.id),
+                                onShare = if (canSharePublicPosts) ({ requestPostShare(post) }) else null,
                                 onOpenProfile = {
                                     selectedProfilePostId = null
                                     selectedProfileUserId = it
@@ -736,6 +771,28 @@ fun PublicSocialScreen(
         onDraftChanged = viewModel::updatePublicPostEditDraft,
         onDismiss = viewModel::cancelPublicPostEdit,
         onSave = viewModel::savePublicPostEdit
+    )
+    PublicPostShareDialog(
+        post = selectedSharePost,
+        state = directMessagesState,
+        blockStatus = accountBlocks.status,
+        blockedUserIds = accountBlocks.blockedUserIds,
+        currentUserId = activeUid,
+        selectedConversationId = selectedShareConversationId,
+        onSelectConversation = { conversationId ->
+            if (selectedShareConversationId != conversationId) directMessagesViewModel?.resetShareStatus()
+            selectedShareConversationId = conversationId
+        },
+        onShareConversation = { conversationId ->
+            selectedShareConversationId = conversationId
+            selectedSharePost?.let { post -> directMessagesViewModel?.sharePublicPost(conversationId, post.id) }
+        },
+        onRetryInbox = { directMessagesViewModel?.retryInbox() },
+        onDismiss = {
+            selectedSharePost = null
+            selectedShareConversationId = null
+            directMessagesViewModel?.resetShareStatus()
+        }
     )
 }
 
@@ -1376,6 +1433,7 @@ internal fun PublicPostCard(
     canComment: Boolean = false,
     commentActions: PublicPostCommentActions? = null,
     onOpenProfile: ((String) -> Unit)? = null,
+    onShare: (() -> Unit)? = null,
     imageUrlLoader: suspend (String) -> String = { imagePath ->
         FirebaseStorage.getInstance().reference.child(imagePath).downloadUrl.await().toString()
     },
@@ -1452,6 +1510,17 @@ internal fun PublicPostCard(
                 onToggle = onToggleSave,
                 postId = post.id
             )
+            if (onShare != null) {
+                OutlinedButton(
+                    onClick = onShare,
+                    enabled = !isDeleting,
+                    modifier = Modifier.fillMaxWidth().testTag("share_public_post_${post.id}")
+                ) {
+                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.size(8.dp))
+                    Text("Compartir")
+                }
+            }
             if (commentActions != null) {
                 TextButton(
                     onClick = { commentActions.toggle() },
@@ -2007,6 +2076,163 @@ internal fun PublicPostEditDialog(
 }
 
 @Composable
+internal fun PublicPostShareDialog(
+    post: PublicPost?,
+    state: DirectMessagesUiState?,
+    blockStatus: PublicAccountBlocksStatus,
+    blockedUserIds: Set<String>,
+    currentUserId: String?,
+    selectedConversationId: String?,
+    onSelectConversation: (String) -> Unit,
+    onShareConversation: (String) -> Unit,
+    onRetryInbox: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (post == null) return
+
+    val shareStatus = state?.shareStatus ?: DirectMessageShareStatus.IDLE
+    val isSending = shareStatus == DirectMessageShareStatus.SENDING
+    val isSent = shareStatus == DirectMessageShareStatus.SENT
+    val currentSessionMatches = currentUserId != null && state?.sessionUserId == currentUserId
+    val availableConversations = if (currentSessionMatches) {
+        state?.conversations.orEmpty().filter { item ->
+            item.conversation.peerIdFor(currentUserId.orEmpty())?.let { it !in blockedUserIds } == true
+        }
+    } else {
+        emptyList()
+    }
+
+    AlertDialog(
+        modifier = Modifier.testTag("public_post_share_dialog"),
+        onDismissRequest = { if (!isSending) onDismiss() },
+        title = { Text("Compartir publicación") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("De @${post.authorName}", style = MaterialTheme.typography.bodyMedium)
+                when {
+                    isSent -> Text("Publicación compartida. Podrás abrirla desde la conversación.")
+                    isSending -> {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Enviando publicación…")
+                        }
+                    }
+                    state?.shareStatus == DirectMessageShareStatus.FAILED -> {
+                        Text(
+                            state.shareError ?: "No se pudo compartir la publicación. Inténtalo de nuevo.",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
+                if (!isSent) {
+                    when {
+                        blockStatus != PublicAccountBlocksStatus.READY -> Text(
+                            if (blockStatus == PublicAccountBlocksStatus.ERROR) {
+                                "No se pudo comprobar la lista de bloqueos. Por seguridad, no se enviará nada."
+                            } else {
+                                "Comprobando bloqueos antes de compartir…"
+                            },
+                            color = if (blockStatus == PublicAccountBlocksStatus.ERROR) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        currentUserId == null -> Text("Inicia sesión para compartir una publicación.")
+                        state == null -> Text("Mensajes no disponibles en esta pantalla.")
+                        !currentSessionMatches -> Text("Cargando tus conversaciones privadas…")
+                        state?.inboxStatus == DirectMessagesInboxStatus.LOADING -> {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Text("Cargando conversaciones…")
+                            }
+                        }
+                        state?.inboxStatus == DirectMessagesInboxStatus.ERROR -> {
+                            Text(state.inboxError ?: "No se pudieron cargar tus conversaciones.", color = MaterialTheme.colorScheme.error)
+                            TextButton(onClick = onRetryInbox, enabled = !isSending) { Text("Volver a intentar") }
+                        }
+                        state?.inboxStatus == DirectMessagesInboxStatus.SIGNED_OUT ->
+                            Text("Inicia sesión para ver tus conversaciones privadas.")
+                        state?.inboxStatus == DirectMessagesInboxStatus.READY && availableConversations.isEmpty() ->
+                            Text("No tienes conversaciones disponibles para compartir esta publicación.")
+                        state?.inboxStatus == DirectMessagesInboxStatus.READY -> {
+                            Text("Elige una conversación:", style = MaterialTheme.typography.titleSmall)
+                            availableConversations.forEach { item ->
+                                val conversation = item.conversation
+                                val isSelected = conversation.id == selectedConversationId
+                                Surface(
+                                    onClick = { onSelectConversation(conversation.id) },
+                                    enabled = !isSending,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .semantics { selected = isSelected }
+                                        .testTag("public_post_share_conversation_${conversation.id}"),
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        RadioButton(
+                                            selected = isSelected,
+                                            onClick = { onSelectConversation(conversation.id) },
+                                            enabled = !isSending
+                                        )
+                                        Text(
+                                            "@${conversation.peerNameFor(currentUserId.orEmpty()) ?: "cuenta"}",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (isSent) {
+                TextButton(onClick = onDismiss, modifier = Modifier.testTag("finish_public_post_share")) {
+                    Text("Listo")
+                }
+            } else {
+                Button(
+                    onClick = { selectedConversationId?.let(onShareConversation) },
+                    enabled = !isSending && blockStatus == PublicAccountBlocksStatus.READY &&
+                        currentSessionMatches && selectedConversationId != null &&
+                        availableConversations.any { it.id == selectedConversationId },
+                    modifier = Modifier.testTag("send_shared_public_post")
+                ) {
+                    if (isSending) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.size(8.dp))
+                    }
+                    Text(
+                        when {
+                            isSending -> "Enviando…"
+                            state?.shareStatus == DirectMessageShareStatus.FAILED -> "Reintentar"
+                            else -> "Compartir"
+                        }
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            if (!isSent) {
+                TextButton(onClick = onDismiss, enabled = !isSending, modifier = Modifier.testTag("cancel_public_post_share")) {
+                    Text("Cancelar")
+                }
+            }
+        }
+    )
+}
+
+@Composable
 internal fun ColumnScope.SavedPostsList(
     state: com.example.data.SavedPostsState,
     postLikeStates: Map<String, PublicPostLikeState>,
@@ -2027,6 +2253,7 @@ internal fun ColumnScope.SavedPostsList(
     canComment: Boolean = false,
     commentActionsForPost: (String) -> PublicPostCommentActions? = { null },
     onEdit: (PublicPost) -> Unit = {},
+    onSharePost: ((PublicPost) -> Unit)? = null,
     onOpenProfile: (String) -> Unit = {}
 ) {
     when (state.status) {
@@ -2067,6 +2294,7 @@ internal fun ColumnScope.SavedPostsList(
                         commentsState = postCommentStates[post.id],
                         canComment = canComment,
                         commentActions = commentActionsForPost(post.id),
+                        onShare = onSharePost?.let { share -> { share(post) } },
                         onOpenProfile = onOpenProfile
                     )
                 }

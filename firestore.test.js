@@ -4655,6 +4655,127 @@ test("Direct-message Rules link immutable child creation to bounded parent updat
   await assertSucceeds(bobBlock.delete());
 });
 
+test("Direct-message public post shares require recipient visibility and both inbox updates", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  await seedMutualDirectMessagePair(aliceDb, bobDb);
+  await seedPublicCommentUser(carolDb, CAROL_UID, "Carol");
+
+  const conversationId = directConversationIdFor(ALICE_UID, BOB_UID);
+  const aliceConversation = aliceDb.collection("direct_conversations").doc(conversationId);
+  await assertSucceeds(createDirectConversationWithInbox(
+    aliceDb, aliceConversation, validDirectConversationPayload()
+  ));
+  await assertSucceeds(bobDb.collection("public_posts").doc(PUBLIC_POST_ID)
+    .set(validPublicPostPayload(BOB_UID, "Bob")));
+
+  const shareId = "v".repeat(20);
+  const sharedMessage = validDirectMessagePayload(ALICE_UID, "Publicación compartida", {
+    sharedPostId: PUBLIC_POST_ID,
+    sharedPostAuthorId: BOB_UID,
+  });
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, shareId, {
+    ...sharedMessage,
+    sharedPostAuthorId: CAROL_UID,
+  }));
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, shareId,
+    validDirectMessagePayload(ALICE_UID, "Publicación compartida", {
+      sharedPostId: MALFORMED_PUBLIC_POST_ID,
+      sharedPostAuthorId: BOB_UID,
+    })));
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, shareId,
+    validDirectMessagePayload(ALICE_UID, "Publicación compartida", {
+      sharedPostId: "public_post_" + "f".repeat(32),
+      sharedPostAuthorId: BOB_UID,
+    })));
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, shareId,
+    validDirectMessagePayload(ALICE_UID, "Publicación compartida", {
+      sharedPostId: PUBLIC_POST_ID,
+    })));
+
+  const privatePostId = "public_post_" + "c".repeat(32);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("public_posts").doc(privatePostId).set(
+      validPublicPostPayload(BOB_UID, "Bob", { visibility: "PRIVATE" })
+    );
+  });
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, shareId,
+    validDirectMessagePayload(ALICE_UID, "Publicación compartida", {
+      sharedPostId: privatePostId,
+      sharedPostAuthorId: BOB_UID,
+    })));
+
+  await assertSucceeds(batchDirectMessage(aliceDb, aliceConversation, shareId, sharedMessage));
+  const storedShare = await assertSucceeds(aliceConversation.collection("messages").doc(shareId).get());
+  assert.equal(storedShare.data().sharedPostId, PUBLIC_POST_ID);
+  assert.equal(storedShare.data().sharedPostAuthorId, BOB_UID);
+  const parentAfterShare = await assertSucceeds(aliceConversation.get());
+  assert.equal(parentAfterShare.data().lastMessageText, "Publicación compartida");
+
+  // Advancing a message and its parent without both refreshed inbox rows is rejected.
+  const missingInboxBatch = aliceDb.batch();
+  const missingInboxMessageId = "w".repeat(20);
+  missingInboxBatch.set(
+    aliceConversation.collection("messages").doc(missingInboxMessageId),
+    validDirectMessagePayload(ALICE_UID, "Falta actualizar un inbox")
+  );
+  missingInboxBatch.update(aliceConversation, {
+    lastMessageId: missingInboxMessageId,
+    lastMessageText: "Falta actualizar un inbox",
+    lastMessageSenderId: ALICE_UID,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  });
+  missingInboxBatch.update(
+    aliceDb.collection("social_graph").doc(ALICE_UID)
+      .collection("direct_message_inbox").doc(conversationId),
+    { updatedAt: firebase.firestore.FieldValue.serverTimestamp() }
+  );
+  await assertFails(missingInboxBatch.commit());
+
+  // Alice can read Carol's post, but Bob cannot; a DM share must not deliver an unusable reference.
+  const carolPostId = "public_post_" + "e".repeat(32);
+  await assertSucceeds(carolDb.collection("public_posts").doc(carolPostId)
+    .set(validPublicPostPayload(CAROL_UID, "Carol")));
+  await assertSucceeds(carolDb.collection("social_graph").doc(CAROL_UID)
+    .collection("blocked").doc(BOB_UID).set(validPublicAccountBlockPayload(CAROL_UID, BOB_UID, "Bob")));
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, "x".repeat(20),
+    validDirectMessagePayload(ALICE_UID, "Publicación compartida", {
+      sharedPostId: carolPostId,
+      sharedPostAuthorId: CAROL_UID,
+    })));
+
+  // A malformed document may be referenced, but its content remains unreadable to the recipient.
+  const malformedPostId = "public_post_" + "d".repeat(32);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("public_posts").doc(malformedPostId).set(
+      validPublicPostPayload(BOB_UID, "Bob", { extraPrivateField: "secret" })
+    );
+  });
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("direct_conversations").doc(conversationId)
+      .collection("messages").doc(shareId).update({ sharedPostId: malformedPostId });
+  });
+  const malformedShare = await assertSucceeds(
+    bobDb.collection("direct_conversations").doc(conversationId)
+      .collection("messages").doc(shareId).get()
+  );
+  assert.equal(malformedShare.data().sharedPostId, malformedPostId);
+  assert.deepEqual(Object.keys(malformedShare.data()).sort(), [
+    "createdAt", "senderId", "sharedPostAuthorId", "sharedPostId", "text",
+  ]);
+  await assertFails(bobDb.collection("public_posts").doc(malformedPostId).get());
+
+  // A block in the sender→author direction is equivalent to a recipient-side block.
+  await assertSucceeds(aliceDb.collection("social_graph").doc(ALICE_UID)
+    .collection("blocked").doc(BOB_UID).set(validPublicAccountBlockPayload(ALICE_UID, BOB_UID, "Bob")));
+  await assertFails(batchDirectMessage(aliceDb, aliceConversation, "z".repeat(20),
+    validDirectMessagePayload(ALICE_UID, "Publicación compartida", {
+      sharedPostId: PUBLIC_POST_ID,
+      sharedPostAuthorId: BOB_UID,
+    })));
+});
+
 test("Direct-message read markers are private, owner-only, and limited to the latest incoming message", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();

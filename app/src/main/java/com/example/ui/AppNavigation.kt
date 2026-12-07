@@ -406,6 +406,7 @@ fun World1MainContainer(
     directMessagesViewModel: DirectMessagesViewModel? = null
 ) {
     val blockState by viewModel.publicAccountBlocksState.collectAsStateWithLifecycle()
+    var requestedSharedPostNavigation by remember { mutableStateOf<SharedPublicPostNavigation?>(null) }
     if (currentTab != "profile") {
         BackHandler {
             onTabSelected("profile")
@@ -455,13 +456,19 @@ fun World1MainContainer(
                         "feed" -> PublicSocialScreen(
                             viewModel = viewModel,
                             directMessagesViewModel = directMessagesViewModel,
-                            onOpenMessages = { onTabSelected("messages") }
+                            onOpenMessages = { onTabSelected("messages") },
+                            requestedSharedPostNavigation = requestedSharedPostNavigation,
+                            onRequestedSharedPostConsumed = { requestedSharedPostNavigation = null }
                         )
                         "messages" -> if (directMessagesViewModel != null) {
                             DirectMessagesScreen(
                                 viewModel = directMessagesViewModel,
                                 blockStatus = blockState.status,
-                                blockedUserIds = blockState.blockedUserIds
+                                blockedUserIds = blockState.blockedUserIds,
+                                onOpenSharedPost = { requested ->
+                                    requestedSharedPostNavigation = requested
+                                    onTabSelected("feed")
+                                }
                             )
                         } else {
                             DirectMessagesUnavailable()

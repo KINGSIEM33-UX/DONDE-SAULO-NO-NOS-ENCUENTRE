@@ -163,15 +163,26 @@ data class DirectMessage(
     val id: String,
     val senderId: String,
     val text: String,
-    val createdAt: Timestamp?
+    val createdAt: Timestamp?,
+    val sharedPostId: String? = null,
+    val sharedPostAuthorId: String? = null
 ) {
     fun belongsTo(conversation: DirectConversation): Boolean =
         isValidDirectMessageId(id) && senderId in conversation.participantIds &&
             text.isNotBlank() && text == text.trim() &&
-            directMessageCharacterCount(text) <= DIRECT_MESSAGE_MAX_TEXT_LENGTH && createdAt != null
+            directMessageCharacterCount(text) <= DIRECT_MESSAGE_MAX_TEXT_LENGTH && createdAt != null &&
+            when {
+                sharedPostId == null && sharedPostAuthorId == null -> true
+                sharedPostId != null && sharedPostAuthorId != null ->
+                    isValidPublicPostId(sharedPostId) && isValidDirectMessageUserId(sharedPostAuthorId) &&
+                        text == PUBLIC_POST_SHARE_TEXT
+                else -> false
+            }
 
     companion object {
+        const val PUBLIC_POST_SHARE_TEXT = "Publicación compartida"
         private val STORED_FIELDS = setOf("senderId", "text", "createdAt")
+        private val STORED_SHARE_FIELDS = STORED_FIELDS + setOf("sharedPostId", "sharedPostAuthorId")
 
         fun normalizeText(text: String): String {
             val normalized = text.trim()
@@ -190,19 +201,32 @@ data class DirectMessage(
         }
 
         fun fromStoredFields(documentId: String, fields: Map<String, Any?>): DirectMessage {
-            require(isValidDirectMessageId(documentId) && fields.keys == STORED_FIELDS) {
+            require(isValidDirectMessageId(documentId) &&
+                (fields.keys == STORED_FIELDS || fields.keys == STORED_SHARE_FIELDS)
+            ) {
                 "El mensaje contiene campos no válidos"
             }
             val message = DirectMessage(
                 id = documentId,
                 senderId = fields["senderId"] as? String ?: error("El remitente no es válido"),
                 text = fields["text"] as? String ?: error("El texto del mensaje no es válido"),
-                createdAt = fields["createdAt"] as? Timestamp
+                createdAt = fields["createdAt"] as? Timestamp,
+                sharedPostId = if (fields.keys == STORED_SHARE_FIELDS) {
+                    fields["sharedPostId"] as? String ?: error("La publicación compartida no es válida")
+                } else null,
+                sharedPostAuthorId = if (fields.keys == STORED_SHARE_FIELDS) {
+                    fields["sharedPostAuthorId"] as? String ?: error("El autor compartido no es válido")
+                } else null
             )
             require(isValidDirectMessageUserId(message.senderId) && message.text.isNotBlank() &&
                 message.text == message.text.trim() &&
                 directMessageCharacterCount(message.text) <= DIRECT_MESSAGE_MAX_TEXT_LENGTH &&
-                message.createdAt != null) {
+                message.createdAt != null &&
+                (if (message.sharedPostId == null && message.sharedPostAuthorId == null) true else
+                    message.sharedPostId != null && message.sharedPostAuthorId != null &&
+                        isValidPublicPostId(message.sharedPostId) &&
+                        isValidDirectMessageUserId(message.sharedPostAuthorId) &&
+                        message.text == PUBLIC_POST_SHARE_TEXT)) {
                 "El mensaje guardado no es válido"
             }
             return message
@@ -215,6 +239,22 @@ data class DirectMessage(
                 "senderId" to cleanSenderId,
                 "text" to normalizeText(text),
                 "createdAt" to FieldValue.serverTimestamp()
+            )
+        }
+
+        fun toPublicPostShareCreateMap(senderId: String, postId: String, authorId: String): Map<String, Any> {
+            val cleanSenderId = senderId.trim()
+            val cleanPostId = postId.trim()
+            val cleanAuthorId = authorId.trim()
+            require(isValidDirectMessageUserId(cleanSenderId) && isValidPublicPostId(cleanPostId) &&
+                isValidDirectMessageUserId(cleanAuthorId)
+            ) { "La publicación compartida no es válida" }
+            return mapOf(
+                "senderId" to cleanSenderId,
+                "text" to PUBLIC_POST_SHARE_TEXT,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "sharedPostId" to cleanPostId,
+                "sharedPostAuthorId" to cleanAuthorId
             )
         }
     }

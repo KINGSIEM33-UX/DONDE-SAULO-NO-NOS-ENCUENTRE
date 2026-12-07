@@ -1,6 +1,7 @@
 package com.example.ui
 
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -9,11 +10,16 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import com.example.data.DirectConversation
 import com.example.data.DirectMessage
 import com.example.data.DirectMessageDataSource
 import com.example.data.DirectMessageInboxConversation
 import com.example.data.PublicAccountBlocksStatus
+import com.example.data.PublicPost
 import com.example.data.PublicProfile
 import com.example.data.directConversationId
 import com.example.ui.theme.MyApplicationTheme
@@ -191,6 +197,173 @@ class DirectMessagesUiTest {
         composeTestRule.onAllNodesWithTag("direct_conversation_unread_${conversation.id}")
             .assertCountEquals(0)
     }
+
+    @Test
+    fun sharedPostMessageOpensOriginalPostWithStoredIds() {
+        val conversation = testConversation()
+        val postId = "public_post_${"a".repeat(32)}"
+        val message = DirectMessage(
+            id = "s".repeat(20),
+            senderId = "bob_456",
+            text = DirectMessage.PUBLIC_POST_SHARE_TEXT,
+            createdAt = Timestamp(Date(1_700_000_000_000)),
+            sharedPostId = postId,
+            sharedPostAuthorId = "bob_456"
+        )
+        val viewModel = DirectMessagesViewModel(
+            repository = UiDirectMessageDataSource(conversation, message),
+            session = UiDirectMessagesSession("alice_123")
+        )
+        val openedNavigation = java.util.concurrent.atomic.AtomicReference<SharedPublicPostNavigation?>(null)
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                DirectMessagesScreen(
+                    viewModel = viewModel,
+                    blockStatus = PublicAccountBlocksStatus.READY,
+                    blockedUserIds = emptySet(),
+                    onOpenSharedPost = { openedNavigation.set(it) }
+                )
+            }
+        }
+        composeTestRule.runOnIdle { viewModel.openConversation("bob_456") }
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            viewModel.state.value.selectedConversation?.id == conversation.id &&
+                viewModel.state.value.messages.any { it.id == message.id }
+        }
+
+        composeTestRule.onNodeWithTag("open_shared_post_${message.id}")
+            .assertIsDisplayed()
+            .performClick()
+
+        assertThat(openedNavigation.get()).isEqualTo(SharedPublicPostNavigation(postId, "bob_456"))
+    }
+
+    @Test
+    fun shareDialogRequiresExplicitSelectionBeforeSending() {
+        val conversation = testConversation()
+        val inboxRows = listOf(DirectMessageInboxConversation(conversation, hasUnreadMessage = false))
+        val state = DirectMessagesUiState(
+            sessionUserId = "alice_123",
+            inboxStatus = DirectMessagesInboxStatus.READY,
+            conversations = inboxRows
+        )
+        val post = PublicPost(
+            id = "public_post_${"b".repeat(32)}",
+            authorId = "bob_456",
+            authorName = "bob",
+            text = "Una publicación"
+        )
+        val sharedWith = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+        composeTestRule.setContent {
+            var selectedConversationId by remember { mutableStateOf<String?>(null) }
+            MyApplicationTheme {
+                PublicPostShareDialog(
+                    post = post,
+                    state = state,
+                    blockStatus = PublicAccountBlocksStatus.READY,
+                    blockedUserIds = emptySet(),
+                    currentUserId = "alice_123",
+                    selectedConversationId = selectedConversationId,
+                    onSelectConversation = { selectedConversationId = it },
+                    onShareConversation = { sharedWith.set(it) },
+                    onRetryInbox = {},
+                    onDismiss = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("send_shared_public_post").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("public_post_share_conversation_${conversation.id}")
+            .assertIsDisplayed()
+            .performClick()
+        composeTestRule.onNodeWithTag("send_shared_public_post")
+            .assertIsEnabled()
+            .performClick()
+        assertThat(sharedWith.get()).isEqualTo(conversation.id)
+    }
+
+    @Test
+    fun shareDialogShowsFailureAndAllowsRetry() {
+        val conversation = testConversation()
+        val state = DirectMessagesUiState(
+            sessionUserId = "alice_123",
+            inboxStatus = DirectMessagesInboxStatus.READY,
+            conversations = listOf(DirectMessageInboxConversation(conversation, false)),
+            shareStatus = DirectMessageShareStatus.FAILED,
+            shareError = "No se pudo compartir. Inténtalo de nuevo."
+        )
+        val post = PublicPost(
+            id = "public_post_${"c".repeat(32)}",
+            authorId = "bob_456",
+            authorName = "bob",
+            text = "Una publicación"
+        )
+        val retryCount = AtomicInteger()
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicPostShareDialog(
+                    post = post,
+                    state = state,
+                    blockStatus = PublicAccountBlocksStatus.READY,
+                    blockedUserIds = emptySet(),
+                    currentUserId = "alice_123",
+                    selectedConversationId = conversation.id,
+                    onSelectConversation = {},
+                    onShareConversation = { retryCount.incrementAndGet() },
+                    onRetryInbox = {},
+                    onDismiss = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithText("No se pudo compartir. Inténtalo de nuevo.").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("send_shared_public_post")
+            .assertIsEnabled()
+            .assertIsDisplayed()
+            .performClick()
+        assertThat(retryCount.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun shareDialogHidesBlockedConversations() {
+        val conversation = testConversation()
+        val state = DirectMessagesUiState(
+            sessionUserId = "alice_123",
+            inboxStatus = DirectMessagesInboxStatus.READY,
+            conversations = listOf(DirectMessageInboxConversation(conversation, hasUnreadMessage = false))
+        )
+        val post = PublicPost(
+            id = "public_post_${"b".repeat(32)}",
+            authorId = "bob_456",
+            authorName = "bob",
+            text = "Una publicación"
+        )
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicPostShareDialog(
+                    post = post,
+                    state = state,
+                    blockStatus = PublicAccountBlocksStatus.READY,
+                    blockedUserIds = setOf("bob_456"),
+                    currentUserId = "alice_123",
+                    selectedConversationId = null,
+                    onSelectConversation = {},
+                    onShareConversation = {},
+                    onRetryInbox = {},
+                    onDismiss = {}
+                )
+            }
+        }
+        composeTestRule.onAllNodesWithTag("public_post_share_conversation_${conversation.id}")
+            .assertCountEquals(0)
+        composeTestRule.onNodeWithText("No tienes conversaciones disponibles para compartir esta publicación.")
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithTag("send_shared_public_post").assertIsNotEnabled()
+    }
 }
 
 private class UiDirectMessagesSession(
@@ -219,6 +392,12 @@ private class UiDirectMessageDataSource(
     override suspend fun sendMessage(
         conversationId: String,
         text: String,
+        userId: String
+    ): Result<Unit> = Result.success(Unit)
+
+    override suspend fun sharePublicPost(
+        conversationId: String,
+        postId: String,
         userId: String
     ): Result<Unit> = Result.success(Unit)
 

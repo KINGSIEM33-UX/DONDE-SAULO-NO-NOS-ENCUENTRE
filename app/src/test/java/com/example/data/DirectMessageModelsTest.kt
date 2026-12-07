@@ -113,6 +113,63 @@ class DirectMessageModelsTest {
     }
 
     @Test
+    fun legacyTextMessageAndTypedPublicPostShareBothParseStrictly() {
+        val conversation = DirectConversation.fromStoredFields(
+            directConversationId("alice_123", "bob_456"),
+            validConversationFields()
+        )
+        val timestamp = Timestamp.now()
+        val legacy = DirectMessage.fromStoredFields(
+            "l".repeat(20),
+            mapOf("senderId" to "alice_123", "text" to "Hola", "createdAt" to timestamp)
+        )
+        val sharedPostId = "public_post_${"a".repeat(32)}"
+        val shared = DirectMessage.fromStoredFields(
+            "s".repeat(20),
+            mapOf(
+                "senderId" to "alice_123",
+                "text" to DirectMessage.PUBLIC_POST_SHARE_TEXT,
+                "createdAt" to timestamp,
+                "sharedPostId" to sharedPostId,
+                "sharedPostAuthorId" to "bob_456"
+            )
+        )
+
+        assertTrue(legacy.belongsTo(conversation))
+        assertEquals(null, legacy.sharedPostId)
+        assertTrue(shared.belongsTo(conversation))
+        assertEquals(sharedPostId, shared.sharedPostId)
+        assertEquals("bob_456", shared.sharedPostAuthorId)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun sharedPostMessageRejectsMismatchedFieldsOrText() {
+        DirectMessage.fromStoredFields(
+            "s".repeat(20),
+            mapOf(
+                "senderId" to "alice_123",
+                "text" to "Texto cualquiera",
+                "createdAt" to Timestamp.now(),
+                "sharedPostId" to "public_post_${"a".repeat(32)}",
+                "sharedPostAuthorId" to "bob_456"
+            )
+        )
+    }
+
+    @Test
+    fun shareCreateMapCarriesOnlyPostReferenceAndFixedInboxText() {
+        val postId = "public_post_${"b".repeat(32)}"
+        val map = DirectMessage.toPublicPostShareCreateMap("alice_123", postId, "bob_456")
+        assertEquals(
+            setOf("senderId", "text", "createdAt", "sharedPostId", "sharedPostAuthorId"),
+            map.keys
+        )
+        assertEquals(DirectMessage.PUBLIC_POST_SHARE_TEXT, map["text"])
+        assertEquals(postId, map["sharedPostId"])
+        assertEquals("bob_456", map["sharedPostAuthorId"])
+    }
+
+    @Test
     fun inboxIndexContainsOnlyCanonicalPeerAndPrivateReadMarker() {
         val conversationId = directConversationId("alice_123", "bob_456")
         val entry = DirectMessageInboxEntry.fromStoredFields(

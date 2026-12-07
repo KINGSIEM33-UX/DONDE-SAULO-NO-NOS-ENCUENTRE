@@ -23,6 +23,7 @@ interface DirectMessageDataSource {
     fun observeConversations(userId: String): Flow<List<DirectMessageInboxConversation>>
     fun observeMessages(conversationId: String, userId: String): Flow<List<DirectMessage>>
     suspend fun sendMessage(conversationId: String, text: String, userId: String): Result<Unit>
+    suspend fun sharePublicPost(conversationId: String, postId: String, userId: String): Result<Unit>
     suspend fun markConversationRead(conversationId: String, messageId: String, userId: String): Result<Unit>
 }
 
@@ -248,6 +249,69 @@ class DirectMessageRepository(
         }
     }
 
+    override suspend fun sharePublicPost(
+        conversationId: String,
+        postId: String,
+        userId: String
+    ): Result<Unit> {
+        val cleanUserId = userId.trim()
+        return try {
+            checkSession(cleanUserId)
+            require(isValidDirectConversationId(conversationId)) { "La conversación no es válida" }
+            val peerId = directConversationPeerId(conversationId, cleanUserId)
+                ?: error("La conversación no pertenece a esta cuenta")
+            val cleanPostId = postId.trim()
+            require(isValidPublicPostId(cleanPostId)) { "La publicación pública no es válida" }
+
+            val postSnapshot = db.collection(PUBLIC_POSTS_COLLECTION)
+                .document(cleanPostId)
+                .get(Source.SERVER)
+                .await()
+            checkSession(cleanUserId)
+            check(postSnapshot.exists()) { "La publicación ya no está disponible" }
+            val postFields = postSnapshot.data ?: error("La publicación pública no es válida")
+            require(postFields.keys == PUBLIC_POST_FIELDS || postFields.keys == PUBLIC_POST_IMAGE_FIELDS ||
+                postFields.keys == PUBLIC_POST_VIDEO_FIELDS
+            ) { "La publicación pública contiene campos no válidos" }
+            val post = postSnapshot.toObject(
+                PublicPost::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ) ?: error("La publicación pública no es válida")
+            require(post.id == cleanPostId && post.isValidPublicPost() && post.createdAt != null &&
+                post.updatedAt != null && post.updatedAt >= post.createdAt
+            ) { "La publicación ya no está disponible" }
+
+            val conversationRef = db.collection(DIRECT_CONVERSATIONS_COLLECTION).document(conversationId)
+            val messageRef = conversationRef.collection(DIRECT_MESSAGES_SUBCOLLECTION).document()
+            val ownInboxRef = inboxReference(cleanUserId, conversationId)
+            val peerInboxRef = inboxReference(peerId, conversationId)
+            val batch = db.batch()
+            batch.set(
+                messageRef,
+                DirectMessage.toPublicPostShareCreateMap(cleanUserId, cleanPostId, post.authorId)
+            )
+            batch.update(
+                conversationRef,
+                mapOf(
+                    "lastMessageId" to messageRef.id,
+                    "lastMessageText" to DirectMessage.PUBLIC_POST_SHARE_TEXT,
+                    "lastMessageSenderId" to cleanUserId,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.update(ownInboxRef, DirectMessageInboxEntry.toUpdateMap())
+            batch.update(peerInboxRef, DirectMessageInboxEntry.toUpdateMap())
+            checkSession(cleanUserId)
+            batch.commit().await()
+            checkSession(cleanUserId)
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+    }
+
     override suspend fun markConversationRead(
         conversationId: String,
         messageId: String,
@@ -342,5 +406,12 @@ class DirectMessageRepository(
         const val DIRECT_MESSAGE_INBOX_COLLECTION = "direct_message_inbox"
         const val SOCIAL_GRAPH_COLLECTION = "social_graph"
         const val PUBLIC_PROFILES_COLLECTION = "public_profiles"
+        const val PUBLIC_POSTS_COLLECTION = "public_posts"
+        val PUBLIC_POST_FIELDS = setOf(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "text", "visibility",
+            "createdAt", "updatedAt"
+        )
+        val PUBLIC_POST_IMAGE_FIELDS = PUBLIC_POST_FIELDS + "imagePath"
+        val PUBLIC_POST_VIDEO_FIELDS = PUBLIC_POST_FIELDS + setOf("videoPath", "videoDurationMillis")
     }
 }

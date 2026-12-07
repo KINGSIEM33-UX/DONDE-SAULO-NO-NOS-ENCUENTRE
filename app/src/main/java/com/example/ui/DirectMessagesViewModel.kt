@@ -38,6 +38,7 @@ class FirebaseDirectMessagesSessionSource(
 
 enum class DirectMessagesInboxStatus { SIGNED_OUT, LOADING, READY, ERROR }
 enum class DirectMessagesThreadStatus { IDLE, LOADING, READY, ERROR }
+enum class DirectMessageShareStatus { IDLE, SENDING, FAILED, SENT }
 
 data class DirectMessagesUiState(
     val sessionUserId: String? = null,
@@ -49,6 +50,10 @@ data class DirectMessagesUiState(
     val draft: String = "",
     val isOpening: Boolean = false,
     val isSending: Boolean = false,
+    val shareStatus: DirectMessageShareStatus = DirectMessageShareStatus.IDLE,
+    val sharingPostId: String? = null,
+    val sharingConversationId: String? = null,
+    val shareError: String? = null,
     val inboxError: String? = null,
     val actionMessage: String? = null,
     val blockedPeerIds: Set<String> = emptySet()
@@ -66,10 +71,12 @@ class DirectMessagesViewModel(
     private var messagesJob: Job? = null
     private var openConversationJob: Job? = null
     private var sendMessageJob: Job? = null
+    private var sharePostJob: Job? = null
     private var markReadJob: Job? = null
     private var openingPeerId: String? = null
     private var openActionGeneration = 0L
     private var sendActionGeneration = 0L
+    private var shareActionGeneration = 0L
     private var markReadGeneration = 0L
     private var markedReadMessageId: String? = null
     private var currentBlockedPeerIds: Set<String> = emptySet()
@@ -215,6 +222,79 @@ class DirectMessagesViewModel(
         }
     }
 
+    fun sharePublicPost(conversationId: String, postId: String) {
+        val current = _state.value
+        val userId = current.sessionUserId
+        if (userId == null) {
+            _state.value = current.copy(
+                shareStatus = DirectMessageShareStatus.FAILED,
+                sharingPostId = postId,
+                sharingConversationId = conversationId,
+                shareError = "Inicia sesión para compartir una publicación."
+            )
+            return
+        }
+        if (current.shareStatus == DirectMessageShareStatus.SENDING ||
+            current.shareStatus == DirectMessageShareStatus.SENT
+        ) return
+
+        val target = current.conversations.firstOrNull { it.id == conversationId }?.conversation
+        val peerId = target?.peerIdFor(userId)
+        if (target == null || peerId == null || peerId in currentBlockedPeerIds) {
+            _state.value = current.copy(
+                shareStatus = DirectMessageShareStatus.FAILED,
+                sharingPostId = postId,
+                sharingConversationId = conversationId,
+                shareError = "Esta conversación ya no está disponible o existe un bloqueo."
+            )
+            return
+        }
+
+        val generation = sessionGeneration
+        val shareGeneration = ++shareActionGeneration
+        sharePostJob?.cancel()
+        _state.value = current.copy(
+            shareStatus = DirectMessageShareStatus.SENDING,
+            sharingPostId = postId,
+            sharingConversationId = conversationId,
+            shareError = null
+        )
+        sharePostJob = viewModelScope.launch {
+            val result = repository.sharePublicPost(conversationId, postId, userId)
+            if (!isCurrentSession(userId, generation) || shareGeneration != shareActionGeneration ||
+                _state.value.sharingPostId != postId || _state.value.sharingConversationId != conversationId
+            ) return@launch
+            result.fold(
+                onSuccess = {
+                    _state.value = _state.value.copy(
+                        shareStatus = DirectMessageShareStatus.SENT,
+                        shareError = null
+                    )
+                },
+                onFailure = { error ->
+                    _state.value = _state.value.copy(
+                        shareStatus = DirectMessageShareStatus.FAILED,
+                        shareError = if (error.isPermissionDenied()) {
+                            "No se pudo compartir. La publicación puede haber dejado de estar disponible o la conversación puede estar bloqueada."
+                        } else {
+                            error.message ?: "No se pudo compartir la publicación. Inténtalo de nuevo."
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    fun resetShareStatus() {
+        if (_state.value.shareStatus == DirectMessageShareStatus.SENDING) return
+        _state.value = _state.value.copy(
+            shareStatus = DirectMessageShareStatus.IDLE,
+            sharingPostId = null,
+            sharingConversationId = null,
+            shareError = null
+        )
+    }
+
     fun retryInbox() {
         val userId = _state.value.sessionUserId ?: return
         startInbox(userId, sessionGeneration)
@@ -232,6 +312,7 @@ class DirectMessagesViewModel(
 
     fun updateBlockedPeerIds(blockedPeerIds: Set<String>) {
         currentBlockedPeerIds = blockedPeerIds.toSet()
+        // Let Firestore resolve an in-flight atomic write; cancellation could hide a commit that already succeeded.
         val current = _state.value
         val selectedPeer = current.sessionUserId?.let { current.selectedConversation?.peerIdFor(it) }
         val openingWasBlocked = openingPeerId?.let { it in currentBlockedPeerIds } == true
@@ -276,6 +357,12 @@ class DirectMessagesViewModel(
         currentBlockedPeerIds = emptySet()
         openActionGeneration++
         sendActionGeneration++
+        val current = _state.value
+        val shareInFlight = current.shareStatus == DirectMessageShareStatus.SENDING
+        if (!shareInFlight) {
+            shareActionGeneration++
+            sharePostJob?.cancel()
+        }
         openConversationJob?.cancel()
         sendMessageJob?.cancel()
         markReadGeneration++
@@ -283,7 +370,7 @@ class DirectMessagesViewModel(
         messagesJob?.cancel()
         openingPeerId = null
         markedReadMessageId = null
-        _state.value = _state.value.copy(
+        _state.value = current.copy(
             conversations = emptyList(),
             selectedConversation = null,
             messages = emptyList(),
@@ -291,6 +378,10 @@ class DirectMessagesViewModel(
             draft = "",
             isOpening = false,
             isSending = false,
+            shareStatus = if (shareInFlight) current.shareStatus else DirectMessageShareStatus.IDLE,
+            sharingPostId = if (shareInFlight) current.sharingPostId else null,
+            sharingConversationId = if (shareInFlight) current.sharingConversationId else null,
+            shareError = if (shareInFlight) current.shareError else null,
             actionMessage = null
         )
     }
@@ -301,10 +392,12 @@ class DirectMessagesViewModel(
         sessionGeneration += 1
         openActionGeneration++
         sendActionGeneration++
+        shareActionGeneration++
         inboxJob?.cancel()
         messagesJob?.cancel()
         openConversationJob?.cancel()
         sendMessageJob?.cancel()
+        sharePostJob?.cancel()
         markReadGeneration++
         markReadJob?.cancel()
         openingPeerId = null
@@ -431,6 +524,8 @@ class DirectMessagesViewModel(
         messagesJob?.cancel()
         openConversationJob?.cancel()
         sendMessageJob?.cancel()
+        shareActionGeneration++
+        sharePostJob?.cancel()
         markReadGeneration++
         markReadJob?.cancel()
         super.onCleared()

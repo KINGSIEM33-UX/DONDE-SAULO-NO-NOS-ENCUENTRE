@@ -115,6 +115,121 @@ class DirectMessagesViewModelTest {
     }
 
     @Test
+    fun publicPostShareUsesAnExistingConversationAndReportsSuccess() = runTest(mainDispatcherRule.dispatcher) {
+        val session = FakeDirectMessagesSession("alice_123")
+        val repository = FakeDirectMessageRepository()
+        val conversation = conversation("alice_123", "bob_456")
+        repository.inboxFor("alice_123").value = listOf(DirectMessageInboxConversation(conversation, false))
+        val viewModel = DirectMessagesViewModel(repository, session)
+        runCurrent()
+
+        val postId = "public_post_${"a".repeat(32)}"
+        viewModel.sharePublicPost(conversation.id, postId)
+        advanceUntilIdle()
+
+        assertEquals(listOf(Triple(conversation.id, postId, "alice_123")), repository.shareRequests)
+        assertEquals(DirectMessageShareStatus.SENT, viewModel.state.value.shareStatus)
+        assertEquals(postId, viewModel.state.value.sharingPostId)
+    }
+
+    @Test
+    fun blockedConversationCannotShareAPublicPost() = runTest(mainDispatcherRule.dispatcher) {
+        val session = FakeDirectMessagesSession("alice_123")
+        val repository = FakeDirectMessageRepository()
+        val conversation = conversation("alice_123", "bob_456")
+        repository.inboxFor("alice_123").value = listOf(DirectMessageInboxConversation(conversation, false))
+        val viewModel = DirectMessagesViewModel(repository, session)
+        runCurrent()
+        viewModel.updateBlockedPeerIds(setOf("bob_456"))
+
+        viewModel.sharePublicPost(conversation.id, "public_post_${"b".repeat(32)}")
+        runCurrent()
+
+        assertTrue(repository.shareRequests.isEmpty())
+        assertEquals(DirectMessageShareStatus.FAILED, viewModel.state.value.shareStatus)
+        assertTrue(viewModel.state.value.shareError.orEmpty().contains("bloqueo"))
+    }
+
+    @Test
+    fun blockArrivingDuringPublicPostShareDoesNotHideSuccessfulAtomicResult() = runTest(mainDispatcherRule.dispatcher) {
+        val session = FakeDirectMessagesSession("alice_123")
+        val repository = FakeDirectMessageRepository()
+        val conversation = conversation("alice_123", "bob_456")
+        repository.inboxFor("alice_123").value = listOf(DirectMessageInboxConversation(conversation, false))
+        val viewModel = DirectMessagesViewModel(repository, session)
+        runCurrent()
+        val pendingShare = CompletableDeferred<Result<Unit>>()
+        repository.shareResult = pendingShare
+        val postId = "public_post_${"d".repeat(32)}"
+
+        viewModel.sharePublicPost(conversation.id, postId)
+        runCurrent()
+        assertEquals(DirectMessageShareStatus.SENDING, viewModel.state.value.shareStatus)
+
+        viewModel.updateBlockedPeerIds(setOf("bob_456"))
+        assertEquals(DirectMessageShareStatus.SENDING, viewModel.state.value.shareStatus)
+
+        pendingShare.complete(Result.success(Unit))
+        advanceUntilIdle()
+        assertEquals(DirectMessageShareStatus.SENT, viewModel.state.value.shareStatus)
+    }
+
+    @Test
+    fun unavailableBlockStateDuringPublicPostShareStillReportsAtomicResult() = runTest(mainDispatcherRule.dispatcher) {
+        val session = FakeDirectMessagesSession("alice_123")
+        val repository = FakeDirectMessageRepository()
+        val conversation = conversation("alice_123", "bob_456")
+        repository.inboxFor("alice_123").value = listOf(DirectMessageInboxConversation(conversation, false))
+        val viewModel = DirectMessagesViewModel(repository, session)
+        runCurrent()
+        val pendingShare = CompletableDeferred<Result<Unit>>()
+        repository.shareResult = pendingShare
+        val postId = "public_post_${"e".repeat(32)}"
+
+        viewModel.sharePublicPost(conversation.id, postId)
+        runCurrent()
+        assertEquals(DirectMessageShareStatus.SENDING, viewModel.state.value.shareStatus)
+
+        viewModel.clearForUnavailableBlockState()
+        assertTrue(viewModel.state.value.conversations.isEmpty())
+        assertEquals(DirectMessageShareStatus.SENDING, viewModel.state.value.shareStatus)
+
+        pendingShare.complete(Result.success(Unit))
+        advanceUntilIdle()
+
+        assertEquals(DirectMessageShareStatus.SENT, viewModel.state.value.shareStatus)
+        assertEquals(postId, viewModel.state.value.sharingPostId)
+    }
+
+    @Test
+    fun switchingAccountsClearsShareStateAndIgnoresLateShareResult() = runTest(mainDispatcherRule.dispatcher) {
+        val session = FakeDirectMessagesSession("alice_123")
+        val repository = FakeDirectMessageRepository()
+        val conversation = conversation("alice_123", "bob_456")
+        repository.inboxFor("alice_123").value = listOf(DirectMessageInboxConversation(conversation, false))
+        val viewModel = DirectMessagesViewModel(repository, session)
+        runCurrent()
+        val pendingShare = CompletableDeferred<Result<Unit>>()
+        repository.shareResult = pendingShare
+        val postId = "public_post_${"c".repeat(32)}"
+
+        viewModel.sharePublicPost(conversation.id, postId)
+        runCurrent()
+        assertEquals(DirectMessageShareStatus.SENDING, viewModel.state.value.shareStatus)
+
+        session.switchTo("carol_789")
+        assertEquals("carol_789", viewModel.state.value.sessionUserId)
+        assertEquals(DirectMessageShareStatus.IDLE, viewModel.state.value.shareStatus)
+        assertNull(viewModel.state.value.sharingPostId)
+
+        pendingShare.complete(Result.success(Unit))
+        advanceUntilIdle()
+        assertEquals("carol_789", viewModel.state.value.sessionUserId)
+        assertEquals(DirectMessageShareStatus.IDLE, viewModel.state.value.shareStatus)
+        assertNull(viewModel.state.value.sharingPostId)
+    }
+
+    @Test
     fun observingLatestIncomingMessageMarksOnlyThatMessageRead() = runTest(mainDispatcherRule.dispatcher) {
         val session = FakeDirectMessagesSession("alice_123")
         val repository = FakeDirectMessageRepository()
@@ -186,8 +301,10 @@ private class FakeDirectMessageRepository : DirectMessageDataSource {
     private val inboxes = mutableMapOf<String, MutableStateFlow<List<DirectMessageInboxConversation>>>()
     val messagesByConversation = mutableMapOf<String, List<DirectMessage>>()
     val markedReadRequests = mutableListOf<Triple<String, String, String>>()
+    val shareRequests = mutableListOf<Triple<String, String, String>>()
     var openResult: CompletableDeferred<Result<DirectConversation>>? = null
     var sendResult: CompletableDeferred<Result<Unit>>? = null
+    var shareResult: CompletableDeferred<Result<Unit>>? = null
     var openRequests: Int = 0
         private set
 
@@ -212,6 +329,16 @@ private class FakeDirectMessageRepository : DirectMessageDataSource {
         userId: String
     ): Result<Unit> {
         val result = sendResult ?: return Result.success(Unit)
+        return withContext(NonCancellable) { result.await() }
+    }
+
+    override suspend fun sharePublicPost(
+        conversationId: String,
+        postId: String,
+        userId: String
+    ): Result<Unit> {
+        shareRequests += Triple(conversationId, postId, userId)
+        val result = shareResult ?: return Result.success(Unit)
         return withContext(NonCancellable) { result.await() }
     }
 
