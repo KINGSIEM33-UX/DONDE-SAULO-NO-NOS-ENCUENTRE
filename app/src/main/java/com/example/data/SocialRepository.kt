@@ -689,14 +689,76 @@ class SocialRepository(
             }
             val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
             val reactionRef = postRef.collection(PUBLIC_POST_LIKES_SUBCOLLECTION).document(uid)
+            val actorProfileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
+            val activityId = PublicSocialActivity.interactionActivityId(
+                PublicSocialActivityType.LIKE,
+                UUID.randomUUID().toString().replace("-", "")
+            )
             db.runTransaction { transaction ->
+                check(requireUserId() == uid) { "La cuenta autenticada cambió; vuelve a intentarlo" }
                 val postSnapshot = transaction.get(postRef)
                 val reactionSnapshot = transaction.get(reactionRef)
                 check(postSnapshot.exists()) { "La publicación pública no es válida" }
-                postSnapshot.toValidPublicPost(cleanPostId)
+                val post = postSnapshot.toValidPublicPost(cleanPostId)
+                val shouldCreateActivity = liked && !reactionSnapshot.exists() && post.authorId != uid
+                val eventKey = PublicSocialActivityDedupe.eventKey(
+                    PublicSocialActivityType.LIKE,
+                    post.authorId,
+                    cleanPostId
+                )
+                val dedupeRef = if (shouldCreateActivity) {
+                    db.collection(PublicSocialActivityDedupe.COLLECTION)
+                        .document(uid)
+                        .collection(PublicSocialActivityDedupe.EVENTS_SUBCOLLECTION)
+                        .document(eventKey)
+                } else null
+                val dedupeSnapshot = dedupeRef?.let(transaction::get)
+                if (dedupeSnapshot?.exists() == true) {
+                    val dedupe = PublicSocialActivityDedupe.fromStoredFields(
+                        dedupeSnapshot.id,
+                        dedupeSnapshot.data.orEmpty()
+                    )
+                    check(dedupe.belongsTo(uid, eventKey)) { "La deduplicación de actividad no es válida" }
+                }
+                val actorProfileSnapshot = if (shouldCreateActivity && dedupeSnapshot?.exists() != true) {
+                    transaction.get(actorProfileRef)
+                } else null
                 if (liked) {
                     if (!reactionSnapshot.exists()) {
                         transaction.set(reactionRef, PublicPostLike().toCreateMap(uid, cleanPostId))
+                        if (shouldCreateActivity && dedupeSnapshot?.exists() != true) {
+                            val actorName = actorProfileSnapshot
+                                ?.toObject(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                                ?.takeIf { it.belongsTo(uid) }
+                                ?.username
+                                ?: PublicSocialActivity.PRIVATE_ACTOR_NAME
+                            val activityRef = db.collection(PublicSocialActivity.COLLECTION)
+                                .document(post.authorId)
+                                .collection(PublicSocialActivity.ITEMS_SUBCOLLECTION)
+                                .document(activityId)
+                            transaction.set(
+                                activityRef,
+                                PublicSocialActivity.toInteractionCreateMap(
+                                    activityId = activityId,
+                                    targetId = post.authorId,
+                                    actorId = uid,
+                                    actorName = actorName,
+                                    type = PublicSocialActivityType.LIKE,
+                                    postAuthorId = post.authorId,
+                                    postId = cleanPostId
+                                )
+                            )
+                            transaction.set(
+                                checkNotNull(dedupeRef),
+                                PublicSocialActivityDedupe.toCreateMap(
+                                    actorId = uid,
+                                    type = PublicSocialActivityType.LIKE,
+                                    targetId = post.authorId,
+                                    postId = cleanPostId,
+                                    activityId = activityId
+                                )
+                            )
+                        }
                     } else {
                         val reaction = reactionSnapshot.toObject(
                             PublicPostLike::class.java,
@@ -2213,7 +2275,25 @@ class SocialRepository(
                 .document(followerId)
                 .collection(FOLLOWING_SUBCOLLECTION)
                 .document(targetId)
+            val actorProfileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(followerId)
+            val activityId = PublicSocialActivity.interactionActivityId(
+                PublicSocialActivityType.FOLLOW,
+                UUID.randomUUID().toString().replace("-", "")
+            )
+            val eventKey = PublicSocialActivityDedupe.eventKey(
+                PublicSocialActivityType.FOLLOW,
+                targetId
+            )
+            val dedupeRef = db.collection(PublicSocialActivityDedupe.COLLECTION)
+                .document(followerId)
+                .collection(PublicSocialActivityDedupe.EVENTS_SUBCOLLECTION)
+                .document(eventKey)
+            val activityRef = db.collection(PublicSocialActivity.COLLECTION)
+                .document(targetId)
+                .collection(PublicSocialActivity.ITEMS_SUBCOLLECTION)
+                .document(activityId)
             db.runTransaction { tx ->
+                check(requireUserId() == followerId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
                 val existingEdge = tx.get(followingRef)
                 if (shouldFollow) {
                     check(!tx.get(ownBlockRef).exists()) { "No puedes seguir a una cuenta bloqueada" }
@@ -2224,7 +2304,45 @@ class SocialRepository(
                     )?.takeIf { it.belongsTo(targetId) }
                         ?: error("Este perfil ya no está disponible públicamente")
                     if (!existingEdge.exists()) {
+                        val dedupeSnapshot = tx.get(dedupeRef)
+                        if (dedupeSnapshot.exists()) {
+                            val dedupe = PublicSocialActivityDedupe.fromStoredFields(
+                                dedupeSnapshot.id,
+                                dedupeSnapshot.data.orEmpty()
+                            )
+                            check(dedupe.belongsTo(followerId, eventKey)) {
+                                "La deduplicación de actividad no es válida"
+                            }
+                        }
+                        val actorProfileSnapshot = if (!dedupeSnapshot.exists()) tx.get(actorProfileRef) else null
                         tx.set(followingRef, FollowingEntry().toCreateMap(followerId, profile))
+                        if (!dedupeSnapshot.exists()) {
+                            val actorName = actorProfileSnapshot
+                                ?.toObject(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                                ?.takeIf { it.belongsTo(followerId) }
+                                ?.username
+                                ?: PublicSocialActivity.PRIVATE_ACTOR_NAME
+                            tx.set(
+                                activityRef,
+                                PublicSocialActivity.toInteractionCreateMap(
+                                    activityId = activityId,
+                                    targetId = targetId,
+                                    actorId = followerId,
+                                    actorName = actorName,
+                                    type = PublicSocialActivityType.FOLLOW,
+                                    postAuthorId = targetId
+                                )
+                            )
+                            tx.set(
+                                dedupeRef,
+                                PublicSocialActivityDedupe.toCreateMap(
+                                    actorId = followerId,
+                                    type = PublicSocialActivityType.FOLLOW,
+                                    targetId = targetId,
+                                    activityId = activityId
+                                )
+                            )
+                        }
                     }
                 } else if (existingEdge.exists()) {
                     tx.delete(followingRef)

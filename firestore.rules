@@ -1429,14 +1429,24 @@ service cloud.firestore {
 
     function isValidPublicSocialActivityPathId(activityId) {
       return activityId is string && activityId.matches(
-        '^public_activity_(comment_public_comment_[a-f0-9]{32}|reply_public_comment_[a-f0-9]{32}_public_comment_[a-f0-9]{32})$'
+        '^public_activity_(comment_public_comment_[a-f0-9]{32}|reply_public_comment_[a-f0-9]{32}_public_comment_[a-f0-9]{32}|follow_[a-f0-9]{32}|like_[a-f0-9]{32})$'
       );
+    }
+    function isValidPublicSocialInteractionActivityId(type, activityId) {
+      return (type == 'FOLLOW' && activityId.matches('^public_activity_follow_[a-f0-9]{32}$')) ||
+             (type == 'LIKE' && activityId.matches('^public_activity_like_[a-f0-9]{32}$'));
     }
     function isValidPublicSocialActivityId(data, activityId) {
       return (data.type == 'COMMENT' && data.parentCommentId == '' &&
                 activityId == 'public_activity_comment_' + data.commentId) ||
              (data.type == 'REPLY' && data.parentCommentId != '' &&
-                activityId == 'public_activity_reply_' + data.parentCommentId + '_' + data.commentId);
+                activityId == 'public_activity_reply_' + data.parentCommentId + '_' + data.commentId) ||
+             (data.type == 'FOLLOW' && data.postAuthorId == data.targetId && data.postId == '' &&
+                data.commentId == '' && data.parentCommentId == '' &&
+                isValidPublicSocialInteractionActivityId(data.type, activityId)) ||
+             (data.type == 'LIKE' && data.postAuthorId == data.targetId &&
+                isValidPublicPostId(data.postId) && data.commentId == '' && data.parentCommentId == '' &&
+                isValidPublicSocialInteractionActivityId(data.type, activityId));
     }
     function isValidStoredPublicSocialActivity(data, recipientId, activityId) {
       return data.keys().hasAll([
@@ -1451,24 +1461,137 @@ service cloud.firestore {
              isValidId(recipientId) && data.targetId is string && data.targetId == recipientId &&
              data.actorId is string && isValidId(data.actorId) && data.actorId != recipientId &&
              data.actorName is string && data.actorName.matches('^[a-zA-Z0-9_.-]{2,60}$') &&
-             data.type is string && data.type in ['COMMENT', 'REPLY'] &&
+             data.type is string && data.type in ['COMMENT', 'REPLY', 'FOLLOW', 'LIKE'] &&
              data.postAuthorId is string && isValidId(data.postAuthorId) &&
-             isValidPublicPostId(data.postId) && isValidPublicPostCommentId(data.commentId) &&
-             data.parentCommentId is string &&
-             (data.parentCommentId == '' || isValidPublicPostCommentId(data.parentCommentId)) &&
+             data.postId is string && data.commentId is string && data.parentCommentId is string &&
+             ((data.type == 'FOLLOW' && data.postId == '' && data.commentId == '' &&
+                data.parentCommentId == '') ||
+              (data.type == 'LIKE' && isValidPublicPostId(data.postId) && data.commentId == '' &&
+                data.parentCommentId == '') ||
+              (data.type in ['COMMENT', 'REPLY'] && isValidPublicPostId(data.postId) &&
+                isValidPublicPostCommentId(data.commentId) &&
+                (data.parentCommentId == '' || isValidPublicPostCommentId(data.parentCommentId)) &&
+                ((data.type == 'COMMENT' && data.parentCommentId == '' && data.postAuthorId == recipientId) ||
+                 (data.type == 'REPLY' && data.parentCommentId != '')))) &&
              isValidPublicSocialActivityId(data, activityId) && data.createdAt is timestamp &&
              (data.readAt == null || (data.readAt is timestamp && data.readAt >= data.createdAt));
     }
-    function isValidPublicSocialActivityCreate(data, recipientId, activityId) {
+    function isValidStoredPublicSocialActivityDedupe(data, actorId, eventKey) {
+      return data.keys().hasAll([
+               'schemaVersion', 'actorId', 'type', 'targetId', 'postId', 'activityId', 'createdAt'
+             ]) &&
+             data.keys().hasOnly([
+               'schemaVersion', 'actorId', 'type', 'targetId', 'postId', 'activityId', 'createdAt'
+             ]) && data.keys().size() == 7 &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             isValidId(actorId) && data.actorId is string && data.actorId == actorId &&
+             data.type is string && data.type in ['FOLLOW', 'LIKE'] &&
+             data.targetId is string && isValidId(data.targetId) && data.targetId != actorId &&
+             data.postId is string && data.activityId is string &&
+             ((data.type == 'FOLLOW' && data.postId == '' && eventKey == 'follow_' + data.targetId) ||
+              (data.type == 'LIKE' && isValidPublicPostId(data.postId) && eventKey == 'like_' + data.postId)) &&
+             isValidPublicSocialInteractionActivityId(data.type, data.activityId) &&
+             data.createdAt is timestamp;
+    }
+    function isValidPublicSocialActivityDedupeEventKey(eventKey) {
+      return eventKey is string &&
+             (eventKey.matches('^follow_[a-zA-Z0-9_-]{1,128}$') ||
+              eventKey.matches('^like_public_post_[a-f0-9]{32}$'));
+    }
+    function isValidPublicSocialInteractionActorName(actorId, actorName) {
+      let actorProfilePath = /databases/$(database)/documents/public_profiles/$(actorId);
+      return actorName == 'alguien' ||
+             (exists(actorProfilePath) &&
+              matchesDiscoverablePublicProfile(get(actorProfilePath).data, actorId) &&
+              get(actorProfilePath).data.username == actorName);
+    }
+    function isValidPublicSocialFollowActivityCreate(data, recipientId, activityId) {
+      let followingPath = /databases/$(database)/documents/social_graph/$(data.actorId)/following/$(recipientId);
+      let dedupeKey = 'follow_' + recipientId;
+      let dedupePath = /databases/$(database)/documents/social_activity_dedupes/$(data.actorId)/events/$(dedupeKey);
+      // The linked edge's own create rule enforces current discoverability and blocks.
+      return data.type == 'FOLLOW' && data.targetId == recipientId && data.postAuthorId == recipientId &&
+             data.postId == '' && data.commentId == '' && data.parentCommentId == '' &&
+             !exists(followingPath) && existsAfter(followingPath) &&
+             getAfter(followingPath).data.followerId == data.actorId &&
+             getAfter(followingPath).data.followedId == recipientId &&
+             !exists(dedupePath) && existsAfter(dedupePath) &&
+             getAfter(dedupePath).data.actorId == data.actorId &&
+             getAfter(dedupePath).data.type == 'FOLLOW' &&
+             getAfter(dedupePath).data.targetId == recipientId &&
+             getAfter(dedupePath).data.postId == '' &&
+             getAfter(dedupePath).data.activityId == activityId &&
+             getAfter(dedupePath).data.createdAt == request.time;
+    }
+    function isValidPublicSocialLikeActivityCreate(data, recipientId, activityId) {
+      let likePath = /databases/$(database)/documents/public_posts/$(data.postId)/likes/$(data.actorId);
+      let dedupeKey = 'like_' + data.postId;
+      let dedupePath = /databases/$(database)/documents/social_activity_dedupes/$(data.actorId)/events/$(dedupeKey);
+      let postPath = /databases/$(database)/documents/public_posts/$(data.postId);
+      // The linked like's own create rule enforces visibility and block checks.
+      return data.type == 'LIKE' && data.targetId == recipientId && data.postAuthorId == recipientId &&
+             exists(postPath) &&
+             get(postPath).data.authorId == recipientId &&
+             !exists(likePath) && existsAfter(likePath) &&
+             getAfter(likePath).data.userId == data.actorId &&
+             getAfter(likePath).data.postId == data.postId &&
+             !exists(dedupePath) && existsAfter(dedupePath) &&
+             getAfter(dedupePath).data.actorId == data.actorId &&
+             getAfter(dedupePath).data.type == 'LIKE' &&
+             getAfter(dedupePath).data.targetId == recipientId &&
+             getAfter(dedupePath).data.postId == data.postId &&
+             getAfter(dedupePath).data.activityId == activityId &&
+             getAfter(dedupePath).data.createdAt == request.time;
+    }
+    function isValidPublicSocialInteractionActivityCreate(data, recipientId, activityId) {
+      return isValidPublicSocialInteractionActorName(data.actorId, data.actorName) &&
+             ((data.type == 'FOLLOW' &&
+               isValidPublicSocialFollowActivityCreate(data, recipientId, activityId)) ||
+              (data.type == 'LIKE' &&
+               isValidPublicSocialLikeActivityCreate(data, recipientId, activityId)));
+    }
+    function isValidPublicSocialFollowDedupeCreate(data, actorId) {
+      let activityPath = /databases/$(database)/documents/social_notifications/$(data.targetId)/items/$(data.activityId);
+      let followingPath = /databases/$(database)/documents/social_graph/$(actorId)/following/$(data.targetId);
+      return existsAfter(activityPath) &&
+             getAfter(activityPath).data.actorId == actorId &&
+             getAfter(activityPath).data.type == 'FOLLOW' &&
+             getAfter(activityPath).data.targetId == data.targetId &&
+             getAfter(activityPath).data.postAuthorId == data.targetId &&
+             getAfter(activityPath).data.postId == '' &&
+             getAfter(activityPath).data.createdAt == request.time &&
+             getAfter(activityPath).data.readAt == null &&
+             !exists(followingPath) && existsAfter(followingPath) &&
+             getAfter(followingPath).data.followerId == actorId &&
+             getAfter(followingPath).data.followedId == data.targetId;
+    }
+    function isValidPublicSocialLikeDedupeCreate(data, actorId) {
+      let activityPath = /databases/$(database)/documents/social_notifications/$(data.targetId)/items/$(data.activityId);
+      let likePath = /databases/$(database)/documents/public_posts/$(data.postId)/likes/$(actorId);
+      return existsAfter(activityPath) &&
+             getAfter(activityPath).data.actorId == actorId &&
+             getAfter(activityPath).data.type == 'LIKE' &&
+             getAfter(activityPath).data.targetId == data.targetId &&
+             getAfter(activityPath).data.postAuthorId == data.targetId &&
+             getAfter(activityPath).data.postId == data.postId &&
+             getAfter(activityPath).data.createdAt == request.time &&
+             getAfter(activityPath).data.readAt == null &&
+             !exists(likePath) && existsAfter(likePath) &&
+             getAfter(likePath).data.userId == actorId &&
+             getAfter(likePath).data.postId == data.postId;
+    }
+    function isValidPublicSocialActivityDedupeCreate(data, actorId, eventKey) {
+      return (data.type == 'FOLLOW' && isValidPublicSocialFollowDedupeCreate(data, actorId)) ||
+             (data.type == 'LIKE' && isValidPublicSocialLikeDedupeCreate(data, actorId));
+    }
+    function isValidPublicSocialCommentActivityCreate(data, recipientId, activityId) {
       let postPath = /databases/$(database)/documents/public_posts/$(data.postId);
       let commentPath = publicPostCommentDocumentPath(
         data.postId, data.commentId, data.parentCommentId
       );
       let commentData = getAfter(commentPath).data;
       let parentPath = /databases/$(database)/documents/public_posts/$(data.postId)/public_comments/$(data.parentCommentId);
-      return isValidStoredPublicSocialActivity(data, recipientId, activityId) &&
-             data.actorId == request.auth.uid && data.createdAt == request.time && data.readAt == null &&
-             exists(postPath) && get(postPath).data.authorId == data.postAuthorId &&
+      return exists(postPath) && get(postPath).data.authorId == data.postAuthorId &&
              existsAfter(commentPath) &&
              commentData.postId == data.postId &&
              commentData.parentCommentId == data.parentCommentId &&
@@ -1482,6 +1605,14 @@ service cloud.firestore {
                get(parentPath).data.isDeleted == false &&
                isValidId(get(parentPath).data.authorId) &&
                get(parentPath).data.authorId == recipientId));
+    }
+    function isValidPublicSocialActivityCreate(data, recipientId, activityId) {
+      return isValidStoredPublicSocialActivity(data, recipientId, activityId) &&
+             data.actorId == request.auth.uid && data.createdAt == request.time && data.readAt == null &&
+             ((data.type in ['COMMENT', 'REPLY'] &&
+               isValidPublicSocialCommentActivityCreate(data, recipientId, activityId)) ||
+              (data.type in ['FOLLOW', 'LIKE'] &&
+               isValidPublicSocialInteractionActivityCreate(data, recipientId, activityId)));
     }
     function isValidPublicSocialActivityReadUpdate(data, oldData, recipientId, activityId) {
       return isValidStoredPublicSocialActivity(oldData, recipientId, activityId) &&
@@ -1747,6 +1878,23 @@ service cloud.firestore {
                          );
         allow delete: if false;
       }
+    }
+
+    // The actor alone may check or create a one-time interaction marker.
+    // Markers are immutable and cannot be enumerated or used as public counters.
+    match /social_activity_dedupes/{actorId}/events/{eventKey} {
+      allow get: if isSignedIn() && isValidId(actorId) && actorId == request.auth.uid &&
+                    isValidPublicSocialActivityDedupeEventKey(eventKey) &&
+                    (resource == null || isValidStoredPublicSocialActivityDedupe(
+                      existing(), actorId, eventKey
+                    ));
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(actorId) && actorId == request.auth.uid &&
+                       isValidPublicSocialActivityDedupeEventKey(eventKey) && resource == null &&
+                       isValidStoredPublicSocialActivityDedupe(incoming(), actorId, eventKey) &&
+                       incoming().createdAt == request.time &&
+                       isValidPublicSocialActivityDedupeCreate(incoming(), actorId, eventKey);
+      allow update, delete: if false;
     }
 
     match /public_profiles/{userId} {

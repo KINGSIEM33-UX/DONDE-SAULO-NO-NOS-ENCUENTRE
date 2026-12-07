@@ -60,7 +60,10 @@ class PublicSocialActivityTest {
         assertThat(commentActivityId).isNotEqualTo(replyActivityId)
         assertThat(PublicSocialActivityType.fromWireValue("COMMENT"))
             .isEqualTo(PublicSocialActivityType.COMMENT)
-        assertThat(PublicSocialActivityType.fromWireValue("FOLLOW")).isNull()
+        assertThat(PublicSocialActivityType.fromWireValue("FOLLOW"))
+            .isEqualTo(PublicSocialActivityType.FOLLOW)
+        assertThat(PublicSocialActivityType.fromWireValue("LIKE"))
+            .isEqualTo(PublicSocialActivityType.LIKE)
     }
 
     @Test
@@ -81,8 +84,67 @@ class PublicSocialActivityTest {
         assertThat(comment.belongsTo(" bob_456 ")).isFalse()
         assertThat(reply.belongsTo("carol_789")).isTrue()
         assertThat(reply.belongsTo("alice_123")).isFalse()
+        assertThat(reply.copy(postAuthorId = "not/a/uid").belongsTo("carol_789")).isFalse()
         assertThat(comment.isUnread).isTrue()
         assertThat(comment.copy(readAt = Timestamp(101, 0)).isUnread).isFalse()
+    }
+
+    @Test
+    fun interactionEventsAndDedupeMarkersAreStrictAndRecipientScoped() {
+        val nonce = "d".repeat(32)
+        val followId = PublicSocialActivity.interactionActivityId(PublicSocialActivityType.FOLLOW, nonce)
+        val likeId = PublicSocialActivity.interactionActivityId(PublicSocialActivityType.LIKE, nonce)
+        val follow = PublicSocialActivity(
+            id = followId,
+            schemaVersion = PublicSocialActivity.SCHEMA_VERSION,
+            targetId = "alice_123",
+            actorId = "bob_456",
+            actorName = PublicSocialActivity.PRIVATE_ACTOR_NAME,
+            type = PublicSocialActivityType.FOLLOW,
+            postAuthorId = "alice_123",
+            postId = "",
+            commentId = "",
+            parentCommentId = "",
+            createdAt = createdAt,
+            readAt = null
+        )
+        val like = follow.copy(
+            id = likeId,
+            actorName = "Bob",
+            type = PublicSocialActivityType.LIKE,
+            postId = postId
+        )
+
+        assertThat(follow.belongsTo("alice_123")).isTrue()
+        assertThat(follow.belongsTo("bob_456")).isFalse()
+        assertThat(like.belongsTo("alice_123")).isTrue()
+        assertThat(like.copy(commentId = commentId).belongsTo("alice_123")).isFalse()
+        assertThat(PublicSocialActivity.interactionActivityId(PublicSocialActivityType.FOLLOW, nonce))
+            .isEqualTo(followId)
+        assertThat(followId).isNotEqualTo(likeId)
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicSocialActivity.interactionActivityId(PublicSocialActivityType.LIKE, "bad")
+        }
+
+        val payload = PublicSocialActivityDedupe.toCreateMap(
+            actorId = "bob_456",
+            type = PublicSocialActivityType.LIKE,
+            targetId = "alice_123",
+            postId = postId,
+            activityId = likeId
+        )
+        assertThat(payload.keys).containsExactly(
+            "schemaVersion", "actorId", "type", "targetId", "postId", "activityId", "createdAt"
+        )
+        assertThat(payload["createdAt"]).isInstanceOf(FieldValue::class.java)
+        val dedupeId = PublicSocialActivityDedupe.eventKey(PublicSocialActivityType.LIKE, "alice_123", postId)
+        val stored = PublicSocialActivityDedupe.fromStoredFields(
+            dedupeId,
+            payload + ("createdAt" to createdAt)
+        )
+        assertThat(stored.belongsTo("bob_456", dedupeId)).isTrue()
+        assertThat(stored.belongsTo("alice_123", dedupeId)).isFalse()
+        assertThat(stored.copy(activityId = followId).belongsTo("bob_456", dedupeId)).isFalse()
     }
 
     @Test
@@ -138,7 +200,7 @@ class PublicSocialActivityTest {
             PublicSocialActivity.fromStoredFields(valid.id, storedFields(valid) + ("privateText" to "secret"))
         }
         assertThrows(IllegalStateException::class.java) {
-            PublicSocialActivity.fromStoredFields(valid.id, storedFields(valid) + ("type" to "LIKE"))
+            PublicSocialActivity.fromStoredFields(valid.id, storedFields(valid) + ("type" to "UNKNOWN"))
         }
         assertThrows(IllegalArgumentException::class.java) {
             PublicSocialActivity.fromStoredFields(valid.id, storedFields(valid) + ("readAt" to "yesterday"))

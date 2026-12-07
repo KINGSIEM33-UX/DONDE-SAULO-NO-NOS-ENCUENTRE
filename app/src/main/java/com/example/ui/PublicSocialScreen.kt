@@ -97,6 +97,7 @@ import com.example.data.PublicProfileDetailStatus
 import com.example.data.PublicSocialActivity
 import com.example.data.PublicSocialActivityState
 import com.example.data.PublicSocialActivityStatus
+import com.example.data.PublicSocialActivityType
 import java.text.DateFormat
 
 private enum class PublicSocialMode { FOLLOWING, DISCOVER, SAVED, ACTIVITY }
@@ -485,8 +486,15 @@ fun PublicSocialScreen(
                 onRetry = viewModel::retryPublicSocialActivity,
                 onOpen = { item ->
                     viewModel.markPublicSocialActivityRead(item.id)
-                    selectedProfilePostId = item.postId
-                    selectedProfileUserId = item.postAuthorId
+                    if (item.type == PublicSocialActivityType.FOLLOW) {
+                        selectedProfilePostId = null
+                        selectedProfileUserId = item.actorId.takeIf {
+                            item.actorName != PublicSocialActivity.PRIVATE_ACTOR_NAME
+                        }
+                    } else {
+                        selectedProfilePostId = item.postId
+                        selectedProfileUserId = item.postAuthorId
+                    }
                 }
             )
         } else if (mode == PublicSocialMode.SAVED) {
@@ -812,7 +820,7 @@ internal fun ColumnScope.PublicSocialActivityList(
         PublicSocialActivityStatus.READY -> {
             state.message?.let { SocialInfoCard(it) }
             if (state.items.isEmpty()) {
-                SocialInfoCard("Todavía no tienes actividad. Los comentarios y respuestas públicas aparecerán aquí.")
+                SocialInfoCard("Todavía no tienes actividad. Los comentarios, las respuestas, los nuevos seguidores y los Me gusta aparecerán aquí.")
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().weight(1f).testTag("public_activity_list"),
@@ -848,16 +856,35 @@ internal fun ColumnScope.PublicSocialActivityList(
                                 }
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(
-                                        if (item.type == com.example.data.PublicSocialActivityType.COMMENT) {
-                                            "@${item.actorName} comentó tu publicación"
-                                        } else {
-                                            "@${item.actorName} respondió a un comentario tuyo"
+                                        when (item.type) {
+                                            PublicSocialActivityType.COMMENT -> "@${item.actorName} comentó tu publicación"
+                                            PublicSocialActivityType.REPLY -> "@${item.actorName} respondió a un comentario tuyo"
+                                            PublicSocialActivityType.FOLLOW -> if (
+                                                item.actorName == PublicSocialActivity.PRIVATE_ACTOR_NAME
+                                            ) {
+                                                "Alguien ha empezado a seguirte"
+                                            } else {
+                                                "@${item.actorName} ha empezado a seguirte"
+                                            }
+                                            PublicSocialActivityType.LIKE -> if (
+                                                item.actorName == PublicSocialActivity.PRIVATE_ACTOR_NAME
+                                            ) {
+                                                "A alguien le gusta tu publicación"
+                                            } else {
+                                                "@${item.actorName} ha indicado que le gusta tu publicación"
+                                            }
                                         },
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        if (item.id in state.busyIds) "Marcando como leído…" else "Toca para abrir la publicación",
+                                        when {
+                                            item.id in state.busyIds -> "Marcando como leído…"
+                                            item.type == PublicSocialActivityType.FOLLOW &&
+                                                item.actorName == PublicSocialActivity.PRIVATE_ACTOR_NAME -> "Identidad privada"
+                                            item.type == PublicSocialActivityType.FOLLOW -> "Toca para ver el perfil"
+                                            else -> "Toca para abrir la publicación"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

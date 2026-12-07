@@ -2439,6 +2439,26 @@ function validPublicSocialActivityPayload({
   };
 }
 
+function validPublicSocialActivityDedupePayload({
+  actorId,
+  type,
+  targetId,
+  postId = "",
+  activityId,
+  ...overrides
+}) {
+  return {
+    schemaVersion: 1,
+    actorId,
+    type,
+    targetId,
+    postId,
+    activityId,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
 function createPublicPostCommentWithActivity(db, commentRef, commentPayload, activity) {
   const { postId, parentCommentId } = publicPostCommentLocation(commentRef);
   const indexRef = publicPostCommentIndexRef(db, postId, parentCommentId, commentRef.id);
@@ -3742,6 +3762,177 @@ test("Public social activity is private, linked to comments, and only owners may
       .collection("public_comments").doc(mismatchedCommentId).get();
     assert.equal(missingComment.exists, false);
   });
+});
+
+test("Private follow/like activity is atomic, deduplicated, block-aware, and actor-scoped", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  await seedPublicCommentUser(aliceDb, ALICE_UID, "Alice");
+  const postRef = aliceDb.collection("public_posts").doc(PUBLIC_POST_ID);
+  await assertSucceeds(postRef.set(validPublicPostPayload(ALICE_UID, "Alice")));
+
+  const followRef = bobDb.collection("social_graph").doc(BOB_UID)
+    .collection("following").doc(ALICE_UID);
+  const followId = `public_activity_follow_${crypto.randomBytes(16).toString("hex")}`;
+  const followKey = `follow_${ALICE_UID}`;
+  const followDedupeRef = bobDb.collection("social_activity_dedupes").doc(BOB_UID)
+    .collection("events").doc(followKey);
+  const followBatch = bobDb.batch();
+  followBatch.set(followRef, {
+    followerId: BOB_UID,
+    followedId: ALICE_UID,
+    followedUsername: "Alice",
+    followedAvatarUrl: "",
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+  });
+  followBatch.set(publicSocialActivityRef(bobDb, ALICE_UID, followId), validPublicSocialActivityPayload({
+    targetId: ALICE_UID,
+    actorId: BOB_UID,
+    actorName: "alguien",
+    type: "FOLLOW",
+    postAuthorId: ALICE_UID,
+    postId: "",
+    commentId: "",
+  }));
+  followBatch.set(followDedupeRef, validPublicSocialActivityDedupePayload({
+    actorId: BOB_UID,
+    type: "FOLLOW",
+    targetId: ALICE_UID,
+    activityId: followId,
+  }));
+  await assertSucceeds(followBatch.commit());
+  assert.equal((await assertSucceeds(followDedupeRef.get())).get("activityId"), followId);
+  await assertFails(aliceDb.collection("social_activity_dedupes").doc(BOB_UID)
+    .collection("events").doc(followKey).get());
+  await assertFails(bobDb.collection("social_activity_dedupes").doc(BOB_UID)
+    .collection("events").get());
+  await assertFails(anonymousDb.collection("social_activity_dedupes").doc(BOB_UID)
+    .collection("events").doc(followKey).get());
+  await assertFails(followDedupeRef.update({ activityId: "forged" }));
+  await assertFails(followDedupeRef.delete());
+  assert.equal((await assertSucceeds(aliceDb.collection("social_notifications").doc(ALICE_UID)
+    .collection("items").orderBy("createdAt", "desc").limit(50).get())).size, 1);
+  await assertFails(bobDb.collection("social_notifications").doc(ALICE_UID)
+    .collection("items").orderBy("createdAt", "desc").limit(50).get());
+
+  await assertSucceeds(followRef.delete());
+  const repeatedFollowId = `public_activity_follow_${crypto.randomBytes(16).toString("hex")}`;
+  const repeatedFollow = bobDb.batch();
+  repeatedFollow.set(followRef, {
+    followerId: BOB_UID,
+    followedId: ALICE_UID,
+    followedUsername: "Alice",
+    followedAvatarUrl: "",
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+  });
+  repeatedFollow.set(publicSocialActivityRef(bobDb, ALICE_UID, repeatedFollowId), validPublicSocialActivityPayload({
+    targetId: ALICE_UID,
+    actorId: BOB_UID,
+    actorName: "alguien",
+    type: "FOLLOW",
+    postAuthorId: ALICE_UID,
+    postId: "",
+    commentId: "",
+  }));
+  repeatedFollow.set(followDedupeRef, validPublicSocialActivityDedupePayload({
+    actorId: BOB_UID,
+    type: "FOLLOW",
+    targetId: ALICE_UID,
+    activityId: repeatedFollowId,
+  }));
+  await assertFails(repeatedFollow.commit());
+  assert.equal((await assertSucceeds(followRef.get())).exists, false);
+
+  const blockRef = bobDb.collection("social_graph").doc(BOB_UID)
+    .collection("blocked").doc(ALICE_UID);
+  await assertSucceeds(blockRef.set(validPublicAccountBlockPayload(BOB_UID, ALICE_UID, "Alice")));
+  const bobLikeRef = bobDb.collection("public_posts").doc(PUBLIC_POST_ID).collection("likes").doc(BOB_UID);
+  const likeKey = `like_${PUBLIC_POST_ID}`;
+  const likeDedupeRef = bobDb.collection("social_activity_dedupes").doc(BOB_UID)
+    .collection("events").doc(likeKey);
+  const likeId = `public_activity_like_${crypto.randomBytes(16).toString("hex")}`;
+  const blockedLike = bobDb.batch();
+  blockedLike.set(bobLikeRef, validPublicPostLikePayload(BOB_UID, PUBLIC_POST_ID));
+  blockedLike.set(publicSocialActivityRef(bobDb, ALICE_UID, likeId), validPublicSocialActivityPayload({
+    targetId: ALICE_UID,
+    actorId: BOB_UID,
+    actorName: "alguien",
+    type: "LIKE",
+    postAuthorId: ALICE_UID,
+    postId: PUBLIC_POST_ID,
+    commentId: "",
+  }));
+  blockedLike.set(likeDedupeRef, validPublicSocialActivityDedupePayload({
+    actorId: BOB_UID,
+    type: "LIKE",
+    targetId: ALICE_UID,
+    postId: PUBLIC_POST_ID,
+    activityId: likeId,
+  }));
+  await assertFails(blockedLike.commit());
+  await assertSucceeds(blockRef.delete());
+
+  const forgedNameId = `public_activity_like_${crypto.randomBytes(16).toString("hex")}`;
+  const forgedNameBatch = bobDb.batch();
+  forgedNameBatch.set(bobLikeRef, validPublicPostLikePayload(BOB_UID, PUBLIC_POST_ID));
+  forgedNameBatch.set(publicSocialActivityRef(bobDb, ALICE_UID, forgedNameId), validPublicSocialActivityPayload({
+    targetId: ALICE_UID,
+    actorId: BOB_UID,
+    actorName: "Bob",
+    type: "LIKE",
+    postAuthorId: ALICE_UID,
+    postId: PUBLIC_POST_ID,
+    commentId: "",
+  }));
+  forgedNameBatch.set(likeDedupeRef, validPublicSocialActivityDedupePayload({
+    actorId: BOB_UID,
+    type: "LIKE",
+    targetId: ALICE_UID,
+    postId: PUBLIC_POST_ID,
+    activityId: forgedNameId,
+  }));
+  await assertFails(forgedNameBatch.commit());
+
+  const likeBatch = bobDb.batch();
+  likeBatch.set(bobLikeRef, validPublicPostLikePayload(BOB_UID, PUBLIC_POST_ID));
+  likeBatch.set(publicSocialActivityRef(bobDb, ALICE_UID, likeId), validPublicSocialActivityPayload({
+    targetId: ALICE_UID,
+    actorId: BOB_UID,
+    actorName: "alguien",
+    type: "LIKE",
+    postAuthorId: ALICE_UID,
+    postId: PUBLIC_POST_ID,
+    commentId: "",
+  }));
+  likeBatch.set(likeDedupeRef, validPublicSocialActivityDedupePayload({
+    actorId: BOB_UID,
+    type: "LIKE",
+    targetId: ALICE_UID,
+    postId: PUBLIC_POST_ID,
+    activityId: likeId,
+  }));
+  await assertSucceeds(likeBatch.commit());
+  assert.equal((await assertSucceeds(aliceDb.collection("social_notifications").doc(ALICE_UID)
+    .collection("items").orderBy("createdAt", "desc").limit(50).get())).size, 2);
+  const aliceOwnLikeRef = aliceDb.collection("public_posts").doc(PUBLIC_POST_ID).collection("likes").doc(ALICE_UID);
+  await assertSucceeds(aliceOwnLikeRef.set(validPublicPostLikePayload(ALICE_UID, PUBLIC_POST_ID)));
+  assert.equal((await assertSucceeds(aliceDb.collection("social_notifications").doc(ALICE_UID)
+    .collection("items").orderBy("createdAt", "desc").limit(50).get())).size, 2);
+
+  const forgedId = `public_activity_like_${crypto.randomBytes(16).toString("hex")}`;
+  await assertFails(publicSocialActivityRef(eveDb, ALICE_UID, forgedId).set(validPublicSocialActivityPayload({
+    targetId: ALICE_UID,
+    actorId: EVE_UID,
+    actorName: "alguien",
+    type: "LIKE",
+    postAuthorId: ALICE_UID,
+    postId: PUBLIC_POST_ID,
+    commentId: "",
+  })));
+  await assertFails(aliceDb.collection("social_activity_dedupes").doc(BOB_UID)
+    .collection("events").doc(likeKey).get());
 });
 
 test("Public post comment indexes expose only metadata and protect individual bodies and author-only edits", async () => {

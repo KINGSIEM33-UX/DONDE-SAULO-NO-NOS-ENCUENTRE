@@ -73,4 +73,62 @@ class PublicSocialActivityUiTest {
             assertThat(openedActivity.get()).isEqualTo(activity)
         }
     }
+
+    @Test
+    fun followAndLikeItemsUsePrivateAwareCopyAndDistinctNavigationHints() {
+        val postId = "public_post_${"a".repeat(32)}"
+        val nonce = "d".repeat(32)
+        val follow = PublicSocialActivity(
+            id = PublicSocialActivity.interactionActivityId(PublicSocialActivityType.FOLLOW, nonce),
+            schemaVersion = PublicSocialActivity.SCHEMA_VERSION,
+            targetId = "alice_123",
+            actorId = "bob_456",
+            actorName = "Bob",
+            type = PublicSocialActivityType.FOLLOW,
+            postAuthorId = "alice_123",
+            postId = "",
+            commentId = "",
+            parentCommentId = "",
+            createdAt = Timestamp(100, 0),
+            readAt = null
+        )
+        val privateFollow = follow.copy(
+            id = PublicSocialActivity.interactionActivityId(PublicSocialActivityType.FOLLOW, "e".repeat(32)),
+            actorId = "carol_789",
+            actorName = PublicSocialActivity.PRIVATE_ACTOR_NAME
+        )
+        val like = follow.copy(
+            id = PublicSocialActivity.interactionActivityId(PublicSocialActivityType.LIKE, "f".repeat(32)),
+            actorName = "Eve",
+            type = PublicSocialActivityType.LIKE,
+            postId = postId
+        )
+        val openedActivity = AtomicReference<PublicSocialActivity?>(null)
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                Column(Modifier.fillMaxSize()) {
+                    PublicSocialActivityList(
+                        state = PublicSocialActivityState(
+                            status = PublicSocialActivityStatus.READY,
+                            items = listOf(follow, privateFollow, like)
+                        ),
+                        onRetry = {},
+                        onOpen = openedActivity::set
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithText("@Bob ha empezado a seguirte").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Alguien ha empezado a seguirte").assertIsDisplayed()
+        composeTestRule.onNodeWithText("@Eve ha indicado que le gusta tu publicación").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Toca para ver el perfil").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Identidad privada").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("public_activity_item_${like.id}").performClick()
+
+        composeTestRule.runOnIdle {
+            assertThat(openedActivity.get()).isEqualTo(like)
+        }
+    }
 }
