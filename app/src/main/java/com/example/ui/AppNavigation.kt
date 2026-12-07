@@ -120,6 +120,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Explore
@@ -2229,6 +2231,19 @@ fun SettingsScreen(
     val coroutineScope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val analyticsEnabled by viewModel.analyticsEnabled.collectAsStateWithLifecycle()
+    val currentUserId by viewModel.currentUserId.collectAsStateWithLifecycle()
+    val exportState by viewModel.ownSocialDataExportState.collectAsStateWithLifecycle()
+    var pendingExportUserId by remember { mutableStateOf<String?>(null) }
+    var showExportConfirmation by remember { mutableStateOf(false) }
+    val createExportDocument = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val expectedUserId = pendingExportUserId
+        pendingExportUserId = null
+        if (uri != null && expectedUserId != null) {
+            viewModel.exportOwnSocialDataToUri(uri, expectedUserId, context.contentResolver)
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -2560,8 +2575,120 @@ fun SettingsScreen(
         }
 
         item {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(24.dp)),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(24.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Exportación parcial de datos sociales",
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Incluye tu nombre de usuario, biografía, estado del perfil público y hasta 60 publicaciones públicas propias (texto y fechas).",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "No incluye imágenes ni vídeos, mensajes, grupos, comentarios, likes, seguidores, correo ni datos bíblicos. No es una copia completa ni se puede importar.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "El archivo se guardará solo en la ubicación que elijas; no se compartirá automáticamente.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    if (userLoggedIn) {
+                        Button(
+                            onClick = {
+                                currentUserId?.let { uid ->
+                                    pendingExportUserId = uid
+                                    showExportConfirmation = true
+                                }
+                            },
+                            enabled = currentUserId != null && !exportState.isExporting,
+                            modifier = Modifier.fillMaxWidth().testTag("own_social_data_export_button")
+                        ) {
+                            if (exportState.isExporting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Preparando archivo…")
+                            } else {
+                                Text("Exportar a JSON")
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Inicia sesión para exportar tus datos sociales.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                        )
+                    }
+                    exportState.message?.let { message ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (exportState.succeeded) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
             Spacer(modifier = Modifier.height(80.dp))
         }
+    }
+
+    if (showExportConfirmation) {
+        AlertDialog(
+            onDismissRequest = {
+                showExportConfirmation = false
+                pendingExportUserId = null
+            },
+            title = { Text("Revisar la exportación") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Se creará un JSON parcial con tu perfil social y hasta 60 publicaciones públicas propias.")
+                    Text("No contiene medios, correo, mensajes, grupos ni datos de otras personas; tampoco es importable.")
+                    Text("Elige dónde guardarlo. La aplicación volverá a comprobar que sigues en la misma cuenta antes de escribir.")
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (pendingExportUserId != null) {
+                            createExportDocument.launch("adora-datos-sociales.json")
+                            showExportConfirmation = false
+                        }
+                    },
+                    enabled = pendingExportUserId != null
+                ) { Text("Elegir ubicación") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showExportConfirmation = false
+                        pendingExportUserId = null
+                    }
+                ) { Text("Cancelar") }
+            }
+        )
     }
 }
 

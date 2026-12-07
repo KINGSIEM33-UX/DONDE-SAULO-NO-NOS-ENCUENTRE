@@ -1910,6 +1910,137 @@ class SocialRepository(
         }
     }
 
+    suspend fun createOwnSocialDataExport(
+        expectedUserId: String = requireUserId()
+    ): Result<OwnSocialDataExport> {
+        val cleanUserId = requireValidSocialDocumentId(expectedUserId, "La cuenta no es válida")
+        return try {
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+
+            val privateProfileSnapshot = db.collection(USERS_COLLECTION)
+                .document(cleanUserId)
+                .get(Source.SERVER)
+                .await()
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val privateProfile = if (!privateProfileSnapshot.exists()) {
+                null
+            } else {
+                privateProfileSnapshot.toObject(
+                    UserProfile::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )?.also { profile ->
+                    check(profile.id == cleanUserId && profile.userId == cleanUserId) {
+                        "El perfil no pertenece a la cuenta autenticada"
+                    }
+                    check(profile.username.length <= PublicProfile.MAX_USERNAME_LENGTH &&
+                        profile.bio.length <= PublicProfile.MAX_BIO_LENGTH
+                    ) { "El perfil contiene campos no válidos para exportar" }
+                } ?: error("El perfil propio no se puede validar")
+            }
+
+            val publicProfileSnapshot = db.collection(PUBLIC_PROFILES_COLLECTION)
+                .document(cleanUserId)
+                .get(Source.SERVER)
+                .await()
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val publicProfile = if (!publicProfileSnapshot.exists()) {
+                null
+            } else {
+                publicProfileSnapshot.toObject(
+                    PublicProfile::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )?.takeIf { it.belongsTo(cleanUserId) }
+                    ?: error("El perfil público propio no se puede validar")
+            }
+            check(publicProfile == null || privateProfile != null) {
+                "El perfil público no corresponde a un perfil privado disponible"
+            }
+
+            val feedIndexSnapshot = db.collection(PUBLIC_FEED_INDEXES_COLLECTION)
+                .document(cleanUserId)
+                .get(Source.SERVER)
+                .await()
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val feedIndex = feedIndexSnapshot.toPublicFeedIndexOrNull(cleanUserId)
+            val indexedPostIds = feedIndex?.postIds.orEmpty()
+            check(indexedPostIds.size <= OwnSocialDataExport.MAX_PUBLIC_POSTS) {
+                "El índice propio de publicaciones supera el límite permitido"
+            }
+
+            val postSnapshots = coroutineScope {
+                indexedPostIds.map { postId ->
+                    async {
+                        check(requireUserId() == cleanUserId) {
+                            "La cuenta autenticada cambió; vuelve a intentarlo"
+                        }
+                        val snapshot = db.collection(PUBLIC_POSTS_COLLECTION)
+                            .document(postId)
+                            .get(Source.SERVER)
+                            .await()
+                        check(requireUserId() == cleanUserId) {
+                            "La cuenta autenticada cambió; vuelve a intentarlo"
+                        }
+                        postId to snapshot
+                    }
+                }.awaitAll()
+            }
+
+            var omittedPostReferenceCount = 0
+            val exportedPosts = postSnapshots.mapNotNull { (postId, snapshot) ->
+                if (!snapshot.exists()) {
+                    omittedPostReferenceCount++
+                    null
+                } else {
+                    val post = snapshot.toValidPublicPost(postId)
+                    if (post.authorId != cleanUserId) {
+                        omittedPostReferenceCount++
+                        null
+                    } else {
+                        val createdAt = post.createdAt?.toDate()?.time
+                            ?: error("Una publicación propia no tiene fecha de creación válida")
+                        val updatedAt = post.updatedAt?.toDate()?.time
+                            ?: error("Una publicación propia no tiene fecha de actualización válida")
+                        val mediaType = when {
+                            post.imagePath.isNotBlank() -> OwnSocialDataExportPost.MEDIA_IMAGE
+                            post.videoPath.isNotBlank() -> OwnSocialDataExportPost.MEDIA_VIDEO
+                            else -> OwnSocialDataExportPost.MEDIA_NONE
+                        }
+                        OwnSocialDataExportPost(
+                            postId = post.id,
+                            text = post.text,
+                            visibility = post.visibility,
+                            createdAtEpochMillis = createdAt,
+                            updatedAtEpochMillis = updatedAt,
+                            mediaType = mediaType
+                        )
+                    }
+                }
+            }
+
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            Result.success(
+                OwnSocialDataExport(
+                    schemaVersion = OwnSocialDataExport.CURRENT_SCHEMA_VERSION,
+                    exportedAtEpochMillis = System.currentTimeMillis(),
+                    profile = privateProfile?.let {
+                        OwnSocialDataExportProfile(
+                            username = it.username,
+                            bio = it.bio,
+                            publicProfileEnabled = publicProfile != null
+                        )
+                    },
+                    publicPosts = exportedPosts,
+                    omittedPostReferenceCount = omittedPostReferenceCount
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "own_social_data_export")
+            Result.failure(e)
+        }
+    }
+
     suspend fun getPublicPostById(
         postId: String,
         expectedAuthorId: String,

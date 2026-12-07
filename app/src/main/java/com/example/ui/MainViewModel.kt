@@ -165,6 +165,12 @@ data class PublicPostLikeState(
     val message: String? = null
 )
 
+data class OwnSocialDataExportUiState(
+    val isExporting: Boolean = false,
+    val message: String? = null,
+    val succeeded: Boolean = false
+)
+
 class MainViewModel(
     private val repository: Repository,
     private val socialRepository: SocialRepository? = repository.firestore?.let { SocialRepository(it) },
@@ -221,6 +227,7 @@ class MainViewModel(
     val savedPostsState = MutableStateFlow(SavedPostsState())
     val publicPostCommentsStates = MutableStateFlow<Map<String, PublicPostCommentsState>>(emptyMap())
     val publicContentReportState = MutableStateFlow(PublicContentReportState())
+    val ownSocialDataExportState = MutableStateFlow(OwnSocialDataExportUiState())
     val publicProfileSearchState = MutableStateFlow(PublicProfileSearchState())
     val publicProfileDetailState = MutableStateFlow(PublicProfileDetailState())
     val publicSocialActivityState = MutableStateFlow(PublicSocialActivityState())
@@ -301,6 +308,7 @@ class MainViewModel(
     private var publicPostCommentsOlder: List<PublicPostComment> = emptyList()
     private var publicPostCommentsHasStartedPagination = false
     private var publicContentReportSessionGeneration = 0L
+    private var ownSocialDataExportJob: Job? = null
     private var publicPostEditSessionGeneration = 0L
     private var publicFeedObservedAuthors: List<String>? = null
     private var publicFeedObserverGeneration = 0L
@@ -346,6 +354,7 @@ class MainViewModel(
             currentAuthDisplayName = user.displayName
             currentAuthPhotoUrl = user.photoUrl?.toString()
             if (!isSameActiveRealSession) {
+                clearOwnSocialDataExportState()
                 followingActionSessionGeneration++
                 publicFollowingActionOwnership.clear()
                 onAuthenticatedSessionStarted(
@@ -356,6 +365,7 @@ class MainViewModel(
                 )
             }
         } else {
+            clearOwnSocialDataExportState()
             val wasAuthenticated = isUserLoggedIn.value ||
                 currentUserId.value != null ||
                 socialSyncState.value.origin == DataOrigin.CLOUD_REAL
@@ -6342,6 +6352,89 @@ class MainViewModel(
         viewModelScope.launch { repository.preferences.setTextPaddingDp(clamped) }
     }
 
+    private fun clearOwnSocialDataExportState() {
+        ownSocialDataExportJob?.cancel()
+        ownSocialDataExportJob = null
+        ownSocialDataExportState.value = OwnSocialDataExportUiState()
+    }
+
+    fun exportOwnSocialDataToUri(
+        uri: Uri,
+        expectedUserId: String,
+        contentResolver: ContentResolver
+    ) {
+        val cleanUserId = expectedUserId.trim()
+        val sessionIsCurrent = {
+            cleanUserId.isNotBlank() &&
+                currentUserId.value == cleanUserId &&
+                FirebaseAuth.getInstance().currentUser?.uid == cleanUserId
+        }
+        if (!sessionIsCurrent()) {
+            ownSocialDataExportState.value = OwnSocialDataExportUiState(
+                message = "La sesión cambió; inicia de nuevo la exportación."
+            )
+            return
+        }
+        val repo = socialRepository
+        if (repo == null) {
+            ownSocialDataExportState.value = OwnSocialDataExportUiState(
+                message = "La exportación social no está disponible en esta configuración."
+            )
+            return
+        }
+        if (ownSocialDataExportState.value.isExporting) return
+
+        ownSocialDataExportJob?.cancel()
+        ownSocialDataExportState.value = OwnSocialDataExportUiState(isExporting = true)
+        ownSocialDataExportJob = viewModelScope.launch(Dispatchers.IO) {
+            var destinationMayExist = false
+            try {
+                val export = repo.createOwnSocialDataExport(cleanUserId).getOrThrow()
+                check(sessionIsCurrent()) { "La sesión cambió; vuelve a intentarlo" }
+                val bytes = export.toPrettyJson().toByteArray(Charsets.UTF_8)
+                check(bytes.size <= 512 * 1024) {
+                    "El archivo de exportación supera el tamaño permitido"
+                }
+                check(sessionIsCurrent()) { "La sesión cambió; vuelve a intentarlo" }
+
+                destinationMayExist = true
+                val output = contentResolver.openOutputStream(uri, "wt")
+                    ?: error("No se pudo abrir el archivo elegido")
+                output.use { stream ->
+                    stream.write(bytes)
+                    stream.flush()
+                }
+                check(sessionIsCurrent()) { "La sesión cambió durante la exportación" }
+                destinationMayExist = false
+                if (sessionIsCurrent()) {
+                    ownSocialDataExportState.value = OwnSocialDataExportUiState(
+                        message = "Archivo JSON guardado en la ubicación elegida.",
+                        succeeded = true
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                if (destinationMayExist) {
+                    runCatching { contentResolver.delete(uri, null, null) }
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                val cleanupCount = if (destinationMayExist) {
+                    runCatching { contentResolver.delete(uri, null, null) }.getOrDefault(0)
+                } else 0
+                if (currentUserId.value == cleanUserId) {
+                    val currentSession = sessionIsCurrent()
+                    val message = when {
+                        !currentSession && cleanupCount <= 0 ->
+                            "La sesión cambió. Comprueba si quedó un archivo parcial y elimínalo."
+                        !currentSession -> "La sesión cambió; se canceló la exportación."
+                        else -> "No se pudo preparar o guardar el archivo. Comprueba la conexión y vuelve a intentarlo."
+                    }
+                    ownSocialDataExportState.value = OwnSocialDataExportUiState(message = message)
+                }
+            }
+        }
+    }
+
     fun handleSyncWithFirebase() {
         val uid = currentUserId.value
         val repo = socialRepository
@@ -6355,6 +6448,7 @@ class MainViewModel(
     }
 
     fun handleLogout() {
+        clearOwnSocialDataExportState()
         repository.logout()
         GeminiClient.resetSessions()
         currentUserId.value = null
