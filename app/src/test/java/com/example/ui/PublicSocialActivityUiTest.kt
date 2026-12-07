@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -15,6 +16,7 @@ import com.example.data.PublicSocialActivityType
 import com.example.ui.theme.MyApplicationTheme
 import com.google.common.truth.Truth.assertThat
 import com.google.firebase.Timestamp
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Rule
 import org.junit.Test
@@ -57,6 +59,7 @@ class PublicSocialActivityUiTest {
                             items = listOf(activity)
                         ),
                         onRetry = {},
+                        onLoadMore = {},
                         onOpen = openedActivity::set
                     )
                 }
@@ -114,6 +117,7 @@ class PublicSocialActivityUiTest {
                             items = listOf(follow, privateFollow, like)
                         ),
                         onRetry = {},
+                        onLoadMore = {},
                         onOpen = openedActivity::set
                     )
                 }
@@ -130,5 +134,53 @@ class PublicSocialActivityUiTest {
         composeTestRule.runOnIdle {
             assertThat(openedActivity.get()).isEqualTo(like)
         }
+    }
+
+    @Test
+    fun activityLoadMoreButtonShowsDisabledProgressState() {
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                Column(Modifier.fillMaxSize()) {
+                    PublicSocialActivityList(
+                        state = PublicSocialActivityState(
+                            status = PublicSocialActivityStatus.READY,
+                            hasMore = true,
+                            isLoadingMore = true
+                        ),
+                        onRetry = {},
+                        onLoadMore = {},
+                        onOpen = {}
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithText("Cargando actividad…").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("public_activity_load_more")
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+    }
+
+    @Test
+    fun activityLoadMoreButtonInvokesItsCallback() {
+        val calls = AtomicInteger(0)
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                Column(Modifier.fillMaxSize()) {
+                    PublicSocialActivityList(
+                        state = PublicSocialActivityState(
+                            status = PublicSocialActivityStatus.READY,
+                            hasMore = true
+                        ),
+                        onRetry = {},
+                        onLoadMore = { calls.incrementAndGet() },
+                        onOpen = {}
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithTag("public_activity_load_more").performClick()
+        composeTestRule.runOnIdle { assertThat(calls.get()).isEqualTo(1) }
     }
 }

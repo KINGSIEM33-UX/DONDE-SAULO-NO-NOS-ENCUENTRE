@@ -27,6 +27,15 @@ class PublicSocialActivityTest {
         readAt = null
     )
 
+    private fun commentActivity(hex: Char, seconds: Long): PublicSocialActivity {
+        val id = "public_comment_${hex.toString().repeat(32)}"
+        return validCommentActivity().copy(
+            id = PublicSocialActivity.activityId(PublicSocialActivityType.COMMENT, id),
+            commentId = id,
+            createdAt = Timestamp(seconds, 0)
+        )
+    }
+
     private fun storedFields(
         activity: PublicSocialActivity = validCommentActivity()
     ): Map<String, Any?> = mapOf(
@@ -225,6 +234,49 @@ class PublicSocialActivityTest {
         )
 
         assertThat(state.unreadCount).isEqualTo(1)
+        assertThat(state.isUnread(unread)).isTrue()
+        val locallyRead = state.copy(locallyReadIds = setOf(unread.id))
+        assertThat(locallyRead.isUnread(unread)).isFalse()
+        assertThat(locallyRead.unreadCount).isEqualTo(0)
         assertThat(PublicSocialActivity.PAGE_SIZE).isEqualTo(50)
+    }
+
+    @Test
+    fun pagesMergeWithoutDuplicatesInFirestoreOrderAndPreferRecentSnapshots() {
+        val sameTimestampFirst = commentActivity('a', 100)
+        val sameTimestampSecond = commentActivity('b', 100)
+        val staleDuplicate = sameTimestampSecond.copy(actorName = "OldName", createdAt = Timestamp(99, 0))
+        val recentDuplicate = sameTimestampSecond.copy(actorName = "NewName")
+
+        val merged = mergePublicSocialActivityPages(
+            recentItems = listOf(recentDuplicate),
+            olderItems = listOf(sameTimestampSecond, staleDuplicate, sameTimestampFirst)
+        )
+
+        assertThat(merged.map { it.id }).containsExactly(sameTimestampFirst.id, sameTimestampSecond.id).inOrder()
+        assertThat(merged.single { it.id == sameTimestampSecond.id }.actorName).isEqualTo("NewName")
+    }
+
+    @Test
+    fun newlyArrivedRecentEventsDoNotDiscardItemsShiftedOutOfTheLivePage() {
+        val oldest = commentActivity('a', 1)
+        val shifted = commentActivity('b', 2)
+        val retainedRecent = commentActivity('c', 3)
+        val newEvent = commentActivity('d', 4)
+
+        val retainedOlder = preserveShiftedOutPublicSocialActivity(
+            previousRecentItems = listOf(retainedRecent, shifted),
+            newRecentItems = listOf(newEvent, retainedRecent),
+            previousOlderItems = listOf(oldest, shifted)
+        )
+        val merged = mergePublicSocialActivityPages(
+            recentItems = listOf(newEvent, retainedRecent),
+            olderItems = retainedOlder
+        )
+
+        assertThat(merged.map { it.id }).containsExactly(
+            newEvent.id, retainedRecent.id, shifted.id, oldest.id
+        ).inOrder()
+        assertThat(merged.map { it.id }.toSet()).hasSize(merged.size)
     }
 }

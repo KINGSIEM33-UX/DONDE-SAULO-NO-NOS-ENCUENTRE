@@ -898,25 +898,83 @@ class SocialRepository(
             .mapLatest { snapshot -> snapshot.toPublicPostCommentsPage(userId, cleanPostId, cleanParentId, pageSize) }
     }
 
-    fun observePublicSocialActivity(userId: String = requireUserId()): Flow<List<PublicSocialActivity>> {
+    fun observePublicSocialActivity(
+        userId: String = requireUserId(),
+        pageSize: Int = PublicSocialActivity.PAGE_SIZE
+    ): Flow<PublicSocialActivityPage> {
         val cleanUid = userId.trim()
         check(cleanUid.isNotBlank() && cleanUid == requireUserId()) {
             "La cuenta autenticada cambió; vuelve a intentarlo"
         }
-        return db.collection(PublicSocialActivity.COLLECTION)
-            .document(cleanUid)
-            .collection(PublicSocialActivity.ITEMS_SUBCOLLECTION)
-            .orderBy("createdAt", Query.Direction.DESCENDING)
-            .limit(PublicSocialActivity.PAGE_SIZE.toLong())
-            .snapshots()
+        return publicSocialActivityQuery(cleanUid, pageSize)
+            .snapshots(MetadataChanges.INCLUDE)
             .mapLatest { snapshot ->
                 check(cleanUid == requireUserId()) { "La cuenta autenticada cambió; vuelve a intentarlo" }
-                snapshot.documents.mapNotNull { document ->
-                    runCatching {
-                        PublicSocialActivity.fromStoredFields(document.id, document.data.orEmpty())
-                    }.getOrNull()?.takeIf { it.belongsTo(cleanUid) }
-                }
+                snapshot.toPublicSocialActivityPage(cleanUid, pageSize)
             }
+    }
+
+    suspend fun fetchOlderPublicSocialActivityPage(
+        cursor: PublicSocialActivityCursor,
+        pageSize: Int = PublicSocialActivity.PAGE_SIZE
+    ): Result<PublicSocialActivityPage> {
+        return try {
+            val userId = requireUserId()
+            require(pageSize in 1..PublicSocialActivity.PAGE_SIZE) { "El tamaño de página no es válido" }
+            require(
+                cursor.userId == userId && cursor.pageSize == pageSize &&
+                    cursor.lastDocument.reference.parent.path == publicSocialActivityCollectionPath(userId)
+            ) { "El cursor ya no corresponde a la sesión o actividad activa" }
+
+            val snapshot = publicSocialActivityQuery(userId, pageSize)
+                .startAfter(cursor.lastDocument)
+                .get(Source.SERVER)
+                .await()
+            check(!snapshot.metadata.hasPendingWrites() && !snapshot.metadata.isFromCache) {
+                "La página no tiene una frontera de servidor estable; vuelve a intentarlo"
+            }
+            check(userId == requireUserId()) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            Result.success(snapshot.toPublicSocialActivityPage(userId, pageSize))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            handleFirestoreError(error, OperationType.LIST, PublicSocialActivity.COLLECTION)
+            Result.failure(error)
+        }
+    }
+
+    private fun publicSocialActivityQuery(userId: String, pageSize: Int): Query {
+        require(pageSize in 1..PublicSocialActivity.PAGE_SIZE) { "El tamaño de página no es válido" }
+        return publicSocialActivityCollection(userId)
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(pageSize.toLong())
+    }
+
+    private fun publicSocialActivityCollection(userId: String): CollectionReference =
+        db.collection(PublicSocialActivity.COLLECTION)
+            .document(userId)
+            .collection(PublicSocialActivity.ITEMS_SUBCOLLECTION)
+
+    private fun publicSocialActivityCollectionPath(userId: String): String =
+        "${PublicSocialActivity.COLLECTION}/$userId/${PublicSocialActivity.ITEMS_SUBCOLLECTION}"
+
+    private fun QuerySnapshot.toPublicSocialActivityPage(
+        userId: String,
+        pageSize: Int
+    ): PublicSocialActivityPage {
+        val stableServerBoundary = !metadata.hasPendingWrites() && !metadata.isFromCache
+        val activities = documents.mapNotNull { document ->
+            runCatching {
+                PublicSocialActivity.fromStoredFields(document.id, document.data.orEmpty())
+            }.getOrNull()?.takeIf { it.belongsTo(userId) }
+        }
+        val hasMore = stableServerBoundary && documents.size == pageSize
+        val nextCursor = if (hasMore) {
+            documents.lastOrNull()?.let { PublicSocialActivityCursor(userId, pageSize, it) }
+        } else {
+            null
+        }
+        return PublicSocialActivityPage(activities, nextCursor, hasMore)
     }
 
     suspend fun markPublicSocialActivityRead(

@@ -79,6 +79,8 @@ import com.example.data.PublicProfileSearchState
 import com.example.data.PublicSocialActivity
 import com.example.data.PublicSocialActivityState
 import com.example.data.PublicSocialActivityStatus
+import com.example.data.mergePublicSocialActivityPages
+import com.example.data.preserveShiftedOutPublicSocialActivity
 import com.example.data.effectivePublicFeedAuthors
 import com.example.data.mergePublicPostCommentPages
 import com.example.data.publicPostNewestFirstComparator
@@ -256,7 +258,11 @@ class MainViewModel(
     private var publicProfileDetailJob: Job? = null
     private var publicProfileDetailSessionGeneration = 0L
     private var publicSocialActivityObserverJob: Job? = null
+    private var publicSocialActivityLoadMoreJob: Job? = null
     private var publicSocialActivitySessionGeneration = 0L
+    private var publicSocialActivityRecentItems: List<PublicSocialActivity> = emptyList()
+    private var publicSocialActivityOlderItems: List<PublicSocialActivity> = emptyList()
+    private var publicSocialActivityHasStartedPagination = false
     private val publicSocialActivityMutationJobs = mutableSetOf<Job>()
     private val publicSocialActionJobs = mutableSetOf<Job>()
     private val publicFollowingActionJobs = mutableSetOf<Job>()
@@ -1635,10 +1641,19 @@ class MainViewModel(
         publicFeedObservedAuthors = null
     }
 
+    private fun clearPublicSocialActivityPagination() {
+        publicSocialActivityLoadMoreJob?.cancel()
+        publicSocialActivityLoadMoreJob = null
+        publicSocialActivityRecentItems = emptyList()
+        publicSocialActivityOlderItems = emptyList()
+        publicSocialActivityHasStartedPagination = false
+    }
+
     private fun stopPublicSocialActivityObserver() {
         publicSocialActivitySessionGeneration++
         publicSocialActivityObserverJob?.cancel()
         publicSocialActivityObserverJob = null
+        clearPublicSocialActivityPagination()
         publicSocialActivityMutationJobs.toList().forEach { it.cancel() }
         publicSocialActivityMutationJobs.clear()
         publicSocialActivityState.value = PublicSocialActivityState()
@@ -1647,6 +1662,9 @@ class MainViewModel(
     private fun startPublicSocialActivityObserver(uid: String) {
         val repository = socialRepository
         publicSocialActivityObserverJob?.cancel()
+        clearPublicSocialActivityPagination()
+        publicSocialActivityMutationJobs.toList().forEach { it.cancel() }
+        publicSocialActivityMutationJobs.clear()
         val generation = ++publicSocialActivitySessionGeneration
         publicSocialActivityState.value = if (repository == null) {
             PublicSocialActivityState(
@@ -1660,15 +1678,38 @@ class MainViewModel(
 
         val observer = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                repository.observePublicSocialActivity(uid).collect { items ->
+                repository.observePublicSocialActivity(uid).collect { page ->
                     if (!isCurrentPublicSocialActivityScope(uid, generation)) return@collect
-                    val busyIds = publicSocialActivityState.value.busyIds
-                        .filter { busyId -> items.any { it.id == busyId && it.isUnread } }
-                        .toSet()
-                    publicSocialActivityState.value = PublicSocialActivityState(
+                    val previousRecent = publicSocialActivityRecentItems
+                    if (publicSocialActivityHasStartedPagination) {
+                        publicSocialActivityOlderItems = preserveShiftedOutPublicSocialActivity(
+                            previousRecent,
+                            page.items,
+                            publicSocialActivityOlderItems
+                        )
+                    }
+                    publicSocialActivityRecentItems = page.items
+                    val mergedItems = mergePublicSocialActivityPages(
+                        publicSocialActivityRecentItems,
+                        publicSocialActivityOlderItems
+                    )
+                    val current = publicSocialActivityState.value
+                    val confirmedReadIds = mergedItems.filterNot { it.isUnread }.map { it.id }.toSet()
+                    val locallyReadIds = current.locallyReadIds - confirmedReadIds
+                    val busyIds = current.busyIds.filter { busyId ->
+                        mergedItems.any { it.id == busyId && current.isUnread(it) }
+                    }.toSet()
+                    publicSocialActivityState.value = current.copy(
                         status = PublicSocialActivityStatus.READY,
-                        items = items,
-                        busyIds = busyIds
+                        items = mergedItems,
+                        nextCursor = if (publicSocialActivityHasStartedPagination) {
+                            current.nextCursor
+                        } else {
+                            page.nextCursor
+                        },
+                        hasMore = if (publicSocialActivityHasStartedPagination) current.hasMore else page.hasMore,
+                        busyIds = busyIds,
+                        locallyReadIds = locallyReadIds
                     )
                 }
             } catch (cancelled: CancellationException) {
@@ -1676,7 +1717,8 @@ class MainViewModel(
             } catch (error: Exception) {
                 Log.w("MainViewModel", "Public social activity observer error: ${error.message}")
                 if (isCurrentPublicSocialActivityScope(uid, generation)) {
-                    publicSocialActivityState.value = publicSocialActivityState.value.copy(
+                    clearPublicSocialActivityPagination()
+                    publicSocialActivityState.value = PublicSocialActivityState(
                         status = PublicSocialActivityStatus.ERROR,
                         message = "No se pudo cargar la actividad. Comprueba la conexión y vuelve a intentarlo."
                     )
@@ -1695,12 +1737,75 @@ class MainViewModel(
         currentUserId.value?.let(::startPublicSocialActivityObserver)
     }
 
+    fun loadMorePublicSocialActivity() {
+        val uid = currentUserId.value ?: return
+        val repository = socialRepository ?: return
+        val state = publicSocialActivityState.value
+        val cursor = state.nextCursor ?: return
+        if (state.status != PublicSocialActivityStatus.READY || !state.hasMore || state.isLoadingMore) return
+        val generation = publicSocialActivitySessionGeneration
+        if (!isCurrentPublicSocialActivityScope(uid, generation) || publicSocialActivityLoadMoreJob?.isActive == true) {
+            return
+        }
+        publicSocialActivityHasStartedPagination = true
+        publicSocialActivityState.value = state.copy(isLoadingMore = true, message = null)
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repository.fetchOlderPublicSocialActivityPage(cursor)
+                if (!isCurrentPublicSocialActivityScope(uid, generation) ||
+                    publicSocialActivityState.value.nextCursor !== cursor
+                ) return@launch
+                result.onSuccess { page ->
+                    publicSocialActivityOlderItems = mergePublicSocialActivityPages(
+                        page.items,
+                        publicSocialActivityOlderItems
+                    )
+                    val mergedItems = mergePublicSocialActivityPages(
+                        publicSocialActivityRecentItems,
+                        publicSocialActivityOlderItems
+                    )
+                    val current = publicSocialActivityState.value
+                    val confirmedReadIds = mergedItems.filterNot { it.isUnread }.map { it.id }.toSet()
+                    publicSocialActivityState.value = current.copy(
+                        items = mergedItems,
+                        nextCursor = page.nextCursor,
+                        hasMore = page.hasMore,
+                        isLoadingMore = false,
+                        message = null,
+                        locallyReadIds = current.locallyReadIds - confirmedReadIds
+                    )
+                }.onFailure { error ->
+                    Log.w("MainViewModel", "Public social activity pagination error: ${error.message}")
+                    publicSocialActivityState.value = publicSocialActivityState.value.copy(
+                        isLoadingMore = false,
+                        message = "No se pudo cargar más actividad. Vuelve a intentarlo."
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (isCurrentPublicSocialActivityScope(uid, generation)) {
+                    publicSocialActivityState.value = publicSocialActivityState.value.copy(
+                        isLoadingMore = false,
+                        message = "No se pudo cargar más actividad. Vuelve a intentarlo."
+                    )
+                }
+                Log.w("MainViewModel", "Public social activity pagination error: ${error.message}")
+            }
+        }
+        publicSocialActivityLoadMoreJob = job
+        job.invokeOnCompletion {
+            if (publicSocialActivityLoadMoreJob === job) publicSocialActivityLoadMoreJob = null
+        }
+        job.start()
+    }
+
     fun markPublicSocialActivityRead(activityId: String) {
         val uid = currentUserId.value ?: return
         val repository = socialRepository ?: return
         val state = publicSocialActivityState.value
         val activity = state.items.firstOrNull { it.id == activityId } ?: return
-        if (!activity.isUnread || activityId in state.busyIds ||
+        if (!state.isUnread(activity) || activityId in state.busyIds ||
             socialSyncState.value.origin != DataOrigin.CLOUD_REAL
         ) return
         val generation = publicSocialActivitySessionGeneration
@@ -1713,8 +1818,15 @@ class MainViewModel(
                 val result = repository.markPublicSocialActivityRead(activityId, uid)
                 if (!isCurrentPublicSocialActivityScope(uid, generation)) return@launch
                 val latest = publicSocialActivityState.value
+                val latestActivity = latest.items.firstOrNull { it.id == activityId }
+                val locallyReadIds = if (result.isSuccess && latestActivity?.isUnread == true) {
+                    latest.locallyReadIds + activityId
+                } else {
+                    latest.locallyReadIds - activityId
+                }
                 publicSocialActivityState.value = latest.copy(
                     busyIds = latest.busyIds - activityId,
+                    locallyReadIds = locallyReadIds,
                     message = if (result.isFailure) {
                         "No se pudo marcar la actividad como leída."
                     } else {

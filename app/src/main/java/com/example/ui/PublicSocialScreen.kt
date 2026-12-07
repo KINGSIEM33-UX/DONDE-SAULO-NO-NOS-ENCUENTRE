@@ -484,6 +484,7 @@ fun PublicSocialScreen(
             PublicSocialActivityList(
                 state = activity,
                 onRetry = viewModel::retryPublicSocialActivity,
+                onLoadMore = viewModel::loadMorePublicSocialActivity,
                 onOpen = { item ->
                     viewModel.markPublicSocialActivityRead(item.id)
                     if (item.type == PublicSocialActivityType.FOLLOW) {
@@ -808,6 +809,7 @@ fun PublicSocialScreen(
 internal fun ColumnScope.PublicSocialActivityList(
     state: PublicSocialActivityState,
     onRetry: () -> Unit,
+    onLoadMore: () -> Unit,
     onOpen: (PublicSocialActivity) -> Unit
 ) {
     when (state.status) {
@@ -819,7 +821,7 @@ internal fun ColumnScope.PublicSocialActivityList(
         )
         PublicSocialActivityStatus.READY -> {
             state.message?.let { SocialInfoCard(it) }
-            if (state.items.isEmpty()) {
+            if (state.items.isEmpty() && !state.hasMore) {
                 SocialInfoCard("Todavía no tienes actividad. Los comentarios, las respuestas, los nuevos seguidores y los Me gusta aparecerán aquí.")
             } else {
                 LazyColumn(
@@ -827,13 +829,14 @@ internal fun ColumnScope.PublicSocialActivityList(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(state.items, key = { it.id }) { item ->
+                        val isUnread = state.isUnread(item)
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { onOpen(item) }
                                 .testTag("public_activity_item_${item.id}"),
                             colors = CardDefaults.cardColors(
-                                containerColor = if (item.isUnread) {
+                                containerColor = if (isUnread) {
                                     MaterialTheme.colorScheme.secondaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.surface
@@ -889,7 +892,7 @@ internal fun ColumnScope.PublicSocialActivityList(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                if (item.isUnread) {
+                                if (isUnread) {
                                     Surface(
                                         shape = RoundedCornerShape(50),
                                         color = MaterialTheme.colorScheme.primary
@@ -902,6 +905,21 @@ internal fun ColumnScope.PublicSocialActivityList(
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+                    if (state.hasMore) {
+                        item("public_activity_load_more") {
+                            OutlinedButton(
+                                onClick = onLoadMore,
+                                enabled = !state.isLoadingMore,
+                                modifier = Modifier.fillMaxWidth().testTag("public_activity_load_more")
+                            ) {
+                                if (state.isLoadingMore) {
+                                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.size(8.dp))
+                                }
+                                Text(if (state.isLoadingMore) "Cargando actividad…" else "Cargar más actividad")
                             }
                         }
                     }

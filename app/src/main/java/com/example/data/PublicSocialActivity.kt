@@ -1,6 +1,7 @@
 package com.example.data
 
 import com.google.firebase.Timestamp
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 
 /** Recipient-private events. Likes and follows are never exposed through public counters or lists. */
@@ -276,15 +277,59 @@ data class PublicSocialActivityDedupe(
     }
 }
 
+class PublicSocialActivityCursor internal constructor(
+    internal val userId: String,
+    internal val pageSize: Int,
+    internal val lastDocument: DocumentSnapshot
+)
+
+data class PublicSocialActivityPage(
+    val items: List<PublicSocialActivity>,
+    val nextCursor: PublicSocialActivityCursor?,
+    val hasMore: Boolean
+)
+
+internal fun mergePublicSocialActivityPages(
+    recentItems: List<PublicSocialActivity>,
+    olderItems: List<PublicSocialActivity>
+): List<PublicSocialActivity> {
+    val uniqueById = linkedMapOf<String, PublicSocialActivity>()
+    (olderItems + recentItems).forEach { activity ->
+        if (activity.id.isNotBlank()) uniqueById[activity.id] = activity
+    }
+    return uniqueById.values.sortedWith(
+        compareByDescending<PublicSocialActivity> { it.createdAt?.seconds ?: Long.MIN_VALUE }
+            .thenByDescending { it.createdAt?.nanoseconds ?: 0 }
+            .thenBy { it.id }
+    )
+}
+
+internal fun preserveShiftedOutPublicSocialActivity(
+    previousRecentItems: List<PublicSocialActivity>,
+    newRecentItems: List<PublicSocialActivity>,
+    previousOlderItems: List<PublicSocialActivity>
+): List<PublicSocialActivity> {
+    val newRecentIds = newRecentItems.mapTo(mutableSetOf()) { it.id }
+    val shiftedOut = previousRecentItems.filterNot { it.id in newRecentIds }
+    return mergePublicSocialActivityPages(shiftedOut, previousOlderItems)
+}
+
 enum class PublicSocialActivityStatus { SIGNED_OUT, LOADING, READY, ERROR }
 
 data class PublicSocialActivityState(
     val status: PublicSocialActivityStatus = PublicSocialActivityStatus.SIGNED_OUT,
     val items: List<PublicSocialActivity> = emptyList(),
+    val nextCursor: PublicSocialActivityCursor? = null,
+    val hasMore: Boolean = false,
+    val isLoadingMore: Boolean = false,
     val busyIds: Set<String> = emptySet(),
-    val message: String? = null
+    val message: String? = null,
+    val locallyReadIds: Set<String> = emptySet()
 ) {
-    val unreadCount: Int get() = items.count { it.isUnread }
+    fun isUnread(activity: PublicSocialActivity): Boolean =
+        activity.isUnread && activity.id !in locallyReadIds
+
+    val unreadCount: Int get() = items.count(::isUnread)
 }
 
 private fun isValidSocialActivityUserId(value: String): Boolean =

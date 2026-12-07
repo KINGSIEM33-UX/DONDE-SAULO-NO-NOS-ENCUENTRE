@@ -2,7 +2,7 @@
 
 App Android en **Kotlin + Jetpack Compose** con dos mundos integrados:
 
-- **Mundo 1 (Social & Salidas):** Perfil personalizable, grupos multiusuario con invitaciones privadas, feed privado de grupo, y **Adora Social público** con perfiles, seguimiento, feed, likes, comentarios, un centro privado de actividad para comentarios y respuestas, guardados, mensajes privados y publicaciones de texto, una foto o un vídeo MP4. También incluye calendario interactivo, mapa con **Google Maps Compose**, chat grupal con notas de voz, álbum compartido, Agente IA social y **8 minijuegos**.
+- **Mundo 1 (Social & Salidas):** Perfil personalizable, grupos multiusuario con invitaciones privadas, feed privado de grupo, y **Adora Social público** con perfiles, seguimiento, feed, likes, comentarios, un centro privado de actividad paginado para comentarios, respuestas, nuevos seguidores y Me gusta, guardados, mensajes privados y publicaciones de texto, una foto o un vídeo MP4. También incluye calendario interactivo, mapa con **Google Maps Compose**, chat grupal con notas de voz, álbum compartido, Agente IA social y **8 minijuegos**.
 - **Mundo 2 (Estudio Bíblico con IA):** Lector bíblico versículo a versículo (66 libros, búsqueda, favoritos, notas y navegación entre capítulos), estudios guiados con progreso real en Room, agenda de estudio persistente, trivia bíblica y asistente **Adora IA** con Gemini.
 
 ---
