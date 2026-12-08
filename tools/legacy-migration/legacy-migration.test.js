@@ -8,13 +8,81 @@ const { canonicalPath, parseSnapshot, inventory, plan, ISSUE, writeJsonRestricte
 const forbiddenDisposition = 'MI' + 'GRATE';
 
 const fixture = path.join(__dirname, 'fixtures', 'adversarial.json');
+function stringValue(value) { return { stringValue: value }; }
+function integerValue(value) { return { integerValue: String(value) }; }
+function legacyGroupFields(overrides = {}) {
+  return {
+    name: stringValue('Legacy group'), inviteCode: stringValue('legacy-code'), createdBy: stringValue('user_owner'),
+    memberIds: { arrayValue: { values: [stringValue('user_owner')] } },
+    memberNames: { mapValue: { fields: { user_owner: stringValue('Owner') } } },
+    createdAt: { timestampValue: '2026-12-08T00:00:00Z' }, updatedAt: { timestampValue: '2026-12-08T00:00:00Z' },
+    ...overrides
+  };
+}
 const clean = { documents: [
-  { path: '/groups/clean-group', fields: { groupId: { stringValue: 'clean-group' }, createdBy: { stringValue: 'user_owner' }, memberIds: { arrayValue: { values: [{ stringValue: 'user_owner' }] } }, generationId: { stringValue: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } } },
-  { path: '/groups_id_registry/clean-group', fields: { groupId: { stringValue: 'clean-group' }, generationId: { stringValue: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } } },
-  { path: '/groups/clean-group/members/user_owner', fields: { groupId: { stringValue: 'clean-group' }, userId: { stringValue: 'user_owner' }, role: { stringValue: 'OWNER' } } }
+  { path: '/groups/clean-group', fields: legacyGroupFields({ generationId: stringValue('a'.repeat(32)) }) },
+  { path: '/groups_id_registry/clean-group', fields: { groupId: stringValue('clean-group'), generationId: stringValue('a'.repeat(32)) } },
+  { path: '/groups/clean-group/members/user_owner', fields: { groupId: stringValue('clean-group'), userId: stringValue('user_owner'), role: stringValue('OWNER') } }
 ] };
 function privateTempDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-migration-')); }
 function groupRecord(report, id) { return report.documents.find(x => x.groupId === `[group:${require('node:crypto').createHash('sha256').update(id).digest('hex').slice(0, 16)}]`); }
+function v2Snapshot({ groupId = 'v2_abcdefghijklmnopqrst', ownerUid = '_', memberGenerationId = 'a'.repeat(32), groupOverrides = {} } = {}) {
+  const generationId = 'a'.repeat(32), timestamp = { timestampValue: '2026-12-08T00:00:00Z' };
+  return { documents: [
+    { path: `/groups/${groupId}`, fields: { name: stringValue('Demo'), createdBy: stringValue(ownerUid), schemaVersion: integerValue(2), generationId: stringValue(generationId), createdAt: timestamp, updatedAt: timestamp, ...groupOverrides } },
+    { path: `/groups_id_registry/${groupId}`, fields: { groupId: stringValue(groupId), createdBy: stringValue(ownerUid), schemaVersion: integerValue(2), generationId: stringValue(generationId), createdAt: timestamp } },
+    { path: `/groups/${groupId}/members/${ownerUid}`, fields: { userId: stringValue(ownerUid), groupId: stringValue(groupId), groupGenerationId: stringValue(memberGenerationId), displayName: stringValue('Owner'), role: stringValue('OWNER'), inviteToken: stringValue(''), joinedAt: timestamp, updatedAt: timestamp } }
+  ] };
+}
+function currentOutingSnapshot({ outingOverrides = {}, rsvpOverrides = null } = {}) {
+  const groupId = 'v2_abcdefghijklmnopqrst', outingId = 'outing_1', uid = '_';
+  const timestamp = { timestampValue: '2026-12-08T00:00:00Z' };
+  const fields = {
+    ownerId: stringValue(uid), groupId: stringValue(groupId), groupGenerationId: stringValue('a'.repeat(32)),
+    title: stringValue('Plan'), location: stringValue('Madrid'), meetingPoint: stringValue('Centro'),
+    dateIso: stringValue('2026-12-09'), time: stringValue('18:00'), status: stringValue('PLANNED'),
+    budgetPerPerson: stringValue('10 €'), kitItems: stringValue(''), additionalInfo: stringValue(''), placePhotoUrl: stringValue(''),
+    destLat: { doubleValue: '40.4168' }, destLng: { doubleValue: '-3.7038' },
+    meetLat: { integerValue: '40' }, meetLng: { integerValue: '-3' },
+    rsvpYesCount: integerValue(0), rsvpMaybeCount: integerValue(0), rsvpNoCount: integerValue(0),
+    myRsvp: stringValue('NONE'), albumPhotos: { arrayValue: { values: [] } }, createdAt: timestamp, updatedAt: timestamp
+  };
+  Object.assign(fields, outingOverrides);
+  const snapshot = v2Snapshot();
+  snapshot.documents.push({ path: `/outings/${outingId}`, fields });
+  if (rsvpOverrides !== null) {
+    const rsvpFields = {
+      outingId: stringValue(outingId), userId: stringValue(uid), groupId: stringValue(groupId),
+      groupGenerationId: stringValue('a'.repeat(32)), choice: stringValue('YES'), createdAt: timestamp, updatedAt: timestamp
+    };
+    Object.assign(rsvpFields, rsvpOverrides);
+    snapshot.documents.push({ path: `/outings/${outingId}/rsvps/${uid}`, fields: rsvpFields });
+  }
+  return snapshot;
+}
+function currentLegacyOutingSnapshot({ groupCreatedAt = '2026-12-08T00:00:00Z', outingCreatedAt = '2026-12-09T00:00:00Z' } = {}) {
+  const groupId = 'legacy_group', uid = '_', generation = 'a'.repeat(32);
+  const groupTimestamp = { timestampValue: groupCreatedAt }, outingTimestamp = { timestampValue: outingCreatedAt };
+  const snapshot = currentOutingSnapshot({ rsvpOverrides: {} });
+  snapshot.documents[0] = { path: `/groups/${groupId}`, fields: legacyGroupFields({
+    createdBy: stringValue(uid), memberIds: { arrayValue: { values: [stringValue(uid)] } },
+    memberNames: { mapValue: { fields: { [uid]: stringValue('Owner') } } },
+    generationId: stringValue(generation), createdAt: groupTimestamp, updatedAt: groupTimestamp
+  }) };
+  snapshot.documents[1] = { path: `/groups_id_registry/${groupId}`, fields: { groupId: stringValue(groupId), generationId: stringValue(generation) } };
+  snapshot.documents[2] = { path: `/groups/${groupId}/members/${uid}`, fields: {
+    userId: stringValue(uid), groupId: stringValue(groupId), groupGenerationId: stringValue(generation),
+    displayName: stringValue('Owner'), role: stringValue('OWNER'), inviteToken: stringValue(''),
+    joinedAt: groupTimestamp, updatedAt: groupTimestamp
+  } };
+  const outing = snapshot.documents[3];
+  outing.fields.groupId = stringValue(groupId);
+  outing.fields.createdAt = outingTimestamp;
+  outing.fields.updatedAt = outingTimestamp;
+  const rsvp = snapshot.documents[4];
+  rsvp.fields.groupId = stringValue(groupId);
+  return snapshot;
+}
 
 test('canonical paths reject traversal and normalize only safe absolute paths', () => {
   assert.equal(canonicalPath('/groups/g1'), '/groups/g1');
@@ -26,6 +94,226 @@ test('clean synthetic group is tentative, no-execution, and not migration-dispos
   assert.equal(group.disposition, 'PRESERVE_UNTOUCHED'); assert.equal(group.classification, 'TENTATIVE'); assert.equal(group.execution, 'NO_EXECUTION');
   assert.equal(group.issueCodes.length, 0); assert.equal(report.complete, true); assert.equal(JSON.stringify(report).includes(forbiddenDisposition), false);
   const p = plan(clean); assert.deepEqual(p.operations, []); assert.ok(p.groups.every(g => g.tentative && g.execution === 'NO_EXECUTION')); assert.equal(JSON.stringify(p).includes(forbiddenDisposition), false);
+});
+
+test('legacy group documents must satisfy the required Rules fields, types, bounds, and allowlist', () => {
+  const cases = [
+    { name: 'missing inviteCode', mutate: fields => { delete fields.inviteCode; } },
+    { name: 'missing memberNames', mutate: fields => { delete fields.memberNames; } },
+    { name: 'invalid createdAt type', mutate: fields => { fields.createdAt = stringValue('not-a-timestamp'); } },
+    { name: 'oversized memberNames map', mutate: fields => { fields.memberNames = { mapValue: { fields: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`member_${i}`, stringValue('Member')])) } }; } },
+    { name: 'extra group field', mutate: fields => { fields.unrecognized = stringValue('extra'); } }
+  ];
+  for (const item of cases) {
+    const snapshot = JSON.parse(JSON.stringify(clean)); item.mutate(snapshot.documents[0].fields);
+    const group = groupRecord(inventory(snapshot), 'clean-group');
+    assert.equal(group.disposition, 'BLOCK_GROUP', item.name);
+    assert.ok(group.issueCodes.includes(ISSUE.UNSUPPORTED_SHAPE), `${item.name}: ${group.issueCodes.join(', ')}`);
+  }
+  const schemaVersionOne = JSON.parse(JSON.stringify(clean)); schemaVersionOne.documents[0].fields.schemaVersion = integerValue(1);
+  assert.ok(!groupRecord(inventory(schemaVersionOne), 'clean-group').issueCodes.includes(ISSUE.UNSUPPORTED_SHAPE));
+});
+
+test('v2 groups use generation-bound member documents and do not require legacy memberIds', () => {
+  const report = inventory(v2Snapshot()), group = groupRecord(report, 'v2_abcdefghijklmnopqrst');
+  assert.equal(group.disposition, 'PRESERVE_UNTOUCHED');
+  assert.equal(group.schema, 'v2');
+  assert.deepEqual(group.memberCounts, { legacyIds: null, memberDocs: 1 });
+  assert.deepEqual(group.issueCodes, []);
+  assert.equal(report.complete, true);
+});
+
+test('v2 inventory rejects legacy memberIds, unsupported schema typing, and invalid v2 IDs', () => {
+  const cases = [
+    { snapshot: v2Snapshot({ groupOverrides: { memberIds: { arrayValue: { values: [stringValue('_')] } } } }), issue: ISSUE.UNSUPPORTED_SHAPE },
+    { snapshot: v2Snapshot({ groupOverrides: { schemaVersion: stringValue('2') } }), issue: ISSUE.UNSUPPORTED_SHAPE },
+    { snapshot: v2Snapshot({ groupId: 'v2_too_short' }), issue: ISSUE.INVALID_GROUP_ID }
+  ];
+  for (const { snapshot, issue } of cases) {
+    const report = inventory(snapshot), group = report.documents.find(x => x.groupId);
+    assert.equal(group.disposition, 'BLOCK_GROUP');
+    assert.ok(group.issueCodes.includes(issue), `expected ${issue}, got ${group.issueCodes.join(', ')}`);
+  }
+});
+
+test('v2 member generation must exactly match the parent generation', () => {
+  const report = inventory(v2Snapshot({ memberGenerationId: 'b'.repeat(32) }));
+  const group = groupRecord(report, 'v2_abcdefghijklmnopqrst');
+  assert.equal(group.disposition, 'BLOCK_GROUP');
+  assert.ok(group.issueCodes.includes(ISSUE.GENERATION_CONFLICT));
+});
+
+test('v2 group, registry, and member fields must match the supported Rules shapes', () => {
+  const cases = [
+    { name: 'missing group timestamp', mutate: snapshot => { delete snapshot.documents[0].fields.createdAt; }, issue: ISSUE.UNSUPPORTED_SHAPE },
+    { name: 'extra group field', mutate: snapshot => { snapshot.documents[0].fields.memberIds = { arrayValue: { values: [] } }; }, issue: ISSUE.UNSUPPORTED_SHAPE },
+    { name: 'registry schema type', mutate: snapshot => { snapshot.documents[1].fields.schemaVersion = stringValue('2'); }, issue: ISSUE.UNSUPPORTED_SHAPE },
+    { name: 'registry creator mismatch', mutate: snapshot => { snapshot.documents[1].fields.createdBy = stringValue('other'); }, issue: ISSUE.GENERATION_CONFLICT },
+    { name: 'registry timestamp mismatch below millisecond precision', mutate: snapshot => { snapshot.documents[1].fields.createdAt = { timestampValue: '2026-12-08T00:00:00.000000001Z' }; }, issue: ISSUE.GENERATION_CONFLICT },
+    { name: 'missing member joinedAt', mutate: snapshot => { delete snapshot.documents[2].fields.joinedAt; }, issue: ISSUE.UNSUPPORTED_SHAPE },
+    { name: 'member joined before group', mutate: snapshot => { snapshot.documents[2].fields.joinedAt = { timestampValue: '2025-12-08T00:00:00Z' }; }, issue: ISSUE.INVALID_MEMBER_TIMESTAMP },
+    { name: 'member joined one nanosecond before group', mutate: snapshot => { const timestamp = { timestampValue: '2026-12-08T00:00:00.000000002Z' }; snapshot.documents[0].fields.createdAt = timestamp; snapshot.documents[1].fields.createdAt = timestamp; snapshot.documents[2].fields.joinedAt = { timestampValue: '2026-12-08T00:00:00.000000001Z' }; }, issue: ISSUE.INVALID_MEMBER_TIMESTAMP },
+    { name: 'extra member field', mutate: snapshot => { snapshot.documents[2].fields.ownerUid = stringValue('_'); }, issue: ISSUE.UNSUPPORTED_SHAPE }
+  ];
+  for (const item of cases) {
+    const snapshot = v2Snapshot(); item.mutate(snapshot);
+    const group = groupRecord(inventory(snapshot), 'v2_abcdefghijklmnopqrst');
+    assert.equal(group.disposition, 'BLOCK_GROUP', item.name);
+    assert.ok(group.issueCodes.includes(item.issue), `${item.name}: expected ${item.issue}, got ${group.issueCodes.join(', ')}`);
+  }
+});
+
+test('nanosecond ordering remains correct across a second boundary', () => {
+  const before = v2Snapshot();
+  const groupTime = { timestampValue: '2026-12-08T00:00:01.000000000Z' };
+  before.documents[0].fields.createdAt = groupTime;
+  before.documents[1].fields.createdAt = groupTime;
+  before.documents[2].fields.joinedAt = { timestampValue: '2026-12-08T00:00:00.999999999Z' };
+  const beforeGroup = groupRecord(inventory(before), 'v2_abcdefghijklmnopqrst');
+  assert.equal(beforeGroup.disposition, 'BLOCK_GROUP');
+  assert.ok(beforeGroup.issueCodes.includes(ISSUE.INVALID_MEMBER_TIMESTAMP));
+
+  const after = v2Snapshot();
+  after.documents[0].fields.createdAt = groupTime;
+  after.documents[1].fields.createdAt = groupTime;
+  after.documents[2].fields.joinedAt = { timestampValue: '2026-12-08T00:00:01.000000001Z' };
+  const afterGroup = groupRecord(inventory(after), 'v2_abcdefghijklmnopqrst');
+  assert.equal(afterGroup.disposition, 'PRESERVE_UNTOUCHED');
+  assert.ok(!afterGroup.issueCodes.includes(ISSUE.INVALID_MEMBER_TIMESTAMP));
+});
+
+test('exact current v2 outing and RSVP shapes remain tentative and no-execution', () => {
+  const report = inventory(currentOutingSnapshot({ rsvpOverrides: {} }));
+  const outing = report.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 3);
+  const rsvp = report.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 5);
+  assert.equal(outing.disposition, 'PRESERVE_UNTOUCHED');
+  assert.deepEqual(outing.issueCodes, []);
+  assert.equal(rsvp.disposition, 'PRESERVE_UNTOUCHED');
+  assert.deepEqual(rsvp.issueCodes, []);
+  assert.equal(rsvp.execution, 'NO_EXECUTION');
+});
+
+test('RSVP membership follows Rules for a current legacy group with a generation-tagged member doc', () => {
+  const report = inventory(currentLegacyOutingSnapshot());
+  const outing = report.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 3);
+  const rsvp = report.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 5);
+  assert.equal(outing.disposition, 'PRESERVE_UNTOUCHED');
+  assert.deepEqual(outing.issueCodes, []);
+  assert.equal(rsvp.disposition, 'PRESERVE_UNTOUCHED');
+  assert.deepEqual(rsvp.issueCodes, []);
+});
+
+test('RSVP generation linkage does not inherit the outing-create timestamp restriction', () => {
+  const report = inventory(currentLegacyOutingSnapshot({ outingCreatedAt: '2025-12-08T00:00:00Z' }));
+  const outing = report.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 3);
+  const rsvp = report.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 5);
+  assert.ok(outing.issueCodes.includes(ISSUE.OUTING_CONFLICT));
+  assert.equal(rsvp.disposition, 'PRESERVE_UNTOUCHED');
+  assert.ok(!rsvp.issueCodes.includes(ISSUE.RSVP_CONFLICT));
+});
+
+test('RSVPs missing timestamps or carrying extra fields are quarantined', () => {
+  const missingTimestamp = currentOutingSnapshot({ rsvpOverrides: {} });
+  delete missingTimestamp.documents[4].fields.updatedAt;
+  const wrongTimestampType = currentOutingSnapshot({ rsvpOverrides: { createdAt: stringValue('2026-12-08T00:00:00Z') } });
+  const extraField = currentOutingSnapshot({ rsvpOverrides: { unexpected: stringValue('x') } });
+  for (const snapshot of [missingTimestamp, wrongTimestampType, extraField]) {
+    const report = inventory(snapshot);
+    const rsvp = report.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 5);
+    assert.equal(rsvp.disposition, 'QUARANTINE');
+    assert.ok(rsvp.issueCodes.includes(ISSUE.INVALID_RSVP));
+  }
+});
+
+test('outings require the exact Rules field shape and current group membership generation', () => {
+  const missingField = currentOutingSnapshot();
+  delete missingField.documents[3].fields.meetLng;
+  const extraField = currentOutingSnapshot({ outingOverrides: { unexpected: stringValue('x') } });
+  const wrongCountType = currentOutingSnapshot({ outingOverrides: { rsvpYesCount: { doubleValue: '1' } } });
+  const negativeCount = currentOutingSnapshot({ outingOverrides: { rsvpNoCount: integerValue(-1) } });
+  const invalidStatus = currentOutingSnapshot({ outingOverrides: { status: stringValue('ARCHIVED') } });
+  const invalidPathId = currentOutingSnapshot();
+  invalidPathId.documents[3].path = '/outings/outing.bad';
+  const staleGeneration = currentOutingSnapshot({ outingOverrides: { groupGenerationId: stringValue('b'.repeat(32)) }, rsvpOverrides: { groupGenerationId: stringValue('b'.repeat(32)) } });
+  const missingOwnerMembership = currentOutingSnapshot({ outingOverrides: { ownerId: stringValue('not_a_member') } });
+  for (const snapshot of [missingField, extraField, wrongCountType, negativeCount, invalidStatus, invalidPathId]) {
+    const report = inventory(snapshot);
+    const outing = report.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 3);
+    assert.equal(outing.disposition, 'QUARANTINE');
+    assert.ok(outing.issueCodes.includes(ISSUE.INVALID_OUTING));
+  }
+  const staleReport = inventory(staleGeneration);
+  const staleOuting = staleReport.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 3);
+  const staleRsvp = staleReport.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 5);
+  assert.ok(staleOuting.issueCodes.includes(ISSUE.OUTING_CONFLICT));
+  assert.ok(staleRsvp.issueCodes.includes(ISSUE.RSVP_CONFLICT));
+  const ownerReport = inventory(missingOwnerMembership);
+  const ownerOuting = ownerReport.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 3);
+  assert.ok(ownerOuting.issueCodes.includes(ISSUE.OUTING_CONFLICT));
+});
+
+test('absent-group and personal outings follow their distinct Rules RSVP conditions', () => {
+  const absentGroup = currentOutingSnapshot({ outingOverrides: { groupId: stringValue('unregistered_group') } });
+  absentGroup.documents.splice(0, 3);
+  const absentReport = inventory(absentGroup);
+  const absentOuting = absentReport.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 3);
+  assert.equal(absentOuting.disposition, 'PRESERVE_UNTOUCHED');
+
+  const nonEmptyAbsent = currentOutingSnapshot({ outingOverrides: { groupId: stringValue('unregistered_group'), rsvpYesCount: integerValue(1) } });
+  nonEmptyAbsent.documents.splice(0, 3);
+  const nonEmptyReport = inventory(nonEmptyAbsent);
+  const nonEmptyOuting = nonEmptyReport.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 3);
+  assert.ok(nonEmptyOuting.issueCodes.includes(ISSUE.OUTING_CONFLICT));
+
+  const personal = currentOutingSnapshot({ outingOverrides: { groupId: stringValue('personal_yeshu'), rsvpYesCount: integerValue(1) } });
+  personal.documents.splice(0, 3);
+  const personalReport = inventory(personal);
+  const personalOuting = personalReport.documents.find(x => x.path.startsWith('/outings/') && x.path.split('/').length === 3);
+  assert.equal(personalOuting.disposition, 'PRESERVE_UNTOUCHED');
+});
+
+test('legacy memberIds remain authoritative when member documents are absent', () => {
+  const report = inventory({ documents: [
+    { path: '/groups/legacy-group', fields: { createdBy: stringValue('owner'), memberIds: { arrayValue: { values: [stringValue('owner'), stringValue('member')] } } } }
+  ] });
+  const group = groupRecord(report, 'legacy-group');
+  assert.equal(group.disposition, 'BLOCK_GROUP');
+  assert.ok(group.issueCodes.includes(ISSUE.MISSING_REGISTRY));
+  assert.ok(group.issueCodes.includes(ISSUE.MISSING_GENERATION));
+  assert.ok(!group.issueCodes.includes('MEMBERSHIP_MISSING_DOC'));
+  assert.ok(!group.issueCodes.includes(ISSUE.MISSING_OWNER));
+});
+
+test('group path IDs follow isValidId while legacy memberIds follow the legacy string-list contract', () => {
+  const legacyDotFields = legacyGroupFields({ createdBy: stringValue('owner.name'), memberIds: { arrayValue: { values: [stringValue('owner.name')] } } });
+  const report = inventory({ documents: [
+    { path: '/groups/g', fields: { createdBy: stringValue('u'), memberIds: { arrayValue: { values: [stringValue('u')] } } } },
+    { path: '/groups/g/members/u', fields: { groupId: stringValue('g'), userId: stringValue('u'), role: stringValue('OWNER') } },
+    { path: '/groups/a.b', fields: { createdBy: stringValue('owner'), memberIds: { arrayValue: { values: [stringValue('owner')] } } } },
+    { path: '/groups/legacy-dot', fields: legacyDotFields }
+  ] });
+  const shortIds = groupRecord(report, 'g'), dottedId = groupRecord(report, 'a.b'), legacyDot = groupRecord(report, 'legacy-dot');
+  assert.ok(!shortIds.issueCodes.includes(ISSUE.INVALID_GROUP_ID));
+  assert.ok(!shortIds.issueCodes.includes(ISSUE.INVALID_USER_ID));
+  assert.ok(dottedId.issueCodes.includes(ISSUE.INVALID_GROUP_ID));
+  assert.ok(!legacyDot.issueCodes.includes(ISSUE.UNSUPPORTED_SHAPE));
+  assert.ok(!legacyDot.issueCodes.includes(ISSUE.CREATED_BY_NOT_MEMBER));
+  assert.ok(!legacyDot.issueCodes.includes(ISSUE.MISSING_OWNER));
+});
+
+test('legacy memberIds follow string-list limits and createdBy follows its independent string contract', () => {
+  const tooLongMember = { documents: [{ path: '/groups/long-member', fields: legacyGroupFields({ createdBy: stringValue('owner'), memberIds: { arrayValue: { values: [stringValue('owner'), stringValue('x'.repeat(501))] } } }) }] };
+  const tooManyMembers = { documents: [{ path: '/groups/too-many', fields: legacyGroupFields({ createdBy: stringValue('owner'), memberIds: { arrayValue: { values: Array.from({ length: 51 }, (_, i) => stringValue(`u${i}`)) } } }) }] };
+  const unicodeBoundary = { documents: [{ path: '/groups/unicode-boundary', fields: legacyGroupFields({ createdBy: stringValue('owner'), memberIds: { arrayValue: { values: [stringValue('owner'), stringValue('😀'.repeat(500))] } } }) }] };
+  const tooLongCreator = { documents: [{ path: '/groups/long-creator', fields: legacyGroupFields({ createdBy: stringValue('x'.repeat(129)), memberIds: { arrayValue: { values: [stringValue('x'.repeat(129))] } } }) }] };
+  const longMemberGroup = groupRecord(inventory(tooLongMember), 'long-member');
+  const tooManyGroup = groupRecord(inventory(tooManyMembers), 'too-many');
+  const unicodeGroup = groupRecord(inventory(unicodeBoundary), 'unicode-boundary');
+  const longCreatorGroup = groupRecord(inventory(tooLongCreator), 'long-creator');
+  assert.ok(longMemberGroup.issueCodes.includes(ISSUE.UNSUPPORTED_SHAPE));
+  assert.ok(tooManyGroup.issueCodes.includes(ISSUE.UNSUPPORTED_SHAPE));
+  assert.ok(!unicodeGroup.issueCodes.includes(ISSUE.UNSUPPORTED_SHAPE));
+  assert.ok(longCreatorGroup.issueCodes.includes(ISSUE.CREATED_BY_NOT_MEMBER));
 });
 
 test('inventory is byte-stable and does not expose invite tokens, private content, or raw identifiers', () => {
@@ -68,7 +356,7 @@ test('malformed registry, group IDs, roles, and exact member path all fail close
 test('typed numeric, timestamp, bytes, reference, geo, and integer precision validation is strict', () => {
   const huge = '900719925474099312345678901234567890';
   const parsed = parseSnapshot({ documents: [{ path: '/groups/g', fields: { n: { integerValue: huge } } }] }); assert.equal(parsed.documents[0].fields.n.integerValue, huge);
-  for (const value of [{ integerValue: '01' }, { timestampValue: 'not-time' }, { bytesValue: '%%%=' }, { referenceValue: 'not/ref' }, { geoPointValue: { latitude: 91, longitude: 0 } }]) assert.throws(() => parseSnapshot({ documents: [{ path: '/groups/g', fields: { x: value } }] }), /INVALID_TYPED_VALUE/);
+  for (const value of [{ integerValue: '01' }, { timestampValue: 'not-time' }, { timestampValue: '2026-12-08T00:00:00.1234567890Z' }, { bytesValue: '%%%=' }, { referenceValue: 'not/ref' }, { geoPointValue: { latitude: 91, longitude: 0 } }]) assert.throws(() => parseSnapshot({ documents: [{ path: '/groups/g', fields: { x: value } }] }), /INVALID_TYPED_VALUE/);
 });
 
 test('double values require canonical decimal/scientific spelling and reject non-finite lexical forms', () => {
@@ -93,7 +381,7 @@ test('nested typed values reject schema-extra keys and unsafe references', () =>
   for (const value of invalid) assert.throws(() => parseSnapshot({ documents: [{ path: '/groups/g', fields: { x: value } }] }), /INVALID_TYPED_VALUE/);
 });
 
-test('membership duplicate, missing, and extra member documents block the group', () => {
+test('duplicate legacy membership IDs and contradictory extra member documents block the group', () => {
   const report = inventory({ documents: [
     { path: '/groups/membership-check', fields: { createdBy: { stringValue: 'user_owner' }, memberIds: { arrayValue: { values: [{ stringValue: 'user_owner' }, { stringValue: 'user_owner' }, { stringValue: 'user_missing' }] } }, generationId: { stringValue: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } } },
     { path: '/groups_id_registry/membership-check', fields: { groupId: { stringValue: 'membership-check' }, generationId: { stringValue: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } } },
@@ -103,7 +391,6 @@ test('membership duplicate, missing, and extra member documents block the group'
   const group = groupRecord(report, 'membership-check');
   assert.equal(group.disposition, 'BLOCK_GROUP');
   assert.ok(group.issueCodes.includes(ISSUE.MEMBERSHIP_DUPLICATE));
-  assert.ok(group.issueCodes.includes(ISSUE.MEMBERSHIP_MISSING_DOC));
   assert.ok(group.issueCodes.includes(ISSUE.MEMBERSHIP_EXTRA_DOC));
 });
 
