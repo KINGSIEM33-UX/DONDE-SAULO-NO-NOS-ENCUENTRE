@@ -991,6 +991,7 @@ fun PublicSocialScreen(
                 state = activity,
                 onRetry = viewModel::retryPublicSocialActivity,
                 onLoadMore = viewModel::loadMorePublicSocialActivity,
+                onMarkLoadedRead = viewModel::markLoadedPublicSocialActivityRead,
                 onOpen = { item ->
                     viewModel.markPublicSocialActivityRead(item.id)
                     if (item.type == PublicSocialActivityType.FOLLOW) {
@@ -1336,6 +1337,7 @@ internal fun ColumnScope.PublicSocialActivityList(
     state: PublicSocialActivityState,
     onRetry: () -> Unit,
     onLoadMore: () -> Unit,
+    onMarkLoadedRead: () -> Unit = {},
     onOpen: (PublicSocialActivity) -> Unit
 ) {
     when (state.status) {
@@ -1346,6 +1348,22 @@ internal fun ColumnScope.PublicSocialActivityList(
             onRetry
         )
         PublicSocialActivityStatus.READY -> {
+            if (state.unreadCount > 0) {
+                OutlinedButton(
+                    onClick = onMarkLoadedRead,
+                    enabled = !state.isMarkingLoadedRead && state.busyIds.isEmpty(),
+                    modifier = Modifier.fillMaxWidth().testTag("public_activity_mark_loaded_read")
+                ) {
+                    if (state.isMarkingLoadedRead) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.size(8.dp))
+                    }
+                    Text(
+                        if (state.isMarkingLoadedRead) "Marcando actividad cargada…"
+                        else "Marcar actividad cargada como leída (${state.unreadCount})"
+                    )
+                }
+            }
             state.message?.let { SocialInfoCard(it) }
             if (state.items.isEmpty() && !state.hasMore) {
                 SocialInfoCard("Todavía no tienes actividad. Los comentarios, las respuestas, los nuevos seguidores y los Me gusta aparecerán aquí.")

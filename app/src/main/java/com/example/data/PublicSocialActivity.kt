@@ -322,6 +322,7 @@ data class PublicSocialActivityState(
     val nextCursor: PublicSocialActivityCursor? = null,
     val hasMore: Boolean = false,
     val isLoadingMore: Boolean = false,
+    val isMarkingLoadedRead: Boolean = false,
     val busyIds: Set<String> = emptySet(),
     val message: String? = null,
     val locallyReadIds: Set<String> = emptySet()
@@ -331,6 +332,20 @@ data class PublicSocialActivityState(
 
     val unreadCount: Int get() = items.count(::isUnread)
 }
+
+data class PublicSocialActivityReadBatchProgress(
+    val readIds: Set<String>,
+    val failure: Throwable? = null
+)
+
+internal fun loadedUnreadPublicSocialActivityIds(
+    state: PublicSocialActivityState,
+    userId: String
+): List<String> = state.items.asSequence()
+    .filter { state.isUnread(it) && it.belongsTo(userId) }
+    .map { it.id }
+    .distinct()
+    .toList()
 
 private fun isValidSocialActivityUserId(value: String): Boolean =
     value.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$"))

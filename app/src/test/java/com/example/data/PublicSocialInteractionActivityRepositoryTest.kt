@@ -73,6 +73,28 @@ class PublicSocialInteractionActivityRepositoryTest : FirestoreEmulatorTestBase(
         assertThat(likeActivity.getString("actorName")).isEqualTo(PublicSocialActivity.PRIVATE_ACTOR_NAME)
         assertThat(followMarker.getString("activityId")).isEqualTo(followActivity.id)
         assertThat(likeMarker.getString("activityId")).isEqualTo(likeActivity.id)
+
+        val loadedActivityIds = activitySnapshot.documents.map { it.id }.toSet()
+        val marked = withTimeout(TEST_TIMEOUT_MS) {
+            aliceRepository.markPublicSocialActivitiesRead(loadedActivityIds.toList(), aliceId).getOrThrow()
+        }
+        assertThat(marked.failure).isNull()
+        assertThat(marked.readIds).containsExactlyElementsIn(loadedActivityIds)
+        val repeatedMark = withTimeout(TEST_TIMEOUT_MS) {
+            aliceRepository.markPublicSocialActivitiesRead(loadedActivityIds.toList(), aliceId).getOrThrow()
+        }
+        assertThat(repeatedMark.failure).isNull()
+        assertThat(repeatedMark.readIds).containsExactlyElementsIn(loadedActivityIds)
+        loadedActivityIds.forEach { activityId ->
+            val persistedActivity = firestore.collection(PublicSocialActivity.COLLECTION)
+                .document(aliceId)
+                .collection(PublicSocialActivity.ITEMS_SUBCOLLECTION)
+                .document(activityId)
+                .get(Source.SERVER)
+                .await()
+            assertThat(persistedActivity.getTimestamp("readAt")).isNotNull()
+        }
+
         val unauthorizedMarkerRead = runCatching {
             firestore.collection(PublicSocialActivityDedupe.COLLECTION)
                 .document(bobId)

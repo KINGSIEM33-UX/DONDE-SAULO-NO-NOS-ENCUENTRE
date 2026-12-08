@@ -1030,6 +1030,71 @@ class SocialRepository(
         }
     }
 
+    suspend fun markPublicSocialActivitiesRead(
+        activityIds: List<String>,
+        userId: String = requireUserId()
+    ): Result<PublicSocialActivityReadBatchProgress> {
+        val cleanUid = userId.trim()
+        val readIds = linkedSetOf<String>()
+        return try {
+            check(cleanUid.isNotBlank() && cleanUid == requireUserId()) {
+                "La cuenta autenticada cambió; vuelve a intentarlo"
+            }
+            val cleanIds = activityIds.map { it.trim() }.distinct()
+            require(cleanIds.all { it.matches(Regex("^public_activity_[a-z0-9_]{1,200}$")) }) {
+                "La actividad social no es válida"
+            }
+            val activityCollection = db.collection(PublicSocialActivity.COLLECTION)
+                .document(cleanUid)
+                .collection(PublicSocialActivity.ITEMS_SUBCOLLECTION)
+
+            cleanIds.chunked(PUBLIC_SOCIAL_ACTIVITY_READ_BATCH_SIZE).forEach { chunk ->
+                val batchReadIds = try {
+                    db.runTransaction { transaction ->
+                        check(cleanUid == requireUserId()) {
+                            "La cuenta autenticada cambió; vuelve a intentarlo"
+                        }
+                        val snapshots = chunk.associateWith { id ->
+                            transaction.get(activityCollection.document(id))
+                        }
+                        val toMarkRead = linkedSetOf<String>()
+                        val alreadyRead = linkedSetOf<String>()
+                        chunk.forEach { id ->
+                            val snapshot = snapshots.getValue(id)
+                            if (snapshot.exists()) {
+                                val activity = PublicSocialActivity.fromStoredFields(id, snapshot.data.orEmpty())
+                                check(activity.belongsTo(cleanUid)) {
+                                    "La actividad no pertenece a esta cuenta"
+                                }
+                                if (activity.isUnread) toMarkRead += id
+                                else alreadyRead += id
+                            }
+                        }
+                        toMarkRead.forEach { id ->
+                            transaction.update(activityCollection.document(id), "readAt", FieldValue.serverTimestamp())
+                        }
+                        alreadyRead + toMarkRead
+                    }.await()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    handleFirestoreError(error, OperationType.UPDATE, PublicSocialActivity.COLLECTION)
+                    return Result.success(PublicSocialActivityReadBatchProgress(readIds.toSet(), error))
+                }
+                readIds += batchReadIds
+                check(cleanUid == requireUserId()) {
+                    "La cuenta autenticada cambió; vuelve a intentarlo"
+                }
+            }
+            Result.success(PublicSocialActivityReadBatchProgress(readIds.toSet()))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            handleFirestoreError(error, OperationType.UPDATE, PublicSocialActivity.COLLECTION)
+            Result.failure(error)
+        }
+    }
+
     suspend fun fetchOlderPublicPostCommentsPage(
         postId: String,
         parentCommentId: String,
@@ -3559,6 +3624,7 @@ class SocialRepository(
         const val PUBLIC_FEED_INDEXES_COLLECTION = "public_feed_indexes"
         const val PUBLIC_STORY_SHARES_COLLECTION = PublicStoryShare.COLLECTION
         const val PUBLIC_PROFILE_SEARCH_LIMIT = 20
+        private const val PUBLIC_SOCIAL_ACTIVITY_READ_BATCH_SIZE = 100
         const val PUBLIC_FEED_PAGE_SIZE = PublicFollowingFeedPaging.PAGE_SIZE
         const val PUBLIC_FEED_MAX_BATCHES = PublicFollowingFeedPaging.MAX_SNAPSHOT_POSTS / PublicFollowingFeedPaging.PAGE_SIZE
         const val PUBLIC_FEED_MAX_POST_IDS = PublicFollowingFeedPaging.MAX_SNAPSHOT_POSTS

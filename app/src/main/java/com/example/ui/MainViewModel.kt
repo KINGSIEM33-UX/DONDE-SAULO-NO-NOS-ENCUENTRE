@@ -84,6 +84,7 @@ import com.example.data.PublicSocialActivityState
 import com.example.data.PublicSocialActivityStatus
 import com.example.data.mergePublicSocialActivityPages
 import com.example.data.preserveShiftedOutPublicSocialActivity
+import com.example.data.loadedUnreadPublicSocialActivityIds
 import com.example.data.effectivePublicFeedAuthors
 import com.example.data.mergePublicPostCommentPages
 import com.example.data.publicPostNewestFirstComparator
@@ -1844,6 +1845,53 @@ class MainViewModel(
                         "No se pudo marcar la actividad como leída."
                     } else {
                         latest.message
+                    }
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            }
+        }
+        publicSocialActivityMutationJobs += mutation
+        mutation.invokeOnCompletion { publicSocialActivityMutationJobs.remove(mutation) }
+        mutation.start()
+    }
+
+    fun markLoadedPublicSocialActivityRead() {
+        val uid = currentUserId.value ?: return
+        val repository = socialRepository ?: return
+        val state = publicSocialActivityState.value
+        val activityIds = loadedUnreadPublicSocialActivityIds(state, uid)
+        if (state.status != PublicSocialActivityStatus.READY || activityIds.isEmpty() ||
+            state.isMarkingLoadedRead || state.busyIds.isNotEmpty() ||
+            socialSyncState.value.origin != DataOrigin.CLOUD_REAL
+        ) return
+
+        val generation = publicSocialActivitySessionGeneration
+        publicSocialActivityState.value = state.copy(
+            isMarkingLoadedRead = true,
+            busyIds = state.busyIds + activityIds,
+            message = null
+        )
+        val mutation = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repository.markPublicSocialActivitiesRead(activityIds, uid)
+                if (!isCurrentPublicSocialActivityScope(uid, generation)) return@launch
+                val latest = publicSocialActivityState.value
+                val progress = result.getOrNull()
+                val readIds = progress?.readIds.orEmpty()
+                val locallyReadIds = latest.locallyReadIds + readIds
+                val failure = progress?.failure ?: result.exceptionOrNull()
+                val completedCount = readIds.intersect(activityIds.toSet()).size
+                publicSocialActivityState.value = latest.copy(
+                    isMarkingLoadedRead = false,
+                    busyIds = latest.busyIds - activityIds.toSet(),
+                    locallyReadIds = locallyReadIds,
+                    message = when {
+                        failure != null && completedCount > 0 ->
+                            "Se marcaron $completedCount de ${activityIds.size} eventos cargados; no se completó el resto. Inténtalo de nuevo."
+                        failure != null -> "No se pudo marcar la actividad cargada como leída. Inténtalo de nuevo."
+                        completedCount == activityIds.size -> "Actividad cargada marcada como leída."
+                        else -> "La actividad cambió mientras se marcaba; revisa la lista e inténtalo de nuevo."
                     }
                 )
             } catch (cancelled: CancellationException) {

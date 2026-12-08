@@ -86,6 +86,18 @@ class PublicSocialActivityPaginationViewModelTest : FirestoreEmulatorTestBase() 
             assertThat(firstPage.items.map { it.id }.toSet()).hasSize(PublicSocialActivity.PAGE_SIZE)
             assertThat(socialRepository.fetchOlderPublicSocialActivityPage(cursor, pageSize = 49).isFailure).isTrue()
 
+            viewModel.markLoadedPublicSocialActivityRead()
+            val firstPageRead = withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicSocialActivityState.first { state ->
+                    state.status == PublicSocialActivityStatus.READY && state.unreadCount == 0 &&
+                        !state.isMarkingLoadedRead && state.busyIds.isEmpty()
+                }
+            }
+            assertThat(firstPageRead.items).hasSize(PublicSocialActivity.PAGE_SIZE)
+            val notYetLoadedPage = socialRepository.fetchOlderPublicSocialActivityPage(cursor).getOrThrow()
+            assertThat(notYetLoadedPage.items).hasSize(1)
+            assertThat(notYetLoadedPage.items.single().isUnread).isTrue()
+
             viewModel.loadMorePublicSocialActivity()
             val allPages = withTimeout(TEST_TIMEOUT_MS) {
                 viewModel.publicSocialActivityState.first { state ->
@@ -95,20 +107,16 @@ class PublicSocialActivityPaginationViewModelTest : FirestoreEmulatorTestBase() 
             }
             assertThat(allPages.items.map { it.id }.toSet()).containsExactlyElementsIn(expectedActivityIds)
             assertThat(allPages.items.map { it.id }.toSet()).hasSize(allPages.items.size)
-            assertThat(allPages.unreadCount).isEqualTo(ACTIVITY_COUNT)
+            assertThat(allPages.unreadCount).isEqualTo(1)
 
-            val olderPage = socialRepository.fetchOlderPublicSocialActivityPage(cursor).getOrThrow()
-            assertThat(olderPage.items).hasSize(1)
-            val oldItem = olderPage.items.single()
-            viewModel.markPublicSocialActivityRead(oldItem.id)
-            val locallyRead = withTimeout(TEST_TIMEOUT_MS) {
+            viewModel.markLoadedPublicSocialActivityRead()
+            val allLoadedRead = withTimeout(TEST_TIMEOUT_MS) {
                 viewModel.publicSocialActivityState.first { state ->
-                    val item = state.items.firstOrNull { it.id == oldItem.id }
-                    item != null && !state.isUnread(item) && oldItem.id !in state.busyIds
+                    state.status == PublicSocialActivityStatus.READY && state.unreadCount == 0 &&
+                        !state.isMarkingLoadedRead && state.busyIds.isEmpty()
                 }
             }
-            assertThat(locallyRead.locallyReadIds).contains(oldItem.id)
-            assertThat(locallyRead.unreadCount).isEqualTo(ACTIVITY_COUNT - 1)
+            assertThat(allLoadedRead.items).hasSize(ACTIVITY_COUNT)
             val persistedOlderPage = socialRepository.fetchOlderPublicSocialActivityPage(cursor).getOrThrow()
             assertThat(persistedOlderPage.items.single().isUnread).isFalse()
 
