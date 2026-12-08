@@ -20,7 +20,8 @@ class Repository(
     private val favoriteVerseDao: FavoriteVerseDao,
     private val recentChapterDao: RecentChapterDao,
     private val studyEventDao: StudyEventDao,
-    private val context: Context
+    private val context: Context,
+    private val cachedBibleChapterDao: CachedBibleChapterDao? = null
 ) {
     val appContext: Context get() = context.applicationContext
     val preferences: AppPreferences = AppPreferences(context.applicationContext)
@@ -49,6 +50,25 @@ class Repository(
 
     suspend fun clearRecentChapters() {
         recentChapterDao.clearRecents()
+    }
+
+    suspend fun getCachedBibleChapter(bibleId: String, chapterId: String): ResolvedChapter? {
+        val dao = cachedBibleChapterDao ?: return null
+        val canonicalBibleId = BibleClient.canonicalBibleId(bibleId)
+        val cached = dao.getChapter(canonicalBibleId, chapterId) ?: return null
+        return try {
+            cached.toResolvedChapter()
+        } catch (_: Exception) {
+            dao.deleteChapter(canonicalBibleId, chapterId)
+            null
+        }
+    }
+
+    suspend fun cacheBibleChapter(chapter: ResolvedChapter) {
+        val dao = cachedBibleChapterDao ?: return
+        val canonicalBibleId = BibleClient.canonicalBibleId(chapter.bibleId)
+        val entity = chapter.toCachedBibleChapterEntity(canonicalBibleId)
+        dao.upsertAndTrim(entity, REMOTE_CHAPTER_CACHE_LIMIT)
     }
 
     suspend fun insertFavoriteVerse(favoriteVerse: FavoriteVerse): Long {

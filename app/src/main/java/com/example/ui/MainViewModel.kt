@@ -90,6 +90,7 @@ import com.example.data.publicPostNewestFirstComparator
 import com.example.data.visiblePublicPostComments
 import com.example.data.RecentChapter
 import com.example.data.Repository
+import com.example.data.ResolvedChapter
 import com.example.data.RsvpChoice
 import com.example.data.SocialGroup
 import com.example.data.SocialRepository
@@ -6429,6 +6430,12 @@ class MainViewModel(
             streakDays.value = repository.getStreakDays()
         }
     }
+
+    suspend fun getCachedBibleChapter(bibleId: String, chapterId: String): ResolvedChapter? =
+        repository.getCachedBibleChapter(bibleId, chapterId)
+
+    suspend fun cacheBibleChapter(chapter: ResolvedChapter) =
+        repository.cacheBibleChapter(chapter)
 
     fun saveFavoriteVerse(sectionId: String, reference: String, text: String, bibleId: String? = null) {
         viewModelScope.launch {

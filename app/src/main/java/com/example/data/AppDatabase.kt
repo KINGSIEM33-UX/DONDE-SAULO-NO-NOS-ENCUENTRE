@@ -17,9 +17,10 @@ import kotlinx.coroutines.launch
         VerseNote::class,
         FavoriteVerse::class,
         RecentChapter::class,
-        StudyEvent::class
+        StudyEvent::class,
+        CachedBibleChapterEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -28,6 +29,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun favoriteVerseDao(): FavoriteVerseDao
     abstract fun recentChapterDao(): RecentChapterDao
     abstract fun studyEventDao(): StudyEventDao
+    abstract fun cachedBibleChapterDao(): CachedBibleChapterDao
 
     companion object {
         @Volatile
@@ -65,6 +67,27 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `cached_bible_chapters` (" +
+                        "`bibleId` TEXT NOT NULL, " +
+                        "`bookId` TEXT NOT NULL, " +
+                        "`chapterId` TEXT NOT NULL, " +
+                        "`chapterNumber` INTEGER NOT NULL, " +
+                        "`totalChapters` INTEGER NOT NULL, " +
+                        "`reference` TEXT NOT NULL, " +
+                        "`versesJson` TEXT NOT NULL, " +
+                        "`cachedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`bibleId`, `chapterId`))"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_cached_bible_chapters_cachedAt` " +
+                        "ON `cached_bible_chapters` (`cachedAt`)"
+                )
+            }
+        }
+
         fun getDatabase(context: Context, scope: CoroutineScope = appScope): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -72,7 +95,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "donde_saulo_database"
                 )
-                    .addMigrations(MIGRATION_6_7, MIGRATION_7_8)
+                    .addMigrations(MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
                     .fallbackToDestructiveMigration(dropAllTables = false)
                     .addCallback(DatabaseCallback(appScope))
                     .build()

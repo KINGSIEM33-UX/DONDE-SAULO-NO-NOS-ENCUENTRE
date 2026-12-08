@@ -304,7 +304,8 @@ fun BibleReaderScreen(
     bibleId: String?,
     chapterId: String?,
     viewModel: MainViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    fetchChapter: suspend (String, String) -> ResolvedChapter = BibleClient::fetchChapter
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -326,6 +327,7 @@ fun BibleReaderScreen(
 
     var resolvedChapter by remember { mutableStateOf<ResolvedChapter?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
+    var chapterCacheStatus by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var expandedBibleSelector by remember { mutableStateOf(false) }
 
@@ -352,19 +354,58 @@ fun BibleReaderScreen(
     }?.abbreviation ?: currentBibleId
 
     LaunchedEffect(currentBibleId, targetChapterId, retryCounter) {
+        val requestedBibleId = BibleClient.canonicalBibleId(currentBibleId)
+        val existingChapter = resolvedChapter?.takeIf {
+            BibleClient.canonicalBibleId(it.bibleId) == requestedBibleId &&
+                it.chapterId == targetChapterId
+        }
+        resolvedChapter = existingChapter
+        chapterCacheStatus = if (existingChapter != null) {
+            "Copia guardada · comprobando conexión…"
+        } else {
+            null
+        }
         isLoading = true
         loadError = null
         bibleSearchResults = null
         viewModel.clearRawChapterExplanation()
         try {
-            val chapter = BibleClient.fetchChapter(currentBibleId, targetChapterId)
+            try {
+                val cachedChapter = viewModel.getCachedBibleChapter(currentBibleId, targetChapterId)
+                if (cachedChapter != null) {
+                    resolvedChapter = cachedChapter
+                    chapterCacheStatus = "Copia guardada · comprobando conexión…"
+                    viewModel.saveRecentChapter(
+                        cachedChapter.bibleId,
+                        cachedChapter.chapterId,
+                        cachedChapter.reference
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A local database failure must not prevent an online fetch.
+            }
+
+            val chapter = fetchChapter(currentBibleId, targetChapterId)
             resolvedChapter = chapter
+            chapterCacheStatus = null
             viewModel.saveRecentChapter(chapter.bibleId, chapter.chapterId, chapter.reference)
+            try {
+                viewModel.cacheBibleChapter(chapter)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Reading the downloaded chapter remains available if local persistence fails.
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            loadError = "No se pudo cargar el capítulo (${e.localizedMessage ?: "verifica tu conexión a internet"})."
-            resolvedChapter = null
+            if (resolvedChapter != null) {
+                chapterCacheStatus = "No se pudo actualizar. Mostrando la copia guardada."
+            } else {
+                loadError = "No se pudo cargar el capítulo (${e.localizedMessage ?: "verifica tu conexión a internet"})."
+            }
         } finally {
             isLoading = false
         }
@@ -559,12 +600,12 @@ fun BibleReaderScreen(
             }
 
             when {
-                isLoading -> {
+                isLoading && resolvedChapter == null -> {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
                     }
                 }
-                loadError != null -> {
+                loadError != null && resolvedChapter == null -> {
                     Column(
                         modifier = Modifier.fillMaxSize().padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -590,6 +631,32 @@ fun BibleReaderScreen(
                         contentPadding = PaddingValues(horizontal = textPaddingDp.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        item {
+                            chapterCacheStatus?.let { status ->
+                                Card(
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = status,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = { retryCounter++ }) {
+                                            Text("Reintentar")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // AI Chapter Study Banner
                         item {
                             Card(

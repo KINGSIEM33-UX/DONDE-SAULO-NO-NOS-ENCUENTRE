@@ -36,14 +36,15 @@ class AppDatabaseMigrationTest {
     }
 
     @Test
-    fun migratesVersion7To8AndPreservesLegacyIdentityAsUnknown() = runBlocking {
+    fun migratesVersion7Through9AndPreservesLegacyIdentityAsUnknown() = runBlocking {
         val (context, name, database) = openFixture(version = 7)
         val db = database.openHelper.writableDatabase
 
-        assertEquals(8, db.version)
+        assertEquals(9, db.version)
         assertLegacyRowsPreserved(db)
         assertEquals(1, count(db, "SELECT COUNT(*) FROM study_events"))
         assertRoomIdentitySchema(db)
+        assertEquals(0, database.cachedBibleChapterDao().countCachedChapters())
 
         val dao = database.favoriteVerseDao()
         val legacyId = dao.findByIdentity("JHN.3", null, "Juan 3:16")
@@ -145,13 +146,26 @@ class AppDatabaseMigrationTest {
     }
 
     @Test
-    fun migratesVersion6Through7To8AndCreatesStudyEventsTable() = runBlocking {
+    fun migratesVersion6Through9AndCreatesStudyEventsTable() = runBlocking {
         val (_, _, database) = openFixture(version = 6)
         val db = database.openHelper.writableDatabase
 
-        assertEquals(8, db.version)
+        assertEquals(9, db.version)
         assertLegacyRowsPreserved(db)
         assertEquals(0, count(db, "SELECT COUNT(*) FROM study_events"))
+        assertRoomIdentitySchema(db)
+        assertEquals(0, database.cachedBibleChapterDao().countCachedChapters())
+    }
+
+    @Test
+    fun migratesVersion8To9WithoutLosingExistingRows() = runBlocking {
+        val (_, _, database) = openFixture(version = 8)
+        val db = database.openHelper.writableDatabase
+
+        assertEquals(9, db.version)
+        assertLegacyRowsPreserved(db)
+        assertEquals(1, count(db, "SELECT COUNT(*) FROM study_events"))
+        assertEquals(0, database.cachedBibleChapterDao().countCachedChapters())
         assertRoomIdentitySchema(db)
     }
 
@@ -162,7 +176,7 @@ class AppDatabaseMigrationTest {
         seedLegacyRows(context, name, version)
         val database = Room.databaseBuilder(context, AppDatabase::class.java, name)
             .allowMainThreadQueries()
-            .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8)
+            .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
             .build()
         openDatabases += context to (name to database)
         database.openHelper.writableDatabase
@@ -271,6 +285,9 @@ class AppDatabaseMigrationTest {
                 )
                 """.trimIndent()
             )
+        }
+        if (version >= 8) {
+            AppDatabase.MIGRATION_7_8.migrate(db)
         }
     }
 

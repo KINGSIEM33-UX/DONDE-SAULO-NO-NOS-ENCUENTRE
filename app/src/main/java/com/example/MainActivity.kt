@@ -96,7 +96,8 @@ class MainActivity : ComponentActivity() {
             database.favoriteVerseDao(),
             database.recentChapterDao(),
             database.studyEventDao(),
-            applicationContext
+            applicationContext,
+            database.cachedBibleChapterDao()
         )
 
         // Generate main state viewmodel
