@@ -1204,7 +1204,9 @@ service cloud.firestore {
     // Expiration derives from the server-assigned createdAt, never a client clock.
     function isValidPublicStoryShare(data, authorId) {
       return isValidId(authorId) &&
-             (isValidPostPublicStoryShare(data, authorId) || isValidTextPublicStory(data, authorId));
+             (isValidPostPublicStoryShare(data, authorId) ||
+              isValidTextPublicStory(data, authorId) ||
+              isValidMediaPublicStory(data, authorId));
     }
 
     function isValidPostPublicStoryShare(data, authorId) {
@@ -1237,19 +1239,44 @@ service cloud.firestore {
              data.createdAt is timestamp;
     }
 
+    function isValidMediaPublicStory(data, authorId) {
+      return data.keys().hasAll([
+               'schemaVersion', 'authorId', 'authorName', 'authorAvatarUrl', 'mediaId',
+               'mediaType', 'mediaPath', 'videoDurationMillis', 'createdAt'
+             ]) &&
+             data.keys().hasOnly([
+               'schemaVersion', 'authorId', 'authorName', 'authorAvatarUrl', 'mediaId',
+               'mediaType', 'mediaPath', 'videoDurationMillis', 'createdAt'
+             ]) &&
+             data.keys().size() == 9 && data.schemaVersion is int && data.schemaVersion == 3 &&
+             data.authorId == authorId &&
+             data.authorName is string && data.authorName.matches('^[a-zA-Z0-9_.-]{2,60}$') &&
+             isSafePublicAvatarUrl(data.authorAvatarUrl) &&
+             data.mediaId is string && data.mediaId.matches('^public_story_[a-f0-9]{32}$') &&
+             data.mediaPath is string &&
+             ((data.mediaType == 'IMAGE' &&
+               data.mediaPath == 'public-stories/' + authorId + '/' + data.mediaId + '/image' &&
+               data.videoDurationMillis == 0) ||
+              (data.mediaType == 'VIDEO' &&
+               data.mediaPath == 'public-stories/' + authorId + '/' + data.mediaId + '/video' &&
+               data.videoDurationMillis is int &&
+               data.videoDurationMillis >= 1000 && data.videoDurationMillis <= 60000)) &&
+             data.createdAt is timestamp;
+    }
+
     function matchesPublicTextStoryProfile(data, authorId, profile) {
       return isValidPublicProfile(profile, authorId) &&
              data.authorName == profile.username &&
              data.authorAvatarUrl == profile.avatarUrl;
     }
 
-    function isCurrentPublicTextStoryAuthor(data, authorId) {
+    function isCurrentPublicStoryAuthor(data, authorId) {
       let profilePath = /databases/$(database)/documents/public_profiles/$(authorId);
       return existsAfter(profilePath) &&
              matchesPublicTextStoryProfile(data, authorId, getAfter(profilePath).data);
     }
 
-    function isReadablePublicTextStoryAuthor(data, authorId) {
+    function isReadablePublicStoryAuthor(data, authorId) {
       let profilePath = /databases/$(database)/documents/public_profiles/$(authorId);
       return exists(profilePath) &&
              matchesPublicTextStoryProfile(data, authorId, get(profilePath).data);
@@ -1277,13 +1304,18 @@ service cloud.firestore {
     }
 
     function isNewTextPublicStory(data, authorId) {
-      return data.createdAt == request.time && isCurrentPublicTextStoryAuthor(data, authorId);
+      return data.createdAt == request.time && isCurrentPublicStoryAuthor(data, authorId);
+    }
+
+    function isNewMediaPublicStory(data, authorId) {
+      return data.createdAt == request.time && isCurrentPublicStoryAuthor(data, authorId);
     }
 
     function isNewPublicStoryShare(data, authorId) {
       return isValidPublicStoryShare(data, authorId) &&
              ((data.schemaVersion == 1 && isNewPostPublicStoryShare(data, authorId)) ||
-              (data.schemaVersion == 2 && isNewTextPublicStory(data, authorId)));
+              (data.schemaVersion == 2 && isNewTextPublicStory(data, authorId)) ||
+              (data.schemaVersion == 3 && isNewMediaPublicStory(data, authorId)));
     }
 
     function isValidPublicPostEdit(data, oldData, postId) {
@@ -2166,7 +2198,7 @@ service cloud.firestore {
     }
 
     // One document per author; clients read only the known author path, never a global list.
-    // V1 shares require their live post; V2 text stories require the author's active public profile.
+    // V1 shares require their live post; V2/V3 standalone stories require the author's active public profile.
     match /public_story_shares/{authorId} {
       allow get: if isSignedIn() && isValidId(authorId) &&
                     (authorId == request.auth.uid ||
@@ -2175,8 +2207,8 @@ service cloud.firestore {
                        (isValidPublicStoryShare(existing(), authorId) &&
                         existing().createdAt + duration.value(86400, 's') > request.time &&
                         ((existing().schemaVersion == 1 && isPublicStorySource(existing(), authorId)) ||
-                         (existing().schemaVersion == 2 &&
-                          isReadablePublicTextStoryAuthor(existing(), authorId)))))));
+                         ((existing().schemaVersion == 2 || existing().schemaVersion == 3) &&
+                          isReadablePublicStoryAuthor(existing(), authorId)))))));
       allow list: if false;
       allow create: if isSignedIn() && authorId == request.auth.uid &&
                        isNewPublicStoryShare(incoming(), authorId);

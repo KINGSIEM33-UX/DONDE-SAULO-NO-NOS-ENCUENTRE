@@ -3,6 +3,7 @@ package com.example.ui
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -110,6 +111,8 @@ import com.example.data.PublicSocialActivityState
 import com.example.data.PublicSocialActivityStatus
 import com.example.data.PublicSocialActivityType
 import java.text.DateFormat
+import java.io.File
+import kotlinx.coroutines.CancellationException
 
 private enum class PublicSocialMode { FOLLOWING, DISCOVER, SAVED, ACTIVITY }
 
@@ -184,7 +187,9 @@ internal fun PublicStoryRail(
     onOpenStory: (PublicStoryShare) -> Unit,
     onRemoveOwnStory: () -> Unit,
     onRetry: () -> Unit,
-    onCreateTextStory: (() -> Unit)? = null
+    onCreateTextStory: (() -> Unit)? = null,
+    onCreateImageStory: (() -> Unit)? = null,
+    onCreateVideoStory: (() -> Unit)? = null
 ) {
     when (state.status) {
         PublicStorySharesStatus.SIGNED_OUT -> return
@@ -243,7 +248,19 @@ internal fun PublicStoryRail(
             if (state.isSharing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
             else Text("Crear historia de texto")
         }
-        if (onCreateTextStory == null) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = { onCreateImageStory?.invoke() },
+                enabled = onCreateImageStory != null && !state.isSharing && !state.isRemoving,
+                modifier = Modifier.weight(1f).testTag("create_public_image_story")
+            ) { Text("Foto") }
+            OutlinedButton(
+                onClick = { onCreateVideoStory?.invoke() },
+                enabled = onCreateVideoStory != null && !state.isSharing && !state.isRemoving,
+                modifier = Modifier.weight(1f).testTag("create_public_video_story")
+            ) { Text("Vídeo") }
+        }
+        if (onCreateTextStory == null || onCreateImageStory == null || onCreateVideoStory == null) {
             Text(
                 "Activa tu perfil público para publicar una historia independiente.",
                 style = MaterialTheme.typography.bodySmall,
@@ -252,7 +269,7 @@ internal fun PublicStoryRail(
         }
         if (ownStory == null && otherStories.isEmpty()) {
             Text(
-                "Crea una historia de texto o comparte una publicación tuya desde su tarjeta.",
+                "Crea una historia de texto, foto o vídeo, o comparte una publicación tuya desde su tarjeta.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -340,11 +357,13 @@ internal fun PublicStoryViewer(
     onNext: () -> Unit,
     onOpenPost: () -> Unit,
     onMessageAuthor: (() -> Unit)? = null,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    storyImageBytesLoader: suspend (String) -> ByteArray = ::downloadPublicStoryImage,
+    storyVideoFileLoader: suspend (PublicStoryShare, File) -> File = ::downloadPublicStoryVideo
 ) {
     val safeTotal = total.coerceAtLeast(1)
     val safePosition = position.coerceIn(1, safeTotal)
-    val sourcePost = post?.takeIf { !story.isTextStory &&
+    val sourcePost = post?.takeIf { story.isPostStory &&
         it.id == story.postId && it.authorId == story.authorId && it.isValidPublicPost()
     }
 
@@ -365,7 +384,7 @@ internal fun PublicStoryViewer(
                     modifier = Modifier.testTag("public_story_position")
                 )
             }
-            if (!story.isTextStory) {
+            if (story.isPostStory) {
                 TextButton(
                     onClick = onOpenPost,
                     enabled = sourcePost != null,
@@ -407,6 +426,13 @@ internal fun PublicStoryViewer(
                     textAlign = TextAlign.Center
                 )
             }
+        } else if (story.isMediaStory) {
+            PublicStoryMediaContent(
+                story = story,
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                imageBytesLoader = storyImageBytesLoader,
+                videoFileLoader = storyVideoFileLoader
+            )
         } else when (detailStatus) {
             PublicProfileDetailStatus.CLOSED,
             PublicProfileDetailStatus.LOADING -> Box(
@@ -464,7 +490,7 @@ internal fun PublicStoryViewer(
         onMessageAuthor?.let { openConversation ->
             OutlinedButton(
                 onClick = openConversation,
-                enabled = story.isTextStory || sourcePost != null,
+                enabled = story.isTextStory || story.isMediaStory || sourcePost != null,
                 modifier = Modifier.fillMaxWidth().testTag("public_story_message_author")
             ) {
                 Text("Mensaje privado")
@@ -490,6 +516,123 @@ internal fun PublicStoryViewer(
                 Text("Siguiente")
             }
         }
+    }
+}
+
+@Composable
+internal fun PublicStoryMediaContent(
+    story: PublicStoryShare,
+    modifier: Modifier = Modifier,
+    imageBytesLoader: suspend (String) -> ByteArray = ::downloadPublicStoryImage,
+    videoFileLoader: suspend (PublicStoryShare, File) -> File = ::downloadPublicStoryVideo
+) {
+    val context = LocalContext.current
+    var retryCount by remember(story.id, story.mediaPath) { mutableStateOf(0) }
+    var isLoading by remember(story.id, story.mediaPath) { mutableStateOf(true) }
+    var hasError by remember(story.id, story.mediaPath) { mutableStateOf(false) }
+    var imageBytes by remember(story.id, story.mediaPath) { mutableStateOf<ByteArray?>(null) }
+    var videoFile by remember(story.id, story.mediaPath) { mutableStateOf<File?>(null) }
+    var player by remember(story.id, story.mediaPath) { mutableStateOf<VideoView?>(null) }
+
+    LaunchedEffect(story.id, story.mediaPath, story.mediaType, retryCount) {
+        isLoading = true
+        hasError = false
+        imageBytes = null
+        videoFile?.delete()
+        videoFile = null
+        if (!story.isMediaStory || !story.belongsTo(story.authorId)) {
+            hasError = true
+            isLoading = false
+            return@LaunchedEffect
+        }
+        try {
+            if (story.mediaType == PublicStoryShare.IMAGE_MEDIA_TYPE) {
+                imageBytes = imageBytesLoader(story.mediaPath)
+            } else {
+                val destination = File(context.cacheDir, "public-story-${story.id}-${story.mediaId}.mp4")
+                videoFile = videoFileLoader(story, destination)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            hasError = true
+        } finally {
+            isLoading = false
+        }
+    }
+
+    DisposableEffect(story.id, story.mediaPath) {
+        onDispose {
+            player?.stopPlayback()
+            videoFile?.delete()
+        }
+    }
+
+    val loadedVideoFile = videoFile
+    Box(
+        modifier = modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .testTag("public_story_media_canvas"),
+        contentAlignment = Alignment.Center
+    ) {
+        when {
+            isLoading -> CircularProgressIndicator(Modifier.testTag("public_story_media_loading"))
+            hasError -> RetrySocialMessage("No se pudo cargar este archivo multimedia.") { retryCount++ }
+            story.mediaType == PublicStoryShare.IMAGE_MEDIA_TYPE && imageBytes != null -> AsyncImage(
+                model = imageBytes,
+                contentDescription = "Foto de la historia de ${story.authorName}",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().testTag("public_story_image")
+            )
+            story.mediaType == PublicStoryShare.VIDEO_MEDIA_TYPE && loadedVideoFile != null ->
+                androidx.compose.runtime.key(story.id, story.mediaPath) {
+                    AndroidView(
+                        factory = { viewContext ->
+                            VideoView(viewContext).also { videoView ->
+                                player = videoView
+                                videoView.setOnPreparedListener { mediaPlayer ->
+                                    mediaPlayer.isLooping = false
+                                    videoView.start()
+                                }
+                                videoView.setOnErrorListener { _, _, _ ->
+                                    hasError = true
+                                    true
+                                }
+                                videoView.tag = loadedVideoFile.absolutePath
+                                videoView.setVideoURI(Uri.fromFile(loadedVideoFile))
+                            }
+                        },
+                        update = { videoView ->
+                            player = videoView
+                            if (videoView.tag != loadedVideoFile.absolutePath) {
+                                videoView.tag = loadedVideoFile.absolutePath
+                                videoView.setVideoURI(Uri.fromFile(loadedVideoFile))
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize().testTag("public_story_video")
+                    )
+                }
+        }
+    }
+}
+
+private suspend fun downloadPublicStoryImage(path: String): ByteArray =
+    FirebaseStorage.getInstance().reference.child(path)
+        .getBytes(PublicPost.MAX_IMAGE_BYTES.toLong()).await()
+
+private suspend fun downloadPublicStoryVideo(story: PublicStoryShare, destination: File): File {
+    destination.delete()
+    val task = FirebaseStorage.getInstance().reference.child(story.mediaPath).getFile(destination)
+    return try {
+        task.await()
+        destination
+    } catch (cancelled: CancellationException) {
+        task.cancel()
+        destination.delete()
+        throw cancelled
+    } catch (error: Exception) {
+        destination.delete()
+        throw error
     }
 }
 
@@ -630,7 +773,7 @@ fun PublicSocialScreen(
         directMessagesViewModel?.resetShareStatus()
     }
     val selectedStoryIndex = selectedStory?.let { story ->
-        visibleStoryShares.indexOfFirst { it.authorId == story.authorId && it.postId == story.postId }
+        visibleStoryShares.indexOfFirst { it.authorId == story.authorId }
     } ?: -1
     val activeSelectedStory = visibleStoryShares.getOrNull(selectedStoryIndex)
     val closeSelectedStory: () -> Unit = {
@@ -640,15 +783,15 @@ fun PublicSocialScreen(
     }
     val openSelectedStory: (PublicStoryShare) -> Unit = { story ->
         selectedStory = story
-        selectedProfilePostId = story.postId.takeIf { !story.isTextStory }
-        selectedProfileUserId = story.authorId.takeIf { !story.isTextStory }
+        selectedProfilePostId = story.postId.takeIf { story.isPostStory }
+        selectedProfileUserId = story.authorId.takeIf { story.isPostStory }
     }
     val moveSelectedStory: (Int) -> Unit = { offset ->
         if (selectedStoryIndex >= 0) {
             visibleStoryShares.getOrNull(selectedStoryIndex + offset)?.let { story ->
                 selectedStory = story
-                selectedProfilePostId = story.postId.takeIf { !story.isTextStory }
-                selectedProfileUserId = story.authorId.takeIf { !story.isTextStory }
+                selectedProfilePostId = story.postId.takeIf { story.isPostStory }
+                selectedProfileUserId = story.authorId.takeIf { story.isPostStory }
             }
         }
     }
@@ -663,6 +806,12 @@ fun PublicSocialScreen(
             selectedVideoUri = uri
             selectedImageUri = null
         }
+    }
+    val storyImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) viewModel.createPublicImageStory(uri, context.contentResolver)
+    }
+    val storyVideoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) viewModel.createPublicVideoStory(uri, context.contentResolver)
     }
 
     BackHandler(enabled = selectedStory != null) {
@@ -926,6 +1075,12 @@ fun PublicSocialScreen(
                         textStoryDraft = ""
                         textStoryComposerOpen = true
                     }
+                } else null,
+                onCreateImageStory = if (activeUid != null && ownProfile?.belongsTo(activeUid) == true) {
+                    { storyImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                } else null,
+                onCreateVideoStory = if (activeUid != null && ownProfile?.belongsTo(activeUid) == true) {
+                    { storyVideoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
                 } else null
             )
         }
@@ -953,12 +1108,12 @@ fun PublicSocialScreen(
             selectedStory?.let { fallbackStory ->
                 val storyForViewer = activeSelectedStory ?: fallbackStory
                 val hasActiveShare = activeSelectedStory != null
-                val detailMatchesStory = !storyForViewer.isTextStory &&
+                val detailMatchesStory = storyForViewer.isPostStory &&
                     profileDetail.targetUserId == storyForViewer.authorId &&
                     profileDetail.focusedPostId == storyForViewer.postId
                 PublicStoryViewer(
                     story = storyForViewer,
-                    post = if (!storyForViewer.isTextStory && hasActiveShare && detailMatchesStory) {
+                    post = if (storyForViewer.isPostStory && hasActiveShare && detailMatchesStory) {
                         profileDetail.posts.firstOrNull {
                             it.id == storyForViewer.postId && it.authorId == storyForViewer.authorId
                         }
@@ -966,7 +1121,7 @@ fun PublicSocialScreen(
                     position = if (selectedStoryIndex >= 0) selectedStoryIndex + 1 else 1,
                     total = if (hasActiveShare) visibleStoryShares.size else 1,
                     detailStatus = when {
-                        storyForViewer.isTextStory -> PublicProfileDetailStatus.READY
+                        storyForViewer.isTextStory || storyForViewer.isMediaStory -> PublicProfileDetailStatus.READY
                         !hasActiveShare && publicStories.status == PublicStorySharesStatus.LOADING ->
                             PublicProfileDetailStatus.LOADING
                         !hasActiveShare -> PublicProfileDetailStatus.EMPTY

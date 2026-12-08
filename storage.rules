@@ -2,6 +2,7 @@ rules_version = '2';
 
 service firebase.storage {
   match /b/{bucket}/o {
+
     // Public social media is intentionally stored outside private/group media paths.
     // Images are readable by signed-in Adora accounts, while only the path owner
     // may upload or delete the single object bound to a valid public post ID.
@@ -35,6 +36,37 @@ service firebase.storage {
       allow delete: if request.auth != null &&
                        request.auth.uid == authorId &&
                        postId.matches('public_post_[a-f0-9]{32}');
+    }
+
+    // Standalone Story media is authenticated, owner-written and readable for at most 24 h.
+    // The Story document itself enforces blocks; Storage Rules can only query Firestore's
+    // default database, while this app stores its social graph in a named database.
+    match /public-stories/{authorId}/{mediaId}/{assetName} {
+      allow read: if request.auth != null &&
+                     authorId.matches('^[a-zA-Z0-9_-]{1,128}$') &&
+                     mediaId.matches('^public_story_[a-f0-9]{32}$') &&
+                     (assetName == 'image' || assetName == 'video') &&
+                     resource != null &&
+                     request.time < resource.timeCreated + duration.value(86400, 's');
+      allow create: if resource == null &&
+                       request.auth != null &&
+                       request.auth.uid == authorId &&
+                       authorId.matches('^[a-zA-Z0-9_-]{1,128}$') &&
+                       mediaId.matches('^public_story_[a-f0-9]{32}$') &&
+                       ((assetName == 'image' &&
+                         request.resource.size > 0 &&
+                         request.resource.size <= 8 * 1024 * 1024 &&
+                         request.resource.contentType.matches('^image/(jpeg|png|webp)$')) ||
+                        (assetName == 'video' &&
+                         request.resource.size > 0 &&
+                         request.resource.size <= 50 * 1024 * 1024 &&
+                         request.resource.contentType == 'video/mp4'));
+      allow update: if false;
+      allow delete: if request.auth != null &&
+                       request.auth.uid == authorId &&
+                       authorId.matches('^[a-zA-Z0-9_-]{1,128}$') &&
+                       mediaId.matches('^public_story_[a-f0-9]{32}$') &&
+                       (assetName == 'image' || assetName == 'video');
     }
   }
 }

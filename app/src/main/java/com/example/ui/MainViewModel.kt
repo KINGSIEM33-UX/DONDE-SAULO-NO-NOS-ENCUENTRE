@@ -2750,6 +2750,58 @@ class MainViewModel(
         }
     }
 
+    fun createPublicImageStory(uri: Uri, contentResolver: ContentResolver?) {
+        createPublicMediaStory(uri, contentResolver, isVideo = false)
+    }
+
+    fun createPublicVideoStory(uri: Uri, contentResolver: ContentResolver?) {
+        createPublicMediaStory(uri, contentResolver, isVideo = true)
+    }
+
+    private fun createPublicMediaStory(uri: Uri, contentResolver: ContentResolver?, isVideo: Boolean) {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        val state = publicStorySharesState.value
+        if (uid == null || repo == null || state.status != PublicStorySharesStatus.READY) {
+            publicStorySharesState.value = state.copy(
+                actionMessage = "Las historias no están disponibles ahora. Comprueba la conexión e inténtalo de nuevo."
+            )
+            return
+        }
+        if (state.isSharing || state.isRemoving) return
+        val authors = publicStorySharesObservedAuthors ?: return
+        val generation = publicStorySharesSessionGeneration
+        if (!isCurrentPublicStorySharesScope(uid, authors, generation)) return
+        publicStorySharesState.value = state.copy(isSharing = true, actionMessage = null)
+        launchPublicSocialAction(uid, onUnexpectedFailure = { error ->
+            if (isCurrentPublicStorySharesScope(uid, authors, generation)) {
+                publicStorySharesState.value = publicStorySharesState.value.copy(
+                    isSharing = false,
+                    actionMessage = error.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: "No se pudo preparar el medio de la historia."
+                )
+            }
+        }) {
+            val resolver = checkNotNull(contentResolver) { "No se pudo leer el medio seleccionado" }
+            val image = if (isVideo) null else PublicPostImagePayload.readFrom(resolver, uri)
+            val video = if (isVideo) PublicPostVideoPayload.readFrom(resolver, uri) else null
+            if (!isCurrentPublicStorySharesScope(uid, authors, generation)) return@launchPublicSocialAction
+            val result = repo.createPublicMediaStory(uid, image, video)
+            if (!isCurrentPublicStorySharesScope(uid, authors, generation)) return@launchPublicSocialAction
+            publicStorySharesState.value = publicStorySharesState.value.copy(
+                isSharing = false,
+                actionMessage = result.fold(
+                    onSuccess = {
+                        "Tu historia de ${if (isVideo) "vídeo" else "foto"} se publicó durante 24 h."
+                    },
+                    onFailure = {
+                        "No se pudo publicar el medio de la historia. Comprueba que tu perfil público siga activo."
+                    }
+                )
+            )
+        }
+    }
+
     fun deletePublicStoryShare() {
         val uid = currentUserId.value
         val repo = socialRepository

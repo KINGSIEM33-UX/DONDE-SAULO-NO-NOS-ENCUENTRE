@@ -2417,6 +2417,29 @@ function validPublicTextStoryPayload(authorId, authorName, text, overrides = {})
   };
 }
 
+function validPublicMediaStoryPayload(
+  authorId,
+  authorName,
+  mediaId,
+  mediaType = "IMAGE",
+  videoDurationMillis = 0,
+  overrides = {}
+) {
+  const assetName = mediaType === "IMAGE" ? "image" : "video";
+  return {
+    schemaVersion: 3,
+    authorId,
+    authorName,
+    authorAvatarUrl: "",
+    mediaId,
+    mediaType,
+    mediaPath: `public-stories/${authorId}/${mediaId}/${assetName}`,
+    videoDurationMillis,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
 function validPublicPostLikePayload(userId, postId, overrides = {}) {
   return {
     schemaVersion: 1,
@@ -3218,6 +3241,44 @@ test("Public story shares are author-scoped, short-lived, post-bound, profile-bo
     createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
   })));
   await assertFails(bobViewOfAliceStory.update({ text: "Texto editado por otra persona" }));
+  await assertFails(bobViewOfAliceStory.delete());
+
+  const imageMediaId = `public_story_${"a".repeat(32)}`;
+  const videoMediaId = `public_story_${"b".repeat(32)}`;
+  const validImageStory = validPublicMediaStoryPayload(ALICE_UID, "Alice", imageMediaId);
+  await assertSucceeds(aliceStory.set(validImageStory));
+  const bobImageStory = await assertSucceeds(bobViewOfAliceStory.get());
+  assert.equal(bobImageStory.get("schemaVersion"), 3);
+  assert.equal(bobImageStory.get("mediaType"), "IMAGE");
+  assert.equal(bobImageStory.get("mediaPath"), `public-stories/${ALICE_UID}/${imageMediaId}/image`);
+  await assertFails(aliceStory.set(validPublicMediaStoryPayload(ALICE_UID, "Alice", "bad-media-id")));
+  await assertFails(aliceStory.set(validPublicMediaStoryPayload(ALICE_UID, "Alice", imageMediaId, "image")));
+  await assertFails(aliceStory.set(validPublicMediaStoryPayload(ALICE_UID, "Alice", imageMediaId, "IMAGE", 1)));
+  await assertFails(aliceStory.set(validPublicMediaStoryPayload(ALICE_UID, "Impersonated", imageMediaId)));
+  await assertFails(aliceStory.set(validPublicMediaStoryPayload(ALICE_UID, "Alice", imageMediaId, "IMAGE", 0, {
+    mediaPath: `public-stories/${ALICE_UID}/${imageMediaId}/video`,
+  })));
+  await assertFails(aliceStory.set(validPublicMediaStoryPayload(ALICE_UID, "Alice", imageMediaId, "IMAGE", 0, {
+    privateField: "not allowed",
+  })));
+  await assertFails(aliceStory.set(validPublicMediaStoryPayload(ALICE_UID, "Alice", imageMediaId, "IMAGE", 0, {
+    createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+  })));
+
+  await assertSucceeds(aliceStory.set(
+    validPublicMediaStoryPayload(ALICE_UID, "Alice", videoMediaId, "VIDEO", 1000)
+  ));
+  assert.equal((await assertSucceeds(bobViewOfAliceStory.get())).get("videoDurationMillis"), 1000);
+  await assertFails(aliceStory.set(
+    validPublicMediaStoryPayload(ALICE_UID, "Alice", videoMediaId, "VIDEO", 999)
+  ));
+  await assertFails(aliceStory.set(
+    validPublicMediaStoryPayload(ALICE_UID, "Alice", videoMediaId, "VIDEO", 60001)
+  ));
+  await assertFails(aliceStory.set(
+    validPublicMediaStoryPayload(ALICE_UID, "Alice", videoMediaId, "VIDEO", 0)
+  ));
+  await assertFails(bobViewOfAliceStory.update({ mediaPath: "another/path" }));
   await assertFails(bobViewOfAliceStory.delete());
 
   await setAlicePublicProfile("AliceUpdated");

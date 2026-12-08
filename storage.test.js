@@ -112,3 +112,59 @@ test("Public post videos are owner-written MP4s, bounded, immutable and owner-de
   await assertFails(bob.ref(path).delete());
   await assertSucceeds(videoRef.delete());
 });
+
+test("Standalone Story media is authenticated, owner-written, bounded, immutable and owner-deletable", async () => {
+  const mediaId = `public_story_${"a".repeat(32)}`;
+  const imagePath = `public-stories/${ALICE_UID}/${mediaId}/image`;
+  const videoPath = `public-stories/${ALICE_UID}/${mediaId}/video`;
+  const alice = testEnv.authenticatedContext(ALICE_UID).storage();
+  const bob = testEnv.authenticatedContext(BOB_UID).storage();
+  const anonymous = testEnv.unauthenticatedContext().storage();
+  const imageRef = alice.ref(imagePath);
+  const videoRef = alice.ref(videoPath);
+  const imageBytes = new Uint8Array([0xFF, 0xD8, 0xFF, 0x00]);
+  const videoBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+
+  await assertSucceeds(imageRef.put(imageBytes, { contentType: "image/jpeg" }));
+  await assertSucceeds(bob.ref(imagePath).getDownloadURL());
+  await assertFails(anonymous.ref(imagePath).getDownloadURL());
+  await assertFails(bob.ref(imagePath).put(imageBytes, { contentType: "image/jpeg" }));
+  await assertFails(imageRef.put(imageBytes, { contentType: "image/jpeg" }));
+  await assertFails(alice.ref(`public-stories/${ALICE_UID}/not-a-story/image`).put(
+    imageBytes,
+    { contentType: "image/jpeg" }
+  ));
+  await assertFails(alice.ref(`public-stories/${ALICE_UID}/${mediaId}extra/image`).put(
+    imageBytes,
+    { contentType: "image/jpeg" }
+  ));
+  await assertFails(alice.ref(`public-stories/${BOB_UID}/${mediaId}/image`).put(
+    imageBytes,
+    { contentType: "image/jpeg" }
+  ));
+  await assertFails(alice.ref(`public-stories/${ALICE_UID}/${mediaId}/image`).put(
+    imageBytes,
+    { contentType: "image/gif" }
+  ));
+  await assertFails(alice.ref(`public-stories/${ALICE_UID}/public_story_${"e".repeat(32)}/image`).put(
+    imageBytes,
+    { contentType: "image/jpeg-extra" }
+  ));
+  await assertFails(alice.ref(`public-stories/${ALICE_UID}/public_story_${"b".repeat(32)}/image`).put(
+    new Uint8Array(8 * 1024 * 1024 + 1),
+    { contentType: "image/png" }
+  ));
+
+  await assertSucceeds(videoRef.put(videoBytes, { contentType: "video/mp4" }));
+  await assertFails(alice.ref(`public-stories/${ALICE_UID}/public_story_${"c".repeat(32)}/video`).put(
+    videoBytes,
+    { contentType: "video/quicktime" }
+  ));
+  await assertFails(alice.ref(`public-stories/${ALICE_UID}/public_story_${"d".repeat(32)}/video`).put(
+    new Uint8Array(50 * 1024 * 1024 + 1),
+    { contentType: "video/mp4" }
+  ));
+  await assertFails(bob.ref(imagePath).delete());
+  await assertSucceeds(imageRef.delete());
+  await assertSucceeds(videoRef.delete());
+});

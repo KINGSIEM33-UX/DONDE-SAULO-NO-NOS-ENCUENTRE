@@ -314,28 +314,44 @@ data class PublicStoryShare(
     val authorAvatarUrl: String = "",
     val postId: String = "",
     val storyText: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    val mediaId: String = "",
+    val mediaType: String = "",
+    val mediaPath: String = "",
+    val videoDurationMillis: Long = 0L
 ) {
     val isTextStory: Boolean
         get() = schemaVersion == TEXT_SCHEMA_VERSION
+
+    val isMediaStory: Boolean
+        get() = schemaVersion == MEDIA_SCHEMA_VERSION
+
+    val isPostStory: Boolean
+        get() = schemaVersion == CURRENT_SCHEMA_VERSION
 
     val expiresAt: Timestamp?
         get() = createdAt?.let { Timestamp(it.seconds + DURATION_MILLIS / 1000, it.nanoseconds) }
 
     fun belongsTo(expectedAuthorId: String): Boolean {
         val uid = expectedAuthorId.trim()
+        if (!isValidSocialId(uid) || id != uid || authorId != uid) return false
         val created = createdAt?.toDate()?.time ?: return false
         val expires = expiresAt?.toDate()?.time ?: return false
         val duration = expires - created
         val contentIsValid = when (schemaVersion) {
-            CURRENT_SCHEMA_VERSION -> isValidPublicPostId(postId) && storyText.isEmpty()
+            CURRENT_SCHEMA_VERSION -> isValidPublicPostId(postId) && storyText.isEmpty() &&
+                mediaId.isEmpty() && mediaType.isEmpty() && mediaPath.isEmpty() && videoDurationMillis == 0L
             TEXT_SCHEMA_VERSION -> postId.isEmpty() && storyText.isNotBlank() &&
-                storyText == storyText.trim() &&
-                storyText.length <= MAX_TEXT_LENGTH
+                storyText == storyText.trim() && storyText.length <= MAX_TEXT_LENGTH &&
+                mediaId.isEmpty() && mediaType.isEmpty() && mediaPath.isEmpty() && videoDurationMillis == 0L
+            MEDIA_SCHEMA_VERSION -> postId.isEmpty() && storyText.isEmpty() &&
+                isValidPublicStoryMediaId(mediaId) && mediaType in MEDIA_TYPES &&
+                mediaPath == mediaStoragePath(uid, mediaId, mediaType) &&
+                if (mediaType == IMAGE_MEDIA_TYPE) videoDurationMillis == 0L
+                else videoDurationMillis in PublicPost.MIN_VIDEO_DURATION_MILLIS..PublicPost.MAX_VIDEO_DURATION_MILLIS
             else -> false
         }
-        return isValidSocialId(uid) && id == uid && authorId == uid &&
-            contentIsValid &&
+        return contentIsValid &&
             authorName.isNotBlank() && authorName.length <= PublicProfile.MAX_USERNAME_LENGTH &&
             authorAvatarUrl.length <= PublicProfile.MAX_AVATAR_URL_LENGTH &&
             (authorAvatarUrl.isBlank() || PublicProfile.sanitizePublicAvatarUrl(authorAvatarUrl) == authorAvatarUrl) &&
@@ -349,14 +365,33 @@ data class PublicStoryShare(
         const val COLLECTION = "public_story_shares"
         const val CURRENT_SCHEMA_VERSION = 1L
         const val TEXT_SCHEMA_VERSION = 2L
+        const val MEDIA_SCHEMA_VERSION = 3L
+        const val IMAGE_MEDIA_TYPE = "IMAGE"
+        const val VIDEO_MEDIA_TYPE = "VIDEO"
         const val MAX_TEXT_LENGTH = 500
         const val DURATION_MILLIS = 24L * 60 * 60 * 1000
+        private val MEDIA_TYPES = setOf(IMAGE_MEDIA_TYPE, VIDEO_MEDIA_TYPE)
         private val POST_STORED_FIELDS = setOf(
             "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "postId", "createdAt"
         )
         private val TEXT_STORED_FIELDS = setOf(
             "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "text", "createdAt"
         )
+        private val MEDIA_STORED_FIELDS = setOf(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "mediaId", "mediaType",
+            "mediaPath", "videoDurationMillis", "createdAt"
+        )
+
+        fun isValidPublicStoryMediaId(mediaId: String): Boolean =
+            mediaId.matches(Regex("^public_story_[a-f0-9]{32}$"))
+
+        fun mediaStoragePath(authorId: String, mediaId: String, mediaType: String): String {
+            require(isValidSocialId(authorId) && isValidPublicStoryMediaId(mediaId) && mediaType in MEDIA_TYPES) {
+                "La ruta del medio de la historia no es válida"
+            }
+            val assetName = if (mediaType == IMAGE_MEDIA_TYPE) "image" else "video"
+            return "public-stories/$authorId/$mediaId/$assetName"
+        }
 
         fun fromStoredFields(documentId: String, fields: Map<String, Any?>): PublicStoryShare {
             val version = fields["schemaVersion"] as? Long
@@ -392,6 +427,26 @@ data class PublicStoryShare(
                             ?: error("El avatar de la historia no es válido"),
                         storyText = fields["text"] as? String
                             ?: error("El texto de la historia no es válido"),
+                        createdAt = fields["createdAt"] as? Timestamp
+                            ?: error("La fecha de la historia no es válida")
+                    )
+                }
+                MEDIA_SCHEMA_VERSION -> {
+                    require(fields.keys == MEDIA_STORED_FIELDS) {
+                        "La historia multimedia contiene campos no válidos"
+                    }
+                    PublicStoryShare(
+                        id = documentId,
+                        schemaVersion = version,
+                        authorId = fields["authorId"] as? String ?: error("El autor de la historia no es válido"),
+                        authorName = fields["authorName"] as? String ?: error("El nombre de la historia no es válido"),
+                        authorAvatarUrl = fields["authorAvatarUrl"] as? String
+                            ?: error("El avatar de la historia no es válido"),
+                        mediaId = fields["mediaId"] as? String ?: error("El medio de la historia no es válido"),
+                        mediaType = fields["mediaType"] as? String ?: error("El tipo de medio no es válido"),
+                        mediaPath = fields["mediaPath"] as? String ?: error("La ruta del medio no es válida"),
+                        videoDurationMillis = fields["videoDurationMillis"] as? Long
+                            ?: error("La duración del vídeo no es válida"),
                         createdAt = fields["createdAt"] as? Timestamp
                             ?: error("La fecha de la historia no es válida")
                     )
@@ -442,6 +497,54 @@ data class PublicStoryShare(
                 "authorName" to profile.username,
                 "authorAvatarUrl" to profile.avatarUrl,
                 "text" to cleanText,
+                "createdAt" to FieldValue.serverTimestamp()
+            )
+        }
+
+        fun toImageCreateMap(
+            authenticatedUserId: String,
+            profile: PublicProfile,
+            mediaId: String
+        ): Map<String, Any> = toMediaCreateMap(
+            authenticatedUserId, profile, mediaId, IMAGE_MEDIA_TYPE, videoDurationMillis = 0L
+        )
+
+        fun toVideoCreateMap(
+            authenticatedUserId: String,
+            profile: PublicProfile,
+            mediaId: String,
+            videoDurationMillis: Long
+        ): Map<String, Any> = toMediaCreateMap(
+            authenticatedUserId, profile, mediaId, VIDEO_MEDIA_TYPE, videoDurationMillis
+        )
+
+        private fun toMediaCreateMap(
+            authenticatedUserId: String,
+            profile: PublicProfile,
+            mediaId: String,
+            mediaType: String,
+            videoDurationMillis: Long
+        ): Map<String, Any> {
+            val uid = authenticatedUserId.trim()
+            val cleanAvatar = PublicProfile.sanitizePublicAvatarUrl(profile.avatarUrl)
+            require(isValidSocialId(uid) && profile.belongsTo(uid) &&
+                isValidPublicHandle(profile.username) && cleanAvatar == profile.avatarUrl
+            ) {
+                "Activa un perfil público válido para crear una historia"
+            }
+            val mediaPath = mediaStoragePath(uid, mediaId, mediaType)
+            require(if (mediaType == IMAGE_MEDIA_TYPE) videoDurationMillis == 0L
+                else videoDurationMillis in PublicPost.MIN_VIDEO_DURATION_MILLIS..PublicPost.MAX_VIDEO_DURATION_MILLIS
+            ) { "La duración del medio de la historia no es válida" }
+            return mapOf(
+                "schemaVersion" to MEDIA_SCHEMA_VERSION,
+                "authorId" to uid,
+                "authorName" to profile.username,
+                "authorAvatarUrl" to profile.avatarUrl,
+                "mediaId" to mediaId,
+                "mediaType" to mediaType,
+                "mediaPath" to mediaPath,
+                "videoDurationMillis" to videoDurationMillis,
                 "createdAt" to FieldValue.serverTimestamp()
             )
         }

@@ -3015,14 +3015,21 @@ class SocialRepository(
             check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
             val postRef = db.collection(PUBLIC_POSTS_COLLECTION).document(cleanPostId)
             val storyRef = db.collection(PublicStoryShare.COLLECTION).document(cleanUserId)
+            var previousMediaPath = ""
             db.runTransaction { transaction ->
                 check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
                 val post = transaction.get(postRef).toValidPublicPost(cleanPostId)
                 check(post.authorId == cleanUserId) {
                     "Solo puedes compartir una publicación pública propia como historia"
                 }
+                val previousStory = transaction.get(storyRef)
+                previousMediaPath = previousStory.takeIf { it.exists() }
+                    ?.let { runCatching { it.toValidPublicStoryShare(cleanUserId) }.getOrNull() }
+                    ?.takeIf { it.isMediaStory }
+                    ?.mediaPath.orEmpty()
                 transaction.set(storyRef, PublicStoryShare.toCreateMap(cleanUserId, post))
             }.await()
+            cleanupPublicStoryMedia(previousMediaPath)
             check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
             Result.success(Unit)
         } catch (cancelled: CancellationException) {
@@ -3046,6 +3053,7 @@ class SocialRepository(
             check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
             val profileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(cleanUserId)
             val storyRef = db.collection(PublicStoryShare.COLLECTION).document(cleanUserId)
+            var previousMediaPath = ""
             db.runTransaction { transaction ->
                 check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
                 val profile = transaction.get(profileRef).toObject(
@@ -3053,8 +3061,95 @@ class SocialRepository(
                     DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                 )?.takeIf { it.belongsTo(cleanUserId) }
                     ?: error("Activa un perfil público para crear una historia")
+                val previousStory = transaction.get(storyRef)
+                previousMediaPath = previousStory.takeIf { it.exists() }
+                    ?.let { runCatching { it.toValidPublicStoryShare(cleanUserId) }.getOrNull() }
+                    ?.takeIf { it.isMediaStory }
+                    ?.mediaPath.orEmpty()
                 transaction.set(storyRef, PublicStoryShare.toTextCreateMap(cleanUserId, profile, cleanText))
             }.await()
+            cleanupPublicStoryMedia(previousMediaPath)
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            handleFirestoreError(error, OperationType.WRITE, PublicStoryShare.COLLECTION)
+            Result.failure(error)
+        }
+    }
+
+    suspend fun createPublicMediaStory(
+        userId: String = requireUserId(),
+        image: PublicPostImagePayload? = null,
+        video: PublicPostVideoPayload? = null
+    ): Result<Unit> {
+        return try {
+            require((image != null) xor (video != null)) {
+                "Una historia solo puede incluir una foto o un vídeo"
+            }
+            val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val mediaId = "public_story_${UUID.randomUUID().toString().replace("-", "") }"
+            val mediaType = if (image != null) PublicStoryShare.IMAGE_MEDIA_TYPE
+                else PublicStoryShare.VIDEO_MEDIA_TYPE
+            val mediaPath = PublicStoryShare.mediaStoragePath(cleanUserId, mediaId, mediaType)
+            val mediaRef = FirebaseStorage.getInstance().reference.child(mediaPath)
+            val profileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(cleanUserId)
+            val storyRef = db.collection(PublicStoryShare.COLLECTION).document(cleanUserId)
+            var uploadTask: UploadTask? = null
+            var storyCommitted = false
+            var previousMediaPath = ""
+            try {
+                uploadTask = if (image != null) {
+                    mediaRef.putBytes(
+                        image.bytes,
+                        StorageMetadata.Builder().setContentType(image.contentType).build()
+                    )
+                } else {
+                    mediaRef.putFile(
+                        checkNotNull(video).uri,
+                        StorageMetadata.Builder().setContentType(video.contentType).build()
+                    )
+                }
+                uploadTask.await()
+                db.runTransaction { transaction ->
+                    check(requireUserId() == cleanUserId) {
+                        "La cuenta autenticada cambió; vuelve a intentarlo"
+                    }
+                    val profileSnapshot = transaction.get(profileRef)
+                    val previousStory = transaction.get(storyRef)
+                    val profile = profileSnapshot.toObject(
+                        PublicProfile::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )?.takeIf { it.belongsTo(cleanUserId) }
+                        ?: error("Activa tu perfil público para crear una historia")
+                    previousMediaPath = previousStory.takeIf { it.exists() }
+                        ?.let { runCatching { it.toValidPublicStoryShare(cleanUserId) }.getOrNull() }
+                        ?.takeIf { it.isMediaStory }
+                        ?.mediaPath.orEmpty()
+                    val payload = if (image != null) {
+                        PublicStoryShare.toImageCreateMap(cleanUserId, profile, mediaId)
+                    } else {
+                        PublicStoryShare.toVideoCreateMap(
+                            cleanUserId,
+                            profile,
+                            mediaId,
+                            checkNotNull(video).durationMillis
+                        )
+                    }
+                    transaction.set(storyRef, payload)
+                }.await()
+                storyCommitted = true
+            } catch (cancelled: CancellationException) {
+                uploadTask?.cancel()
+                if (!storyCommitted) cleanupUncommittedPublicStoryMedia(mediaRef, storyRef, mediaPath)
+                throw cancelled
+            } catch (error: Exception) {
+                if (!storyCommitted) cleanupUncommittedPublicStoryMedia(mediaRef, storyRef, mediaPath)
+                throw error
+            }
+            cleanupPublicStoryMedia(previousMediaPath)
             check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
             Result.success(Unit)
         } catch (cancelled: CancellationException) {
@@ -3069,7 +3164,21 @@ class SocialRepository(
         return try {
             val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
             check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
-            db.collection(PublicStoryShare.COLLECTION).document(cleanUserId).delete().await()
+            val storyRef = db.collection(PublicStoryShare.COLLECTION).document(cleanUserId)
+            val initialSnapshot = storyRef.get(Source.SERVER).await()
+            val previousMediaPath = initialSnapshot.takeIf { it.exists() }
+                ?.let { runCatching { it.toValidPublicStoryShare(cleanUserId) }.getOrNull() }
+                ?.takeIf { it.isMediaStory }
+                ?.mediaPath.orEmpty()
+            cleanupPublicStoryMedia(previousMediaPath, failOnError = true)
+            db.runTransaction { transaction ->
+                val currentSnapshot = transaction.get(storyRef)
+                if (initialSnapshot.exists() && currentSnapshot.exists() &&
+                    initialSnapshot.data == currentSnapshot.data
+                ) {
+                    transaction.delete(storyRef)
+                }
+            }.await()
             check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
             Result.success(Unit)
         } catch (cancelled: CancellationException) {
@@ -3078,6 +3187,33 @@ class SocialRepository(
             handleFirestoreError(error, OperationType.DELETE, PublicStoryShare.COLLECTION)
             Result.failure(error)
         }
+    }
+
+    private suspend fun cleanupPublicStoryMedia(mediaPath: String, failOnError: Boolean = false) {
+        if (mediaPath.isBlank()) return
+        try {
+            FirebaseStorage.getInstance().reference.child(mediaPath).delete().await()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: StorageException) {
+            if (error.errorCode == StorageException.ERROR_OBJECT_NOT_FOUND) return
+            if (failOnError) throw error
+            Log.w("SocialRepository", "No se pudo limpiar el medio antiguo de una historia pública", error)
+        } catch (error: Exception) {
+            if (failOnError) throw error
+            Log.w("SocialRepository", "No se pudo limpiar el medio antiguo de una historia pública", error)
+        }
+    }
+
+    private suspend fun cleanupUncommittedPublicStoryMedia(
+        mediaRef: StorageReference,
+        storyRef: com.google.firebase.firestore.DocumentReference,
+        mediaPath: String
+    ) = withContext(NonCancellable) {
+        val storySnapshot = runCatching { storyRef.get(Source.SERVER).await() }.getOrNull()
+            ?: return@withContext
+        if (storySnapshot.exists() && storySnapshot.getString("mediaPath") == mediaPath) return@withContext
+        runCatching { mediaRef.delete().await() }
     }
 
     suspend fun createPublicPost(

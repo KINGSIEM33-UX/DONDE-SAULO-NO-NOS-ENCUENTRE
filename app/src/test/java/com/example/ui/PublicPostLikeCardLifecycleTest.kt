@@ -16,7 +16,9 @@ import com.example.data.PublicStorySharesStatus
 import com.example.ui.theme.MyApplicationTheme
 import com.google.common.truth.Truth.assertThat
 import com.google.firebase.Timestamp
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -219,6 +221,99 @@ class PublicPostLikeCardLifecycleTest {
             .isEmpty()
         assertThat(composeTestRule.onAllNodesWithTag("open_public_story_post").fetchSemanticsNodes())
             .isEmpty()
+    }
+
+    @Test
+    fun imageStoryViewerLoadsItsStoragePathWithoutRequiringAPost() {
+        val story = mediaStory("author_123", "IMAGE")
+        val requestedPath = AtomicReference<String?>(null)
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicStoryViewer(
+                    story = story,
+                    post = null,
+                    position = 1,
+                    total = 1,
+                    detailStatus = PublicProfileDetailStatus.CLOSED,
+                    message = null,
+                    onClose = {},
+                    onPrevious = {},
+                    onNext = {},
+                    onOpenPost = {},
+                    onRetry = {},
+                    storyImageBytesLoader = { path ->
+                        requestedPath.set(path)
+                        byteArrayOf(0x01, 0x02, 0x03)
+                    }
+                )
+            }
+        }
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { requestedPath.get() != null }
+        composeTestRule.onNodeWithTag("public_story_viewer").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("public_story_image").assertIsDisplayed()
+        assertThat(requestedPath.get()).isEqualTo(story.mediaPath)
+        assertThat(composeTestRule.onAllNodesWithTag("open_public_story_post").fetchSemanticsNodes())
+            .isEmpty()
+        assertThat(composeTestRule.onAllNodesWithTag("public_story_content_loading").fetchSemanticsNodes())
+            .isEmpty()
+    }
+
+    @Test
+    fun videoStoryCacheFileIsRemovedWhenViewerCloses() {
+        val story = mediaStory("author_123", "VIDEO")
+        val cachedFile = AtomicReference<File?>(null)
+        val isViewerVisible = mutableStateOf(true)
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                if (isViewerVisible.value) {
+                    PublicStoryViewer(
+                        story = story,
+                        post = null,
+                        position = 1,
+                        total = 1,
+                        detailStatus = PublicProfileDetailStatus.CLOSED,
+                        message = null,
+                        onClose = {},
+                        onPrevious = {},
+                        onNext = {},
+                        onOpenPost = {},
+                        onRetry = {},
+                        storyVideoFileLoader = { _, destination ->
+                            destination.parentFile?.mkdirs()
+                            destination.writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18))
+                            cachedFile.set(destination)
+                            destination
+                        }
+                    )
+                }
+            }
+        }
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { cachedFile.get()?.exists() == true }
+        composeTestRule.waitForIdle()
+        assertThat(cachedFile.get()?.exists()).isTrue()
+        composeTestRule.runOnIdle { isViewerVisible.value = false }
+        composeTestRule.waitForIdle()
+        assertThat(cachedFile.get()?.exists()).isFalse()
+    }
+
+    private fun mediaStory(authorId: String, mediaType: String): PublicStoryShare {
+        val mediaId = "public_story_${"1".repeat(32)}"
+        val assetName = if (mediaType == PublicStoryShare.IMAGE_MEDIA_TYPE) "image" else "video"
+        return PublicStoryShare(
+            id = authorId,
+            schemaVersion = PublicStoryShare.MEDIA_SCHEMA_VERSION,
+            authorId = authorId,
+            authorName = "author",
+            mediaId = mediaId,
+            mediaType = mediaType,
+            mediaPath = "public-stories/$authorId/$mediaId/$assetName",
+            videoDurationMillis = if (mediaType == PublicStoryShare.VIDEO_MEDIA_TYPE) 5_000L else 0L,
+            createdAt = Timestamp(java.util.Date(System.currentTimeMillis() - 60_000L))
+        )
     }
 
     @Test

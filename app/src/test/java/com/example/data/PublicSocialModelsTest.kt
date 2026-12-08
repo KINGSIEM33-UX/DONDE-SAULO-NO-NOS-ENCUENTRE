@@ -567,6 +567,76 @@ class PublicSocialModelsTest {
     }
 
     @Test
+    fun standaloneMediaStoryIsOwnerBoundVersionedAndStrictlyValidated() {
+        val createdAt = Timestamp(1_700_000_000, 123_000_000)
+        val profile = PublicProfile(
+            id = "alice_123",
+            userId = "alice_123",
+            username = "alice",
+            usernameLower = "alice",
+            discoverable = true
+        )
+        val imageId = "public_story_${"a".repeat(32)}"
+        val imagePayload = PublicStoryShare.toImageCreateMap("alice_123", profile, imageId)
+        assertThat(imagePayload.keys).containsExactly(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "mediaId", "mediaType",
+            "mediaPath", "videoDurationMillis", "createdAt"
+        )
+        assertThat(imagePayload["schemaVersion"]).isEqualTo(PublicStoryShare.MEDIA_SCHEMA_VERSION)
+        assertThat(imagePayload["mediaType"]).isEqualTo(PublicStoryShare.IMAGE_MEDIA_TYPE)
+        assertThat(imagePayload["mediaPath"]).isEqualTo(
+            "public-stories/alice_123/$imageId/image"
+        )
+        val imageStory = PublicStoryShare.fromStoredFields(
+            "alice_123", imagePayload + ("createdAt" to createdAt)
+        )
+        assertThat(imageStory.isMediaStory).isTrue()
+        assertThat(imageStory.isPostStory).isFalse()
+        assertThat(imageStory.isTextStory).isFalse()
+        assertThat(imageStory.belongsTo("alice_123")).isTrue()
+        assertThat(imageStory.belongsTo("bad/uid")).isFalse()
+        assertThat(imageStory.expiresAt?.seconds!! - createdAt.seconds)
+            .isEqualTo(PublicStoryShare.DURATION_MILLIS / 1000)
+
+        val videoId = "public_story_${"b".repeat(32)}"
+        val videoPayload = PublicStoryShare.toVideoCreateMap("alice_123", profile, videoId, 5_000L)
+        assertThat(videoPayload["mediaType"]).isEqualTo(PublicStoryShare.VIDEO_MEDIA_TYPE)
+        assertThat(videoPayload["videoDurationMillis"]).isEqualTo(5_000L)
+        val videoStory = PublicStoryShare.fromStoredFields(
+            "alice_123", videoPayload + ("createdAt" to createdAt)
+        )
+        assertThat(videoStory.belongsTo("alice_123")).isTrue()
+
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.toImageCreateMap("alice_123", profile, "invalid")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.toVideoCreateMap("alice_123", profile, videoId, 999L)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.toVideoCreateMap("alice_123", profile, videoId, 60_001L)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.toImageCreateMap("bob_456", profile, imageId)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.fromStoredFields(
+                "alice_123", imagePayload + mapOf("createdAt" to createdAt, "privateField" to "no")
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.fromStoredFields(
+                "alice_123", imagePayload + mapOf("createdAt" to createdAt, "mediaType" to "image")
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.fromStoredFields(
+                "alice_123", videoPayload + mapOf("createdAt" to createdAt, "videoDurationMillis" to 999L)
+            )
+        }
+    }
+
+    @Test
     fun publicFollowingStoryObserverScopeIncludesSelfAndExcludesMutedOrBlockedAuthors() {
         val authors = effectivePublicFeedAuthors(
             viewerId = "alice_123",
