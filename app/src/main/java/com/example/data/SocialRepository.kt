@@ -78,6 +78,26 @@ private suspend fun waitForPublicAccessRetry(attempt: Long) {
     withContext(Dispatchers.IO) { delay(publicAccessRetryDelayMs(attempt)) }
 }
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal fun Flow<List<PublicStoryShare>>.withPublicStoryExpiry(
+    nowMillis: () -> Long = System::currentTimeMillis,
+    waitForExpiry: suspend (Long) -> Unit = { delay(it) }
+): Flow<List<PublicStoryShare>> = flatMapLatest { observedShares ->
+    flow {
+        var activeShares = observedShares.filter { it.isActiveAt(nowMillis()) }
+        emit(activeShares)
+        while (activeShares.isNotEmpty()) {
+            val nextExpiryMillis = activeShares
+                .mapNotNull { it.expiresAt?.toDate()?.time }
+                .minOrNull() ?: break
+            waitForExpiry((nextExpiryMillis - nowMillis()).coerceAtLeast(1L))
+            val stillActive = activeShares.filter { it.isActiveAt(nowMillis()) }
+            if (stillActive != activeShares) emit(stillActive)
+            activeShares = stillActive
+        }
+    }
+}
+
 class SocialRepository(
     private val db: FirebaseFirestore
 ) {
@@ -2716,14 +2736,13 @@ class SocialRepository(
         }
         return combine(shareFlows) { observations ->
             observations.filterNotNull()
-                .filter { it.isActiveAt() }
                 .distinctBy { it.authorId }
                 .sortedWith(
                     compareByDescending<PublicStoryShare> { it.createdAt?.seconds ?: Long.MIN_VALUE }
                         .thenByDescending { it.createdAt?.nanoseconds ?: -1 }
                         .thenBy { it.authorId }
                 )
-        }
+        }.withPublicStoryExpiry()
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
