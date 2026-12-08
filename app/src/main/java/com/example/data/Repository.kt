@@ -8,6 +8,7 @@ import com.google.firebase.analytics.FirebaseAnalytics
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -25,8 +26,14 @@ class Repository(
     val preferences: AppPreferences = AppPreferences(context.applicationContext)
 
     val allSections: Flow<List<BibleSection>> = bibleSectionDao.getAllSections()
-    val allFavoriteVerses: Flow<List<FavoriteVerse>> = favoriteVerseDao.getAllFavoriteVerses()
-    val recentChapters: Flow<List<RecentChapter>> = recentChapterDao.getRecentChapters()
+    val allFavoriteVerses: Flow<List<FavoriteVerse>> = favoriteVerseDao.getAllFavoriteVerses().map { favorites ->
+        favorites.map { favorite ->
+            favorite.copy(bibleId = favorite.bibleId?.let(BibleClient::canonicalBibleId))
+        }
+    }
+    val recentChapters: Flow<List<RecentChapter>> = recentChapterDao.getRecentChapters().map { chapters ->
+        chapters.map { chapter -> chapter.copy(bibleId = BibleClient.canonicalBibleId(chapter.bibleId)) }
+    }
     val studyEvents: Flow<List<StudyEvent>> = studyEventDao.getAllEvents()
 
     suspend fun insertStudyEvent(event: StudyEvent): Long = studyEventDao.insertEvent(event)
@@ -35,15 +42,20 @@ class Repository(
     suspend fun deleteStudyEvent(id: Int) = studyEventDao.deleteEvent(id)
 
     suspend fun insertRecentChapter(chapter: RecentChapter) {
-        recentChapterDao.insertRecentChapter(chapter)
+        recentChapterDao.insertRecentChapter(
+            chapter.copy(bibleId = BibleClient.canonicalBibleId(chapter.bibleId))
+        )
     }
 
     suspend fun clearRecentChapters() {
         recentChapterDao.clearRecents()
     }
 
-    suspend fun insertFavoriteVerse(favoriteVerse: FavoriteVerse) {
-        favoriteVerseDao.insertFavoriteVerse(favoriteVerse)
+    suspend fun insertFavoriteVerse(favoriteVerse: FavoriteVerse): Long {
+        val canonicalFavorite = favoriteVerse.copy(
+            bibleId = favoriteVerse.bibleId?.let(BibleClient::canonicalBibleId)
+        )
+        return favoriteVerseDao.insertFavoriteVerseIfAbsent(canonicalFavorite)
     }
 
     suspend fun deleteFavoriteVerse(id: Int) {
@@ -53,8 +65,13 @@ class Repository(
     fun getVerseNotesForSection(sectionId: String): Flow<List<VerseNote>> =
         verseNoteDao.getNotesForSection(sectionId)
 
+    fun getVerseNotesForChapter(sectionId: String, bibleId: String): Flow<List<VerseNote>> =
+        verseNoteDao.getNotesForChapter(sectionId, BibleClient.canonicalBibleId(bibleId))
+
     suspend fun insertVerseNote(note: VerseNote) {
-        verseNoteDao.insertNote(note)
+        verseNoteDao.insertNote(
+            note.copy(bibleId = note.bibleId?.let(BibleClient::canonicalBibleId))
+        )
         addPowerXP(10)
     }
 

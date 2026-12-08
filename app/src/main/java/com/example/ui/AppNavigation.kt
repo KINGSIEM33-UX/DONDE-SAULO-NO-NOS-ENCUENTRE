@@ -834,7 +834,7 @@ fun LibraryScreen(
             val readSectionsCount = allSections.count { it.isRead }
             val totalSectionsCount = allSections.size.coerceAtLeast(1)
             val studyPercent = ((readSectionsCount * 100f) / totalSectionsCount).coerceIn(0f, 100f)
-            val recentUniqueChapters = recentChapters.distinctBy { it.chapterId }.size
+            val recentUniqueChapters = recentChapters.distinctBy { it.chapterId to it.bibleId }.size
             val lastRecent = recentChapters.firstOrNull()
 
             // Spiritual Journey Progress Tracker (Real Room Stats)
@@ -1025,12 +1025,19 @@ fun LibraryScreen(
                         ) {
                             Icon(Icons.Default.DateRange, contentDescription = "Reciente", tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = recent.reference,
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = recent.reference,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Traducción: ${recent.bibleId}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                     }
                 }
@@ -2740,12 +2747,19 @@ fun FavoritesScreen(viewModel: MainViewModel) {
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = item.verseReference,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.verseReference,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = item.bibleId ?: "Traducción no determinada (legacy)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (item.bibleId == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
+                                    )
+                                }
                                 Row {
                                     val context = LocalContext.current
                                     IconButton(onClick = { viewModel.shareVerse(context, item.verseText, item.verseReference) }, modifier = Modifier.size(24.dp)) {

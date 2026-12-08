@@ -87,6 +87,7 @@ import com.example.data.ChapterDto
 import com.example.data.ParsedVerse
 import com.example.data.ResolvedChapter
 import com.example.data.SearchVerseDto
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -119,6 +120,8 @@ fun BibleIndexScreen(
                 it.abbreviation.equals(preferredVersion, ignoreCase = true) ||
                     it.id.equals(preferredVersion, ignoreCase = true)
             } ?: fetched.firstOrNull()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             errorMsg = "No se pudieron cargar las traducciones: ${e.localizedMessage}"
             isLoadingBooks = false
@@ -134,6 +137,8 @@ fun BibleIndexScreen(
             try {
                 books = BibleClient.fetchBooks(bible.id)
                 isLoadingBooks = false
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 errorMsg = "Error cargando libros: ${e.localizedMessage ?: "sin conexión"}"
                 isLoadingBooks = false
@@ -149,6 +154,8 @@ fun BibleIndexScreen(
         chapters = emptyList()
         try {
             chapters = BibleClient.fetchChapters(bible.id, book.id)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             chaptersError = "No se pudieron cargar los capítulos de ${book.name}"
         } finally {
@@ -329,7 +336,8 @@ fun BibleReaderScreen(
     var isSearchLoading by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
 
-    val chapterNotes by viewModel.getNotesForChapter(targetChapterId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val canonicalBibleId = BibleClient.canonicalBibleId(resolvedChapter?.bibleId ?: currentBibleId)
+    val chapterNotes by viewModel.getNotesForChapter(targetChapterId, canonicalBibleId).collectAsStateWithLifecycle(initialValue = emptyList())
     val rawChapterExplanation by viewModel.rawChapterExplanation.collectAsStateWithLifecycle()
     val isGeneratingRawExplanation by viewModel.isGeneratingRawExplanation.collectAsStateWithLifecycle()
 
@@ -352,6 +360,8 @@ fun BibleReaderScreen(
             val chapter = BibleClient.fetchChapter(currentBibleId, targetChapterId)
             resolvedChapter = chapter
             viewModel.saveRecentChapter(chapter.bibleId, chapter.chapterId, chapter.reference)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             loadError = "No se pudo cargar el capítulo (${e.localizedMessage ?: "verifica tu conexión a internet"})."
             resolvedChapter = null
@@ -368,6 +378,8 @@ fun BibleReaderScreen(
             searchError = null
             try {
                 bibleSearchResults = BibleClient.searchVerses(currentBibleId, q)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 searchError = "Error al buscar en la Biblia: ${e.localizedMessage}"
             } finally {
@@ -626,7 +638,7 @@ fun BibleReaderScreen(
                         // Verses List (tappable for Favorite / Note / Share)
                         items(chapter.verses, key = { it.number }) { verse ->
                             val verseRef = "${chapter.reference}:${verse.number}"
-                            val isFav = favoriteVerses.any { it.verseReference == verseRef }
+                            val isFav = favoriteVerses.any { it.verseReference == verseRef && it.bibleId == canonicalBibleId }
                             val matchesChapterFilter = !isSearchActive ||
                                 searchQuery.isBlank() ||
                                 verse.text.contains(searchQuery, ignoreCase = true)
@@ -660,11 +672,11 @@ fun BibleReaderScreen(
                                         PulseHeartButton(
                                             liked = isFav,
                                             onToggle = {
-                                                val existing = favoriteVerses.firstOrNull { it.verseReference == verseRef }
+                                                val existing = favoriteVerses.firstOrNull { it.verseReference == verseRef && it.bibleId == canonicalBibleId }
                                                 if (existing != null) {
                                                     viewModel.deleteFavoriteVerse(existing.id)
                                                 } else {
-                                                    viewModel.saveFavoriteVerse(targetChapterId, verseRef, verse.text)
+                                                    viewModel.saveFavoriteVerse(targetChapterId, verseRef, verse.text, canonicalBibleId)
                                                 }
                                             },
                                             activeColor = Color(0xFFB91C1C),
@@ -690,21 +702,34 @@ fun BibleReaderScreen(
                                 )
                             }
                             items(chapterNotes, key = { it.id }) { note ->
-                                Card(
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (note.bibleId == null && chapterNotes.firstOrNull { it.bibleId == null }?.id == note.id) {
+                                        Text(
+                                            "Notas legacy — traducción no determinada",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                    Card(
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(note.verseReference, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                                            Text(note.noteText, style = MaterialTheme.typography.bodyMedium)
-                                        }
-                                        IconButton(onClick = { viewModel.deleteVerseNote(note.id) }) {
-                                            Icon(Icons.Default.Delete, contentDescription = "Eliminar nota", tint = MaterialTheme.colorScheme.error)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(note.verseReference, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                                                if (note.bibleId == null) {
+                                                    Text("Traducción no determinada", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                                }
+                                                Text(note.noteText, style = MaterialTheme.typography.bodyMedium)
+                                            }
+                                            IconButton(onClick = { viewModel.deleteVerseNote(note.id) }) {
+                                                Icon(Icons.Default.Delete, contentDescription = "Eliminar nota", tint = MaterialTheme.colorScheme.error)
+                                            }
                                         }
                                     }
                                 }
@@ -757,7 +782,7 @@ fun BibleReaderScreen(
     selectedVerseForActions?.let { verse ->
         val chapterRef = resolvedChapter?.reference ?: targetChapterId
         val verseRef = "$chapterRef:${verse.number}"
-        val existingFav = favoriteVerses.firstOrNull { it.verseReference == verseRef }
+        val existingFav = favoriteVerses.firstOrNull { it.verseReference == verseRef && it.bibleId == canonicalBibleId }
 
         AlertDialog(
             onDismissRequest = { selectedVerseForActions = null },
@@ -772,7 +797,7 @@ fun BibleReaderScreen(
                                     viewModel.deleteFavoriteVerse(existingFav.id)
                                     Toast.makeText(context, "Eliminado de favoritos", Toast.LENGTH_SHORT).show()
                                 } else {
-                                    viewModel.saveFavoriteVerse(targetChapterId, verseRef, verse.text)
+                                    viewModel.saveFavoriteVerse(targetChapterId, verseRef, verse.text, canonicalBibleId)
                                     Toast.makeText(context, "Guardado en Favoritos ❤️", Toast.LENGTH_SHORT).show()
                                 }
                                 selectedVerseForActions = null
@@ -853,7 +878,8 @@ fun BibleReaderScreen(
                             viewModel.saveVerseNote(
                                 sectionId = targetChapterId,
                                 verseRef = noteVerseInput.ifBlank { resolvedChapter?.reference ?: targetChapterId },
-                                note = noteTextInput
+                                note = noteTextInput,
+                                bibleId = canonicalBibleId
                             )
                             showNoteDialog = false
                             Toast.makeText(context, "Nota guardada (+10 XP) 📝", Toast.LENGTH_SHORT).show()

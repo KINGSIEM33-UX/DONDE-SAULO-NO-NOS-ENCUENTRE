@@ -19,7 +19,7 @@ import kotlinx.coroutines.launch
         RecentChapter::class,
         StudyEvent::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -53,6 +53,18 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE verse_notes ADD COLUMN bibleId TEXT")
+                db.execSQL("ALTER TABLE favorite_verses ADD COLUMN bibleId TEXT")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_favorite_verses_sectionId_bibleId_verseReference ON favorite_verses(sectionId, bibleId, verseReference)")
+                db.execSQL("CREATE TABLE recent_chapters_v8 (chapterId TEXT NOT NULL, bibleId TEXT NOT NULL, reference TEXT NOT NULL, timestamp INTEGER NOT NULL, PRIMARY KEY(chapterId, bibleId))")
+                db.execSQL("INSERT INTO recent_chapters_v8(chapterId, bibleId, reference, timestamp) SELECT chapterId, bibleId, reference, timestamp FROM recent_chapters")
+                db.execSQL("DROP TABLE recent_chapters")
+                db.execSQL("ALTER TABLE recent_chapters_v8 RENAME TO recent_chapters")
+            }
+        }
+
         fun getDatabase(context: Context, scope: CoroutineScope = appScope): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -60,7 +72,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "donde_saulo_database"
                 )
-                    .addMigrations(MIGRATION_6_7)
+                    .addMigrations(MIGRATION_6_7, MIGRATION_7_8)
                     .fallbackToDestructiveMigration(dropAllTables = false)
                     .addCallback(DatabaseCallback(appScope))
                     .build()

@@ -6430,11 +6430,12 @@ class MainViewModel(
         }
     }
 
-    fun saveFavoriteVerse(sectionId: String, reference: String, text: String) {
+    fun saveFavoriteVerse(sectionId: String, reference: String, text: String, bibleId: String? = null) {
         viewModelScope.launch {
             repository.insertFavoriteVerse(
                 FavoriteVerse(
                     sectionId = sectionId,
+                    bibleId = bibleId,
                     verseReference = reference,
                     verseText = text
                 )
@@ -6540,12 +6541,13 @@ class MainViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    fun saveVerseNote(sectionId: String, verseRef: String, note: String) {
+    fun saveVerseNote(sectionId: String, verseRef: String, note: String, bibleId: String? = null) {
         if (note.isBlank()) return
         viewModelScope.launch {
             repository.insertVerseNote(
                 VerseNote(
                     sectionId = sectionId,
+                    bibleId = bibleId,
                     verseReference = verseRef,
                     noteText = note.trim()
                 )
@@ -6555,7 +6557,7 @@ class MainViewModel(
         }
     }
 
-    fun getNotesForChapter(chapterId: String) = repository.getVerseNotesForSection(chapterId)
+    fun getNotesForChapter(chapterId: String, bibleId: String) = repository.getVerseNotesForChapter(chapterId, bibleId)
 
     fun deleteVerseNote(id: Int) {
         viewModelScope.launch {

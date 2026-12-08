@@ -11,6 +11,9 @@ interface VerseNoteDao {
     @Query("SELECT * FROM verse_notes WHERE sectionId = :sectionId ORDER BY timestamp DESC")
     fun getNotesForSection(sectionId: String): Flow<List<VerseNote>>
 
+    @Query("SELECT * FROM verse_notes WHERE sectionId = :sectionId AND (bibleId = :bibleId OR bibleId IS NULL) ORDER BY timestamp DESC")
+    fun getNotesForChapter(sectionId: String, bibleId: String): Flow<List<VerseNote>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertNote(note: VerseNote)
 

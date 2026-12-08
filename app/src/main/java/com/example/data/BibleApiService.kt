@@ -2,6 +2,7 @@ package com.example.data
 
 import com.example.BuildConfig
 import com.squareup.moshi.JsonClass
+import kotlinx.coroutines.CancellationException
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
@@ -113,6 +114,11 @@ data class ResolvedChapter(
     val totalChapters: Int,
     val reference: String,
     val verses: List<ParsedVerse>
+)
+
+class EmptyChapterException(message: String) : IllegalStateException(message)
+class MissingApiBibleKeyException : IllegalStateException(
+    "No se puede cargar esta traducción: falta una clave válida de API.Bible"
 )
 
 // --- Retrofit Interfaces ---
@@ -234,6 +240,9 @@ object BibleClient {
         }
     }
 
+    fun canonicalBibleId(bibleId: String): String =
+        if (isBollsBibleId(bibleId)) toBollsTranslation(bibleId) else bibleId
+
     fun availableSpanishBibles(): List<BibleDto> = listOf(
         BibleDto("RV1960", "Reina-Valera 1960", "RVR1960", "Traducción clásica en español", LanguageDto("spa", "Español")),
         BibleDto("NVI", "Nueva Versión Internacional", "NVI", "Español contemporáneo claro", LanguageDto("spa", "Español")),
@@ -302,27 +311,34 @@ object BibleClient {
                 }
                 if (spanish.isNotEmpty()) return spanish
                 if (res.isNotEmpty()) return res
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
             }
         }
         return availableSpanishBibles()
     }
 
-    suspend fun fetchBooks(bibleId: String): List<BookDto> {
-        if (hasValidApiBibleKey && !isBollsBibleId(bibleId)) {
-            try {
-                return service.getBooks(bibleId).data
-            } catch (_: Exception) {
-            }
+    internal suspend fun fetchBooks(
+        bibleId: String,
+        apiBibleService: BibleApiService = service,
+        bollsBibleService: BollsBibleApiService = bollsService,
+        apiBibleKeyAvailable: Boolean = hasValidApiBibleKey
+    ): List<BookDto> {
+        if (!isBollsBibleId(bibleId)) {
+            if (!apiBibleKeyAvailable) throw MissingApiBibleKeyException()
+            return apiBibleService.getBooks(bibleId).data
         }
-        val translation = toBollsTranslation(bibleId)
+        val translation = canonicalBibleId(bibleId)
         return try {
-            bollsService.getBooks(translation).map { b ->
+            bollsBibleService.getBooks(translation).map { b ->
                 val usfm = bookNumberToUsfm[b.bookid] ?: b.bookid.toString()
                 BookDto(id = usfm, name = b.name, nameLong = b.name)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
-            // Static Spanish 66-book fallback so navigation works even offline
+            // Static Spanish 66-book metadata fallback for known Bolls translations.
             (1..66).map { num ->
                 val usfm = bookNumberToUsfm[num] ?: num.toString()
                 val name = bookNumberToSpanishName[num] ?: "Libro $num"
@@ -331,12 +347,15 @@ object BibleClient {
         }
     }
 
-    suspend fun fetchChapters(bibleId: String, bookId: String): List<ChapterDto> {
-        if (hasValidApiBibleKey && !isBollsBibleId(bibleId)) {
-            try {
-                return service.getChapters(bibleId, bookId).data.filter { it.number != "intro" }
-            } catch (_: Exception) {
-            }
+    internal suspend fun fetchChapters(
+        bibleId: String,
+        bookId: String,
+        apiBibleService: BibleApiService = service,
+        apiBibleKeyAvailable: Boolean = hasValidApiBibleKey
+    ): List<ChapterDto> {
+        if (!isBollsBibleId(bibleId)) {
+            if (!apiBibleKeyAvailable) throw MissingApiBibleKeyException()
+            return apiBibleService.getChapters(bibleId, bookId).data.filter { it.number != "intro" }
         }
         val bookNum = resolveBookNumber(bookId)
         val count = bookNumberToChaptersCount[bookNum] ?: 1
@@ -347,7 +366,13 @@ object BibleClient {
         }
     }
 
-    suspend fun fetchChapter(bibleId: String, chapterId: String): ResolvedChapter {
+    internal suspend fun fetchChapter(
+        bibleId: String,
+        chapterId: String,
+        apiBibleService: BibleApiService = service,
+        bollsBibleService: BollsBibleApiService = bollsService,
+        apiBibleKeyAvailable: Boolean = hasValidApiBibleKey
+    ): ResolvedChapter {
         val parts = chapterId.split(".")
         val rawBook = parts.getOrNull(0) ?: "JHN"
         val chapterNum = parts.getOrNull(1)?.toIntOrNull()?.coerceAtLeast(1) ?: 3
@@ -356,31 +381,29 @@ object BibleClient {
         val totalChapters = bookNumberToChaptersCount[bookNum] ?: chapterNum
         val bookName = bookNumberToSpanishName[bookNum] ?: rawBook
 
-        if (hasValidApiBibleKey && !isBollsBibleId(bibleId)) {
-            try {
-                val res = service.getChapterContent(bibleId, chapterId).data
-                val parsed = parseApiBibleHtmlToVerses(res.content)
-                return ResolvedChapter(
-                    bibleId = bibleId,
-                    bookId = usfm,
-                    chapterId = "$usfm.$chapterNum",
-                    chapterNumber = chapterNum,
-                    totalChapters = totalChapters,
-                    reference = res.reference ?: "$bookName $chapterNum",
-                    verses = parsed
-                )
-            } catch (_: Exception) {
-            }
+        if (!isBollsBibleId(bibleId)) {
+            if (!apiBibleKeyAvailable) throw MissingApiBibleKeyException()
+            val res = apiBibleService.getChapterContent(bibleId, chapterId).data
+            val parsed = validateChapterVerses(parseApiBibleHtmlToVerses(res.content), "API.Bible")
+            return ResolvedChapter(
+                bibleId = bibleId,
+                bookId = usfm,
+                chapterId = "$usfm.$chapterNum",
+                chapterNumber = chapterNum,
+                totalChapters = totalChapters,
+                reference = res.reference ?: "$bookName $chapterNum",
+                verses = parsed
+            )
         }
 
         val translation = toBollsTranslation(bibleId)
-        val rawVerses = bollsService.getChapterText(translation, bookNum, chapterNum)
-        val verses = rawVerses.map { v ->
+        val rawVerses = bollsBibleService.getChapterText(translation, bookNum, chapterNum)
+        val verses = validateChapterVerses(rawVerses.map { v ->
             ParsedVerse(
                 number = v.verse,
                 text = cleanHtmlTags(v.text)
             )
-        }
+        }, "Bolls.life")
         return ResolvedChapter(
             bibleId = translation,
             bookId = usfm,
@@ -392,32 +415,32 @@ object BibleClient {
         )
     }
 
-    suspend fun searchVerses(bibleId: String, query: String): List<SearchVerseDto> {
+    internal suspend fun searchVerses(
+        bibleId: String,
+        query: String,
+        apiBibleService: BibleApiService = service,
+        bollsBibleService: BollsBibleApiService = bollsService,
+        apiBibleKeyAvailable: Boolean = hasValidApiBibleKey
+    ): List<SearchVerseDto> {
         val clean = query.trim()
         if (clean.isBlank()) return emptyList()
 
-        if (hasValidApiBibleKey && !isBollsBibleId(bibleId)) {
-            try {
-                return service.searchBible(bibleId, clean).data.verses
-            } catch (_: Exception) {
-            }
+        if (!isBollsBibleId(bibleId)) {
+            if (!apiBibleKeyAvailable) throw MissingApiBibleKeyException()
+            return apiBibleService.searchBible(bibleId, clean).data.verses
         }
         val translation = toBollsTranslation(bibleId)
-        return try {
-            bollsService.search(translation, clean).take(25).map { hit ->
-                val usfm = bookNumberToUsfm[hit.book] ?: hit.book.toString()
-                val bookName = bookNumberToSpanishName[hit.book] ?: usfm
-                SearchVerseDto(
-                    id = "$usfm.${hit.chapter}.${hit.verse}",
-                    bibleId = translation,
-                    bookId = usfm,
-                    chapterId = "$usfm.${hit.chapter}",
-                    text = cleanHtmlTags(hit.text),
-                    reference = "$bookName ${hit.chapter}:${hit.verse}"
-                )
-            }
-        } catch (_: Exception) {
-            emptyList()
+        return bollsBibleService.search(translation, clean).take(25).map { hit ->
+            val usfm = bookNumberToUsfm[hit.book] ?: hit.book.toString()
+            val bookName = bookNumberToSpanishName[hit.book] ?: usfm
+            SearchVerseDto(
+                id = "$usfm.${hit.chapter}.${hit.verse}",
+                bibleId = translation,
+                bookId = usfm,
+                chapterId = "$usfm.${hit.chapter}",
+                text = cleanHtmlTags(hit.text),
+                reference = "$bookName ${hit.chapter}:${hit.verse}"
+            )
         }
     }
 
@@ -455,5 +478,13 @@ object BibleClient {
         }
         val plain = cleanHtmlTags(html)
         return if (plain.isNotBlank()) listOf(ParsedVerse(1, plain)) else emptyList()
+    }
+
+    fun validateChapterVerses(verses: List<ParsedVerse>, source: String): List<ParsedVerse> {
+        val nonEmptyVerses = verses.filter { it.text.isNotBlank() }
+        if (nonEmptyVerses.isEmpty()) {
+            throw EmptyChapterException("$source no devolvió texto para un capítulo")
+        }
+        return nonEmptyVerses
     }
 }
