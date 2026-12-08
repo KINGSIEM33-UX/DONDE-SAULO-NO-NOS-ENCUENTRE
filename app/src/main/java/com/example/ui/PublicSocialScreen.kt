@@ -257,6 +257,7 @@ internal fun PublicStoryViewer(
     onPrevious: () -> Unit,
     onNext: () -> Unit,
     onOpenPost: () -> Unit,
+    onMessageAuthor: (() -> Unit)? = null,
     onRetry: () -> Unit
 ) {
     val safeTotal = total.coerceAtLeast(1)
@@ -357,6 +358,16 @@ internal fun PublicStoryViewer(
                         }
                     }
                 }
+            }
+        }
+
+        onMessageAuthor?.let { openConversation ->
+            OutlinedButton(
+                onClick = openConversation,
+                enabled = sourcePost != null,
+                modifier = Modifier.fillMaxWidth().testTag("public_story_message_author")
+            ) {
+                Text("Mensaje privado")
             }
         }
 
@@ -779,6 +790,16 @@ fun PublicSocialScreen(
                     onPrevious = { if (hasActiveShare) moveSelectedStory(-1) },
                     onNext = { if (hasActiveShare) moveSelectedStory(1) },
                     onOpenPost = { if (hasActiveShare) selectedStory = null },
+                    onMessageAuthor = if (directMessagesViewModel != null &&
+                        accountBlocks.status == PublicAccountBlocksStatus.READY &&
+                        storyForViewer.authorId != activeUid &&
+                        storyForViewer.authorId !in accountBlocks.blockedUserIds
+                    ) {
+                        {
+                            directMessagesViewModel.openConversation(storyForViewer.authorId)
+                            onOpenMessages()
+                        }
+                    } else null,
                     onRetry = viewModel::retryPublicProfileDetail
                 )
             }

@@ -14,6 +14,10 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.base.FirestoreEmulatorTestBase
 import com.example.data.AppDatabase
+import com.example.data.DirectConversation
+import com.example.data.DirectMessage
+import com.example.data.DirectMessageDataSource
+import com.example.data.DirectMessageInboxConversation
 import com.example.data.PublicAccountBlocksStatus
 import com.example.data.PublicFeedPreferencesStatus
 import com.example.data.PublicPost
@@ -24,11 +28,14 @@ import com.example.data.Repository
 import com.example.data.SocialRepository
 import com.example.data.UserProfile
 import com.example.ui.theme.MyApplicationTheme
+import com.google.firebase.Timestamp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Rule
@@ -38,6 +45,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
@@ -88,11 +97,24 @@ class PublicStoryViewerScreenIntegrationTest : FirestoreEmulatorTestBase() {
         )
         val viewModel = MainViewModel(localRepository, socialRepository)
         val viewModelStore = ViewModelStore().apply { put("public-story-viewer-integration", viewModel) }
+        val directMessageRepository = RecordingDirectMessageDataSource()
+        val directMessagesViewModel = DirectMessagesViewModel(
+            directMessageRepository,
+            FixedDirectMessagesSessionSource(fixture.viewerUid)
+        )
+        val directMessagesViewModelStore = ViewModelStore().apply {
+            put("public-story-viewer-dm-integration", directMessagesViewModel)
+        }
+        val openMessagesCount = AtomicInteger()
 
         try {
             composeTestRule.setContent {
                 MyApplicationTheme {
-                    PublicSocialScreen(viewModel = viewModel)
+                    PublicSocialScreen(
+                        viewModel = viewModel,
+                        directMessagesViewModel = directMessagesViewModel,
+                        onOpenMessages = { openMessagesCount.incrementAndGet() }
+                    )
                 }
             }
             composeTestRule.waitUntil(timeoutMillis = TEST_TIMEOUT_MS) {
@@ -114,6 +136,7 @@ class PublicStoryViewerScreenIntegrationTest : FirestoreEmulatorTestBase() {
             composeTestRule.onNodeWithTag("public_story_position")
                 .assertTextEquals("Historia 1 de 2 · 24 h")
             composeTestRule.onNodeWithText("Texto del post propio").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("public_story_message_author").assertDoesNotExist()
 
             composeTestRule.onNodeWithTag("close_public_story_viewer").performClick()
             waitForNode("public_story_rail")
@@ -126,6 +149,11 @@ class PublicStoryViewerScreenIntegrationTest : FirestoreEmulatorTestBase() {
             composeTestRule.onNodeWithTag("public_story_position")
                 .assertTextEquals("Historia 2 de 2 · 24 h")
             composeTestRule.onNodeWithText("Texto del post seguido").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("public_story_message_author").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("public_story_message_author").performClick()
+            composeTestRule.waitUntil(timeoutMillis = TEST_TIMEOUT_MS) {
+                fixture.authorUid in directMessageRepository.openedPeerIds && openMessagesCount.get() == 1
+            }
 
             composeTestRule.onNodeWithTag("previous_public_story").performClick()
             waitForFocusedPost(viewModel, fixture, fixture.viewerUid, fixture.ownPostId)
@@ -189,6 +217,7 @@ class PublicStoryViewerScreenIntegrationTest : FirestoreEmulatorTestBase() {
             withMainLooperPumped { viewModel.currentUserId.first { it == null } }
             waitForNodeToDisappear("public_story_viewer")
         } finally {
+            directMessagesViewModelStore.clear()
             viewModelStore.clear()
             localDatabase.close()
             auth.signOut()
@@ -253,6 +282,51 @@ class PublicStoryViewerScreenIntegrationTest : FirestoreEmulatorTestBase() {
         val viewerName: String,
         val authorName: String
     )
+
+    private class RecordingDirectMessageDataSource : DirectMessageDataSource {
+        val openedPeerIds = CopyOnWriteArrayList<String>()
+
+        override suspend fun openConversation(peerId: String, userId: String): Result<DirectConversation> {
+            openedPeerIds += peerId
+            val participants = listOf(userId, peerId).sorted()
+            return Result.success(
+                DirectConversation(
+                    id = "dm_${participants[0]}~${participants[1]}",
+                    schemaVersion = 1L,
+                    participantIds = participants,
+                    participantNames = participants.associateWith { if (it == userId) "viewer" else "author" },
+                    lastMessageId = "",
+                    lastMessageText = "",
+                    lastMessageSenderId = "",
+                    createdAt = Timestamp.now(),
+                    updatedAt = Timestamp.now()
+                )
+            )
+        }
+
+        override fun observeConversations(userId: String): Flow<List<DirectMessageInboxConversation>> =
+            flowOf(emptyList())
+
+        override fun observeMessages(conversationId: String, userId: String): Flow<List<DirectMessage>> =
+            flowOf(emptyList())
+
+        override suspend fun sendMessage(conversationId: String, text: String, userId: String): Result<Unit> =
+            Result.success(Unit)
+
+        override suspend fun sharePublicPost(conversationId: String, postId: String, userId: String): Result<Unit> =
+            Result.success(Unit)
+
+        override suspend fun markConversationRead(
+            conversationId: String,
+            messageId: String,
+            userId: String
+        ): Result<Unit> = Result.success(Unit)
+    }
+
+    private class FixedDirectMessagesSessionSource(private val userId: String) : DirectMessagesSessionSource {
+        override fun currentUserId(): String = userId
+        override fun addListener(listener: (String?) -> Unit): () -> Unit = {}
+    }
 
     private companion object {
         const val TEST_TIMEOUT_MS = 15_000L
