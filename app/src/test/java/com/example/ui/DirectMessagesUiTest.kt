@@ -4,9 +4,11 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
@@ -363,6 +365,78 @@ class DirectMessagesUiTest {
         composeTestRule.onNodeWithText("No tienes conversaciones disponibles para compartir esta publicación.")
             .assertIsDisplayed()
         composeTestRule.onNodeWithTag("send_shared_public_post").assertIsNotEnabled()
+    }
+
+    @Test
+    fun publicSocialMessagesButtonShowsUnreadConversationCountAndOpensInbox() {
+        val conversation = testConversation()
+        val state = DirectMessagesUiState(
+            conversations = listOf(
+                DirectMessageInboxConversation(conversation, hasUnreadMessage = true),
+                DirectMessageInboxConversation(conversation, hasUnreadMessage = false)
+            )
+        )
+        val unreadCount = unreadDirectMessageConversationCount(state)
+        val openedInbox = AtomicInteger()
+
+        assertThat(unreadCount).isEqualTo(1)
+        assertThat(unreadDirectMessageConversationCount(null)).isEqualTo(0)
+        assertThat(unreadDirectMessageBadgeLabel(1)).isEqualTo("1")
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicSocialMessagesButton(
+                    unreadConversationCount = unreadCount,
+                    onClick = { openedInbox.incrementAndGet() }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("public_social_messages_button")
+            .assertIsDisplayed()
+            .performClick()
+        composeTestRule.onNodeWithContentDescription(
+            "Abrir mensajes privados, 1 conversación sin leer"
+        ).assertIsDisplayed()
+        composeTestRule.onNodeWithTag(
+            "public_social_unread_messages_badge",
+            useUnmergedTree = true
+        ).assertIsDisplayed()
+        assertThat(openedInbox.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun publicSocialMessagesButtonHidesZeroAndCapsLargeBadge() {
+        val openedInbox = AtomicInteger()
+        val unreadCount = mutableStateOf(0)
+        assertThat(unreadDirectMessageBadgeLabel(0)).isNull()
+        assertThat(unreadDirectMessageBadgeLabel(12)).isEqualTo("9+")
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicSocialMessagesButton(
+                    unreadConversationCount = unreadCount.value,
+                    onClick = { openedInbox.incrementAndGet() }
+                )
+            }
+        }
+        composeTestRule.onAllNodesWithTag(
+            "public_social_unread_messages_badge",
+            useUnmergedTree = true
+        ).assertCountEquals(0)
+        composeTestRule.onNodeWithContentDescription("Abrir mensajes privados")
+            .assertIsDisplayed()
+            .performClick()
+        assertThat(openedInbox.get()).isEqualTo(1)
+
+        composeTestRule.runOnIdle { unreadCount.value = 12 }
+        composeTestRule.onNodeWithTag(
+            "public_social_unread_messages_badge",
+            useUnmergedTree = true
+        ).assertIsDisplayed().assertTextEquals("9+")
+        composeTestRule.onNodeWithContentDescription(
+            "Abrir mensajes privados, 12 conversaciones sin leer"
+        ).assertIsDisplayed()
     }
 }
 

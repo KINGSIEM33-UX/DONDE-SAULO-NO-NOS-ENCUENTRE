@@ -410,6 +410,57 @@ private fun PublicStoryChip(
     }
 }
 
+internal fun unreadDirectMessageConversationCount(state: DirectMessagesUiState?): Int =
+    state?.conversations?.count { it.hasUnreadMessage } ?: 0
+
+internal fun unreadDirectMessageBadgeLabel(count: Int): String? = when {
+    count <= 0 -> null
+    count > 9 -> "9+"
+    else -> count.toString()
+}
+
+@Composable
+internal fun PublicSocialMessagesButton(
+    unreadConversationCount: Int,
+    onClick: () -> Unit
+) {
+    val unreadCount = unreadConversationCount.coerceAtLeast(0)
+    val badgeLabel = unreadDirectMessageBadgeLabel(unreadCount)
+    val buttonDescription = when (unreadCount) {
+        0 -> "Abrir mensajes privados"
+        1 -> "Abrir mensajes privados, 1 conversación sin leer"
+        else -> "Abrir mensajes privados, $unreadCount conversaciones sin leer"
+    }
+
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier
+            .testTag("public_social_messages_button")
+            .semantics { contentDescription = buttonDescription }
+    ) {
+        Box {
+            Icon(Icons.Default.MailOutline, contentDescription = null)
+            if (badgeLabel != null) {
+                Surface(
+                    modifier = Modifier.align(Alignment.TopEnd),
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        modifier = Modifier
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                            .testTag("public_social_unread_messages_badge"),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun PublicSocialScreen(
     viewModel: MainViewModel,
@@ -436,6 +487,7 @@ fun PublicSocialScreen(
     val activity by viewModel.publicSocialActivityState.collectAsStateWithLifecycle()
     val profileMessage by viewModel.publicProfileActionMessage.collectAsStateWithLifecycle()
     val directMessagesState = directMessagesViewModel?.state?.collectAsStateWithLifecycle()?.value
+    val unreadConversationCount = unreadDirectMessageConversationCount(directMessagesState)
     val activeUid = uid
     val context = LocalContext.current
     val followingIds = remember(following) { following.map { it.followedId }.toSet() }
@@ -609,12 +661,10 @@ fun PublicSocialScreen(
                     Text("Publicaciones separadas de tu grupo privado", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (directMessagesViewModel != null) {
-                    IconButton(
-                        onClick = onOpenMessages,
-                        modifier = Modifier.testTag("public_social_messages_button")
-                    ) {
-                        Icon(Icons.Default.MailOutline, contentDescription = "Abrir mensajes privados")
-                    }
+                    PublicSocialMessagesButton(
+                        unreadConversationCount = unreadConversationCount,
+                        onClick = onOpenMessages
+                    )
                 }
                 IconButton(
                     onClick = {
