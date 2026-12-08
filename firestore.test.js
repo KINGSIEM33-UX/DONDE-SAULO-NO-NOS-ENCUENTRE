@@ -4993,6 +4993,33 @@ async function seedMutualDirectMessagePair(
     }));
 }
 
+test("Direct-message inbox creation by peer is only allowed with a new atomic conversation", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  await seedMutualDirectMessagePair(aliceDb, bobDb);
+
+  const conversationId = directConversationIdFor(ALICE_UID, BOB_UID);
+  const conversationRef = aliceDb.collection("direct_conversations").doc(conversationId);
+  const bobInboxRef = bobDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId);
+
+  await assertSucceeds(createDirectConversationWithInbox(
+    aliceDb, conversationRef, validDirectConversationPayload()
+  ));
+  const updatedAt = (await assertSucceeds(conversationRef.get())).get("updatedAt");
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("social_graph").doc(BOB_UID)
+      .collection("direct_message_inbox").doc(conversationId).delete();
+  });
+
+  const bobInboxEntry = directMessageInboxEntryPayload(
+    BOB_UID, ALICE_UID, conversationId, updatedAt
+  );
+  await assertFails(aliceDb.collection("social_graph").doc(BOB_UID)
+    .collection("direct_message_inbox").doc(conversationId).set(bobInboxEntry));
+  await assertSucceeds(bobInboxRef.set(bobInboxEntry));
+});
+
 test("Direct-message first-open transaction may check missing conversation and private inbox paths", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();

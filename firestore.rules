@@ -1918,8 +1918,11 @@ service cloud.firestore {
       allow list: if isSignedIn() && isValidId(ownerId) && request.auth.uid == ownerId &&
                      request.query.limit is int && request.query.limit > 0 &&
                      request.query.limit <= 50;
+      // A peer row may be created only with a brand-new thread; established-thread repairs are owner-only.
       allow create: if isSignedIn() && isValidId(ownerId) &&
                        existsAfter(/databases/$(database)/documents/direct_conversations/$(conversationId)) &&
+                       (request.auth.uid == ownerId ||
+                        !exists(/databases/$(database)/documents/direct_conversations/$(conversationId))) &&
                        request.auth.uid in getAfter(
                          /databases/$(database)/documents/direct_conversations/$(conversationId)
                        ).data.participantIds &&
