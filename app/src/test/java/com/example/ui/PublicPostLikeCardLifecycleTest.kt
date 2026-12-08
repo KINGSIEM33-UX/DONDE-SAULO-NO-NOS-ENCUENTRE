@@ -1,9 +1,15 @@
 package com.example.ui
 
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.example.data.PublicPost
+import com.example.data.PublicProfileDetailStatus
 import com.example.data.PublicStoryShare
 import com.example.data.PublicStorySharesState
 import com.example.data.PublicStorySharesStatus
@@ -17,8 +23,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 
 @RunWith(RobolectricTestRunner::class)
@@ -150,6 +158,48 @@ class PublicPostLikeCardLifecycleTest {
         assertThat(removals.get()).isEqualTo(1)
     }
 
+    @Test
+    fun storyRailOpensViewerNavigationCloseAndOpenNormalPost() {
+        val now = System.currentTimeMillis()
+        val ownStory = story("viewer_123", "viewer", "public_post_${"d".repeat(32)}", now)
+        val firstStory = story("author_123", "author", "public_post_${"e".repeat(32)}", now)
+        val secondStory = story("author_456", "second", "public_post_${"f".repeat(32)}", now)
+        val stories = listOf(ownStory, firstStory, secondStory)
+        val posts = listOf(
+            postForStory(ownStory, "Historia propia"),
+            postForStory(firstStory, "Primera historia"),
+            postForStory(secondStory, "Segunda historia")
+        )
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicStoryRouteTestHost(stories, posts)
+            }
+        }
+
+        composeTestRule.onNodeWithTag("public_story_author_123").performClick()
+        composeTestRule.onNodeWithTag("public_story_viewer").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("public_story_position")
+            .assertTextEquals("Historia 2 de 3 · 24 h")
+        composeTestRule.onNodeWithText("Primera historia").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("close_public_story_viewer").performClick()
+        composeTestRule.onNodeWithTag("public_story_rail").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("public_story_author_123").performClick()
+
+        composeTestRule.onNodeWithTag("next_public_story").performClick()
+        composeTestRule.onNodeWithTag("public_story_position")
+            .assertTextEquals("Historia 3 de 3 · 24 h")
+        composeTestRule.onNodeWithText("Segunda historia").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("previous_public_story").performClick()
+        composeTestRule.onNodeWithTag("public_story_position")
+            .assertTextEquals("Historia 2 de 3 · 24 h")
+
+        composeTestRule.onNodeWithTag("open_public_story_post").performClick()
+        composeTestRule.onNodeWithTag("normal_public_post_detail").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Publicación normal: Primera historia").assertIsDisplayed()
+    }
+
     private fun story(authorId: String, name: String, postId: String, now: Long): PublicStoryShare {
         val createdAt = Timestamp(java.util.Date(now - 60_000L))
         return PublicStoryShare(
@@ -158,6 +208,59 @@ class PublicPostLikeCardLifecycleTest {
             authorName = name,
             postId = postId,
             createdAt = createdAt
+        )
+    }
+
+    private fun postForStory(story: PublicStoryShare, text: String): PublicPost = PublicPost(
+        id = story.postId,
+        authorId = story.authorId,
+        authorName = story.authorName,
+        text = text
+    )
+}
+
+@Composable
+private fun PublicStoryRouteTestHost(stories: List<PublicStoryShare>, posts: List<PublicPost>) {
+    val selectedStoryState = remember { mutableStateOf<PublicStoryShare?>(null) }
+    val openedPostState = remember { mutableStateOf<PublicPost?>(null) }
+    val selectedStory = selectedStoryState.value
+    val openedPost = openedPostState.value
+
+    when {
+        openedPost != null -> Text(
+            "Publicación normal: ${openedPost.text}",
+            modifier = Modifier.testTag("normal_public_post_detail")
+        )
+        selectedStory != null -> {
+            val index = stories.indexOfFirst {
+                it.authorId == selectedStory.authorId && it.postId == selectedStory.postId
+            }.coerceAtLeast(0)
+            val post = posts.getOrNull(index)
+            PublicStoryViewer(
+                story = selectedStory,
+                post = post,
+                position = index + 1,
+                total = stories.size,
+                detailStatus = PublicProfileDetailStatus.READY,
+                message = null,
+                onClose = { selectedStoryState.value = null },
+                onPrevious = { stories.getOrNull(index - 1)?.let { selectedStoryState.value = it } },
+                onNext = { stories.getOrNull(index + 1)?.let { selectedStoryState.value = it } },
+                onOpenPost = { post?.let { openedPostState.value = it } },
+                onRetry = {}
+            )
+        }
+        else -> PublicStoryRail(
+            state = PublicStorySharesState(
+                status = PublicStorySharesStatus.READY,
+                shares = stories
+            ),
+            currentUid = stories.firstOrNull()?.authorId.orEmpty(),
+            currentUserName = "Viewer",
+            currentAvatarUrl = "",
+            onOpenStory = { selectedStoryState.value = it },
+            onRemoveOwnStory = {},
+            onRetry = {}
         )
     }
 }

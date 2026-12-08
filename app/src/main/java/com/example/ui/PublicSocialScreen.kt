@@ -246,6 +246,143 @@ internal fun PublicStoryRail(
 }
 
 @Composable
+internal fun PublicStoryViewer(
+    story: PublicStoryShare,
+    post: PublicPost?,
+    position: Int,
+    total: Int,
+    detailStatus: PublicProfileDetailStatus,
+    message: String?,
+    onClose: () -> Unit,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+    onOpenPost: () -> Unit,
+    onRetry: () -> Unit
+) {
+    val safeTotal = total.coerceAtLeast(1)
+    val safePosition = position.coerceIn(1, safeTotal)
+    val sourcePost = post?.takeIf {
+        it.id == story.postId && it.authorId == story.authorId && it.isValidPublicPost()
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize().testTag("public_story_viewer"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            IconButton(onClick = onClose, modifier = Modifier.testTag("close_public_story_viewer")) {
+                Icon(Icons.Default.ArrowBack, contentDescription = "Cerrar historia")
+            }
+            Column(Modifier.weight(1f)) {
+                Text("@${story.authorName}", fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Historia $safePosition de $safeTotal · 24 h",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("public_story_position")
+                )
+            }
+            TextButton(
+                onClick = onOpenPost,
+                enabled = sourcePost != null,
+                modifier = Modifier.testTag("open_public_story_post")
+            ) {
+                Text("Ver publicación")
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            repeat(safeTotal) { index ->
+                Surface(
+                    modifier = Modifier.weight(1f).heightIn(min = 4.dp, max = 4.dp)
+                        .testTag("public_story_segment_$index"),
+                    shape = CircleShape,
+                    color = if (index < safePosition) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surfaceVariant
+                ) {}
+            }
+        }
+
+        when (detailStatus) {
+            PublicProfileDetailStatus.CLOSED,
+            PublicProfileDetailStatus.LOADING -> Box(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(Modifier.testTag("public_story_content_loading"))
+            }
+            PublicProfileDetailStatus.ERROR -> Box(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                RetrySocialMessage(message ?: "No se pudo cargar esta historia.", onRetry)
+            }
+            PublicProfileDetailStatus.EMPTY -> Box(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                SocialInfoCard("La publicación de esta historia ya no está disponible.")
+            }
+            PublicProfileDetailStatus.READY -> {
+                if (sourcePost == null) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        SocialInfoCard("La publicación de esta historia no está disponible para tu cuenta.")
+                    }
+                } else {
+                    androidx.compose.runtime.key(story.postId) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (sourcePost.text.isNotBlank()) {
+                                Text(sourcePost.text, style = MaterialTheme.typography.bodyLarge)
+                            }
+                            if (sourcePost.imagePath.isNotBlank()) {
+                                PublicPostImage(sourcePost.id, sourcePost.imagePath) { imagePath ->
+                                    FirebaseStorage.getInstance().reference.child(imagePath).downloadUrl.await().toString()
+                                }
+                            }
+                            if (sourcePost.videoPath.isNotBlank()) {
+                                PublicPostVideo(sourcePost.id, sourcePost.videoPath, sourcePost.videoDurationMillis) { videoPath ->
+                                    FirebaseStorage.getInstance().reference.child(videoPath).downloadUrl.await().toString()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            OutlinedButton(
+                onClick = onPrevious,
+                enabled = safePosition > 1 && detailStatus != PublicProfileDetailStatus.LOADING,
+                modifier = Modifier.testTag("previous_public_story")
+            ) {
+                Text("Anterior")
+            }
+            OutlinedButton(
+                onClick = onNext,
+                enabled = safePosition < safeTotal && detailStatus != PublicProfileDetailStatus.LOADING,
+                modifier = Modifier.testTag("next_public_story")
+            ) {
+                Text("Siguiente")
+            }
+        }
+    }
+}
+
+@Composable
 private fun PublicStoryChip(
     name: String,
     avatarUrl: String,
@@ -303,6 +440,10 @@ fun PublicSocialScreen(
     val context = LocalContext.current
     val followingIds = remember(following) { following.map { it.followedId }.toSet() }
     val ownStoryPostId = publicStories.shares.firstOrNull { it.authorId == activeUid }?.postId
+    val visibleStoryShares = remember(publicStories.shares, uid, accountBlocks.blockedUserIds) {
+        val eligible = publicStories.shares.filterNot { it.authorId in accountBlocks.blockedUserIds }
+        listOfNotNull(eligible.firstOrNull { it.authorId == uid }) + eligible.filterNot { it.authorId == uid }
+    }
 
     var mode by remember(uid) { mutableStateOf(PublicSocialMode.FOLLOWING) }
     var draft by remember(uid) { mutableStateOf("") }
@@ -310,6 +451,7 @@ fun PublicSocialScreen(
     var selectedVideoUri by remember(uid) { mutableStateOf<Uri?>(null) }
     var selectedProfileUserId by remember(uid) { mutableStateOf<String?>(null) }
     var selectedProfilePostId by remember(uid) { mutableStateOf<String?>(null) }
+    var selectedStory by remember(uid) { mutableStateOf<PublicStoryShare?>(null) }
     var selectedSharePost by remember(uid) { mutableStateOf<PublicPost?>(null) }
     var selectedShareConversationId by remember(uid) { mutableStateOf<String?>(null) }
     var followingManagerOpen by remember(uid) { mutableStateOf(false) }
@@ -319,6 +461,29 @@ fun PublicSocialScreen(
         selectedSharePost = post
         selectedShareConversationId = null
         directMessagesViewModel?.resetShareStatus()
+    }
+    val selectedStoryIndex = selectedStory?.let { story ->
+        visibleStoryShares.indexOfFirst { it.authorId == story.authorId && it.postId == story.postId }
+    } ?: -1
+    val activeSelectedStory = visibleStoryShares.getOrNull(selectedStoryIndex)
+    val closeSelectedStory: () -> Unit = {
+        selectedStory = null
+        selectedProfilePostId = null
+        selectedProfileUserId = null
+    }
+    val openSelectedStory: (PublicStoryShare) -> Unit = { story ->
+        selectedStory = story
+        selectedProfilePostId = story.postId
+        selectedProfileUserId = story.authorId
+    }
+    val moveSelectedStory: (Int) -> Unit = { offset ->
+        if (selectedStoryIndex >= 0) {
+            visibleStoryShares.getOrNull(selectedStoryIndex + offset)?.let { story ->
+                selectedStory = story
+                selectedProfilePostId = story.postId
+                selectedProfileUserId = story.authorId
+            }
+        }
     }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -333,7 +498,10 @@ fun PublicSocialScreen(
         }
     }
 
-    BackHandler(enabled = selectedProfileUserId != null) {
+    BackHandler(enabled = selectedStory != null) {
+        closeSelectedStory()
+    }
+    BackHandler(enabled = selectedProfileUserId != null && selectedStory == null) {
         selectedProfileUserId = null
         selectedProfilePostId = null
     }
@@ -355,8 +523,24 @@ fun PublicSocialScreen(
             viewModel.closePublicProfileDetail()
         }
     }
+    LaunchedEffect(
+        uid, selectedStory, publicStories.status, visibleStoryShares,
+        accountBlocks.status, accountBlocks.blockedUserIds
+    ) {
+        val story = selectedStory ?: return@LaunchedEffect
+        val removedOrExpired = publicStories.status == PublicStorySharesStatus.READY &&
+            visibleStoryShares.none { it.authorId == story.authorId && it.postId == story.postId }
+        val storyScopeUnavailable = publicStories.status == PublicStorySharesStatus.ERROR ||
+            publicStories.status == PublicStorySharesStatus.SIGNED_OUT
+        if (uid == null || storyScopeUnavailable || accountBlocks.status != PublicAccountBlocksStatus.READY ||
+            story.authorId in accountBlocks.blockedUserIds || removedOrExpired
+        ) {
+            closeSelectedStory()
+        }
+    }
     LaunchedEffect(requestedSharedPostNavigation) {
         requestedSharedPostNavigation?.let { requested ->
+            selectedStory = null
             selectedProfilePostId = requested.postId
             selectedProfileUserId = requested.authorId
             onRequestedSharedPostConsumed()
@@ -383,6 +567,7 @@ fun PublicSocialScreen(
             .testTag("public_social_screen"),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (selectedStory == null) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             if (selectedProfileUserId != null) {
                 IconButton(
@@ -444,6 +629,7 @@ fun PublicSocialScreen(
                     Icon(Icons.Default.Refresh, contentDescription = "Actualizar")
                 }
             }
+        }
         }
 
         if (selectedProfileUserId == null && !followingManagerOpen) {
@@ -508,10 +694,7 @@ fun PublicSocialScreen(
                 currentUid = uid.orEmpty(),
                 currentUserName = ownProfile?.username ?: "Tú",
                 currentAvatarUrl = ownProfile?.avatarUrl.orEmpty(),
-                onOpenStory = { story ->
-                    selectedProfilePostId = story.postId
-                    selectedProfileUserId = story.authorId
-                },
+                onOpenStory = openSelectedStory,
                 onRemoveOwnStory = viewModel::deletePublicStoryShare,
                 onRetry = viewModel::retryPublicSocial
             )
@@ -519,6 +702,36 @@ fun PublicSocialScreen(
 
         if (uid == null) {
             SocialInfoCard("Inicia sesión desde Inicio para ver publicaciones y descubrir perfiles públicos.")
+        } else if (selectedStory != null) {
+            selectedStory?.let { fallbackStory ->
+                val storyForViewer = activeSelectedStory ?: fallbackStory
+                val hasActiveShare = activeSelectedStory != null
+                val detailMatchesStory = profileDetail.targetUserId == storyForViewer.authorId &&
+                    profileDetail.focusedPostId == storyForViewer.postId
+                PublicStoryViewer(
+                    story = storyForViewer,
+                    post = if (hasActiveShare && detailMatchesStory) {
+                        profileDetail.posts.firstOrNull {
+                            it.id == storyForViewer.postId && it.authorId == storyForViewer.authorId
+                        }
+                    } else null,
+                    position = if (selectedStoryIndex >= 0) selectedStoryIndex + 1 else 1,
+                    total = if (hasActiveShare) visibleStoryShares.size else 1,
+                    detailStatus = when {
+                        !hasActiveShare && publicStories.status == PublicStorySharesStatus.LOADING ->
+                            PublicProfileDetailStatus.LOADING
+                        !hasActiveShare -> PublicProfileDetailStatus.EMPTY
+                        !detailMatchesStory -> PublicProfileDetailStatus.LOADING
+                        else -> profileDetail.status
+                    },
+                    message = profileDetail.message.takeIf { detailMatchesStory },
+                    onClose = closeSelectedStory,
+                    onPrevious = { if (hasActiveShare) moveSelectedStory(-1) },
+                    onNext = { if (hasActiveShare) moveSelectedStory(1) },
+                    onOpenPost = { if (hasActiveShare) selectedStory = null },
+                    onRetry = viewModel::retryPublicProfileDetail
+                )
+            }
         } else if (selectedProfileUserId != null) {
             when (profileDetail.status) {
                 PublicProfileDetailStatus.CLOSED,
