@@ -123,6 +123,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.delay
@@ -2993,7 +2994,9 @@ class MainViewModel(
                 val detailPostsFlow = if (profile == null && cleanTargetId != uid && cleanFocusedPostId != null) {
                     focusedPostFlow.map { focusedPost -> focusedPost to emptyList() }
                 } else {
+                    // Render an authorized focused post without waiting for the profile feed listener.
                     val profilePostsFlow = repo.observePublicFeed(listOf(cleanTargetId))
+                        .onStart { emit(emptyList()) }
                     focusedPostFlow.combine(profilePostsFlow) { focusedPost, posts -> focusedPost to posts }
                 }
                 detailPostsFlow

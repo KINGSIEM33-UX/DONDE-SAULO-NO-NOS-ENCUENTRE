@@ -3,6 +3,7 @@ package com.example.ui
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -63,6 +64,8 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -108,6 +111,16 @@ import java.text.DateFormat
 private enum class PublicSocialMode { FOLLOWING, DISCOVER, SAVED, ACTIVITY }
 
 data class SharedPublicPostNavigation(val postId: String, val authorId: String)
+
+private data class PendingPublicSocialCommentsOpen(
+    val sessionUserId: String,
+    val postAuthorId: String,
+    val postId: String,
+    val navigationStarted: Boolean = false
+)
+
+internal fun shouldAutoOpenPublicPostComments(activity: PublicSocialActivity): Boolean =
+    activity.type == PublicSocialActivityType.COMMENT || activity.type == PublicSocialActivityType.REPLY
 
 private fun publicPostCommentActions(viewModel: MainViewModel, postId: String): PublicPostCommentActions =
     PublicPostCommentActions(
@@ -514,6 +527,7 @@ fun PublicSocialScreen(
     var selectedVideoUri by remember(uid) { mutableStateOf<Uri?>(null) }
     var selectedProfileUserId by remember(uid) { mutableStateOf<String?>(null) }
     var selectedProfilePostId by remember(uid) { mutableStateOf<String?>(null) }
+    var pendingCommentsOpen by remember(uid) { mutableStateOf<PendingPublicSocialCommentsOpen?>(null) }
     var selectedStory by remember(uid) { mutableStateOf<PublicStoryShare?>(null) }
     var selectedSharePost by remember(uid) { mutableStateOf<PublicPost?>(null) }
     var selectedShareConversationId by remember(uid) { mutableStateOf<String?>(null) }
@@ -581,9 +595,68 @@ fun PublicSocialScreen(
     }
     LaunchedEffect(uid, selectedProfileUserId, selectedProfilePostId) {
         if (uid != null && selectedProfileUserId != null) {
-            selectedProfileUserId?.let { viewModel.openPublicProfileDetail(it, selectedProfilePostId) }
+            val targetId = selectedProfileUserId
+            val postId = selectedProfilePostId
+            targetId?.let { viewModel.openPublicProfileDetail(it, postId) }
+            val pending = pendingCommentsOpen
+            if (pending != null && pending.sessionUserId == uid &&
+                pending.postAuthorId == targetId && pending.postId == postId
+            ) {
+                // Solo la navegación que instaló este scope puede activar la intención.
+                pendingCommentsOpen = pending.copy(navigationStarted = true)
+            }
         } else {
             viewModel.closePublicProfileDetail()
+        }
+    }
+    LaunchedEffect(
+        uid,
+        pendingCommentsOpen,
+        selectedProfileUserId,
+        selectedProfilePostId,
+        profileDetail.status,
+        profileDetail.targetUserId,
+        profileDetail.focusedPostId,
+        profileDetail.posts,
+        accountBlocks.status,
+        accountBlocks.blockedUserIds,
+        postCommentStates
+    ) {
+        val pending = pendingCommentsOpen ?: return@LaunchedEffect
+        if (uid != pending.sessionUserId) {
+            pendingCommentsOpen = null
+            return@LaunchedEffect
+        }
+        if (selectedProfileUserId != pending.postAuthorId || selectedProfilePostId != pending.postId) {
+            pendingCommentsOpen = null
+            return@LaunchedEffect
+        }
+        if (!pending.navigationStarted) return@LaunchedEffect
+        // Consultar el valor actual evita aceptar un snapshot capturado antes de abrir el perfil.
+        val currentBlocks = viewModel.publicAccountBlocksState.value
+        if (currentBlocks.status != PublicAccountBlocksStatus.READY) return@LaunchedEffect
+        if (pending.postAuthorId in currentBlocks.blockedUserIds) {
+            pendingCommentsOpen = null
+            return@LaunchedEffect
+        }
+        val currentDetail = viewModel.publicProfileDetailState.value
+        if (currentDetail.targetUserId != pending.postAuthorId ||
+            currentDetail.focusedPostId != pending.postId ||
+            currentDetail.status != PublicProfileDetailStatus.READY
+        ) return@LaunchedEffect
+        val focusedPost = currentDetail.posts.firstOrNull {
+            it.id == pending.postId && it.authorId == pending.postAuthorId && it.isValidPublicPost()
+        }
+        if (focusedPost == null) {
+            pendingCommentsOpen = null
+            return@LaunchedEffect
+        }
+        val existingComments = viewModel.publicPostCommentsStates.value[pending.postId]
+        // Consumir antes de iniciar el observer evita reabrir tras recomposición o cierre manual.
+        pendingCommentsOpen = null
+        when {
+            existingComments == null -> viewModel.togglePublicPostComments(pending.postId)
+            existingComments.parentComment != null -> viewModel.returnToPublicPostComments(pending.postId)
         }
     }
     LaunchedEffect(
@@ -921,11 +994,21 @@ fun PublicSocialScreen(
                 onOpen = { item ->
                     viewModel.markPublicSocialActivityRead(item.id)
                     if (item.type == PublicSocialActivityType.FOLLOW) {
+                        pendingCommentsOpen = null
                         selectedProfilePostId = null
                         selectedProfileUserId = item.actorId.takeIf {
                             item.actorName != PublicSocialActivity.PRIVATE_ACTOR_NAME
                         }
                     } else {
+                        pendingCommentsOpen = if (shouldAutoOpenPublicPostComments(item) && activeUid != null) {
+                            PendingPublicSocialCommentsOpen(
+                                sessionUserId = activeUid,
+                                postAuthorId = item.postAuthorId,
+                                postId = item.postId
+                            )
+                        } else {
+                            null
+                        }
                         selectedProfilePostId = item.postId
                         selectedProfileUserId = item.postAuthorId
                     }
@@ -2224,6 +2307,7 @@ internal data class PublicPostCommentActions(
     val report: (PublicPostComment) -> Unit = {}
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PublicPostCommentsPanel(
     postId: String,
@@ -2235,14 +2319,25 @@ private fun PublicPostCommentsPanel(
     actions: PublicPostCommentActions
 ) {
     var commentToDelete by remember(postId) { mutableStateOf<PublicPostComment?>(null) }
+    val bringIntoViewRequester = remember(postId) { BringIntoViewRequester() }
+    LaunchedEffect(postId, state.parentComment?.id) {
+        bringIntoViewRequester.bringIntoView()
+    }
     Column(
         modifier = Modifier.fillMaxWidth().testTag("public_post_comments_panel_${postId}"),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         if (state.parentComment == null) {
-            Text("Comentarios", fontWeight = FontWeight.SemiBold)
+            Text(
+                "Comentarios",
+                modifier = Modifier.bringIntoViewRequester(bringIntoViewRequester),
+                fontWeight = FontWeight.SemiBold
+            )
         } else {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.bringIntoViewRequester(bringIntoViewRequester),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 TextButton(onClick = actions.returnToRoot) { Text("← Comentarios") }
                 Text("Respuestas", fontWeight = FontWeight.SemiBold)
             }

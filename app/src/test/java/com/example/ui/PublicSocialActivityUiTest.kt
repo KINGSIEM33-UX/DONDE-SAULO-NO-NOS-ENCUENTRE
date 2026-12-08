@@ -137,6 +137,51 @@ class PublicSocialActivityUiTest {
     }
 
     @Test
+    fun onlyCommentAndReplyActivitiesRequestAutomaticCommentsOpening() {
+        val postId = "public_post_${"a".repeat(32)}"
+        val rootCommentId = "public_comment_${"b".repeat(32)}"
+        val replyId = "public_comment_${"c".repeat(32)}"
+        val comment = PublicSocialActivity(
+            id = PublicSocialActivity.activityId(PublicSocialActivityType.COMMENT, rootCommentId),
+            schemaVersion = PublicSocialActivity.SCHEMA_VERSION,
+            targetId = "alice_123",
+            actorId = "bob_456",
+            actorName = "Bob",
+            type = PublicSocialActivityType.COMMENT,
+            postAuthorId = "alice_123",
+            postId = postId,
+            commentId = rootCommentId,
+            parentCommentId = "",
+            createdAt = Timestamp(100, 0),
+            readAt = null
+        )
+        val reply = comment.copy(
+            id = PublicSocialActivity.activityId(PublicSocialActivityType.REPLY, replyId, rootCommentId),
+            type = PublicSocialActivityType.REPLY,
+            commentId = replyId,
+            parentCommentId = rootCommentId
+        )
+        val like = comment.copy(
+            id = PublicSocialActivity.interactionActivityId(PublicSocialActivityType.LIKE, "d".repeat(32)),
+            type = PublicSocialActivityType.LIKE,
+            commentId = "",
+            parentCommentId = ""
+        )
+        val follow = comment.copy(
+            id = PublicSocialActivity.interactionActivityId(PublicSocialActivityType.FOLLOW, "e".repeat(32)),
+            type = PublicSocialActivityType.FOLLOW,
+            postId = "",
+            commentId = "",
+            parentCommentId = ""
+        )
+
+        assertThat(shouldAutoOpenPublicPostComments(comment)).isTrue()
+        assertThat(shouldAutoOpenPublicPostComments(reply)).isTrue()
+        assertThat(shouldAutoOpenPublicPostComments(like)).isFalse()
+        assertThat(shouldAutoOpenPublicPostComments(follow)).isFalse()
+    }
+
+    @Test
     fun activityLoadMoreButtonShowsDisabledProgressState() {
         composeTestRule.setContent {
             MyApplicationTheme {
