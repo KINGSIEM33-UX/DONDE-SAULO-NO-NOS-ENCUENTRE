@@ -128,6 +128,16 @@ class PublicStoryShareViewModelTest : FirestoreEmulatorTestBase() {
                         !state.isSharing
                 }
             }
+            viewModel.createPublicTextStory("Una historia independiente")
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicStorySharesState.first { state ->
+                    state.status == PublicStorySharesStatus.READY &&
+                        state.shares.any {
+                            it.authorId == viewerUid && it.isTextStory &&
+                                it.storyText == "Una historia independiente"
+                        } && !state.isSharing
+                }
+            }
             viewModel.deletePublicStoryShare()
             withTimeout(TEST_TIMEOUT_MS) {
                 viewModel.publicStorySharesState.first { state ->

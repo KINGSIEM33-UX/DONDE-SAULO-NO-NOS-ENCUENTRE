@@ -38,6 +38,33 @@ class PublicStoryShareRepositoryTest : FirestoreEmulatorTestBase() {
         assertThat(afterDeletingLinkedPost.exists()).isFalse()
     }
 
+    @Test
+    fun deletingPublicPostsDoesNotRemoveIndependentTextStory() = runBlocking {
+        val uid = signInTestUser("public-text-story-${UUID.randomUUID()}@quedadas.test")
+        val repository = SocialRepository(firestore)
+        repository.saveUserProfile(UserProfile(username = username()), uid).getOrThrow()
+        repository.setPublicProfileEnabled(true, uid).getOrThrow()
+        val firstPostId = withTimeout(TEST_TIMEOUT_MS) {
+            repository.createPublicPost("Post que no es la historia", uid).getOrThrow()
+        }
+        val secondPostId = withTimeout(TEST_TIMEOUT_MS) {
+            repository.createPublicPost("Otro post público", uid).getOrThrow()
+        }
+        withTimeout(TEST_TIMEOUT_MS) {
+            repository.createPublicTextStory("Historia independiente", uid).getOrThrow()
+        }
+        val storyRef = firestore.collection(PublicStoryShare.COLLECTION).document(uid)
+
+        withTimeout(TEST_TIMEOUT_MS) { repository.deletePublicPost(firstPostId, uid).getOrThrow() }
+        withTimeout(TEST_TIMEOUT_MS) { repository.deletePublicPost(secondPostId, uid).getOrThrow() }
+
+        val storedStory = withTimeout(TEST_TIMEOUT_MS) { storyRef.get(Source.SERVER).await() }
+        assertThat(storedStory.exists()).isTrue()
+        assertThat(storedStory.getLong("schemaVersion")).isEqualTo(PublicStoryShare.TEXT_SCHEMA_VERSION)
+        assertThat(storedStory.getString("text")).isEqualTo("Historia independiente")
+        withTimeout(TEST_TIMEOUT_MS) { repository.deletePublicStoryShare(uid).getOrThrow() }
+    }
+
     private fun username(prefix: String = "story"): String =
         prefix + UUID.randomUUID().toString().replace("-", "").take(16)
 

@@ -1997,10 +1997,8 @@ class SocialRepository(
     }
 
     private fun DocumentSnapshot.toValidPublicStoryShare(authorId: String): PublicStoryShare {
-        require(data?.keys == PUBLIC_STORY_SHARE_FIELDS) {
-            "La historia pública contiene campos no válidos"
-        }
-        val share = PublicStoryShare.fromStoredFields(id, data.orEmpty())
+        val fields = data ?: error("La historia pública no contiene campos")
+        val share = PublicStoryShare.fromStoredFields(id, fields)
         require(share.belongsTo(authorId)) { "La historia pública no pertenece a este autor" }
         return share
     }
@@ -3035,6 +3033,38 @@ class SocialRepository(
         }
     }
 
+    suspend fun createPublicTextStory(
+        text: String,
+        userId: String = requireUserId()
+    ): Result<Unit> {
+        return try {
+            val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+            val cleanText = text.trim()
+            require(cleanText.isNotBlank() && cleanText.length <= PublicStoryShare.MAX_TEXT_LENGTH) {
+                "La historia debe tener entre 1 y ${PublicStoryShare.MAX_TEXT_LENGTH} caracteres"
+            }
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val profileRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(cleanUserId)
+            val storyRef = db.collection(PublicStoryShare.COLLECTION).document(cleanUserId)
+            db.runTransaction { transaction ->
+                check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+                val profile = transaction.get(profileRef).toObject(
+                    PublicProfile::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )?.takeIf { it.belongsTo(cleanUserId) }
+                    ?: error("Activa un perfil público para crear una historia")
+                transaction.set(storyRef, PublicStoryShare.toTextCreateMap(cleanUserId, profile, cleanText))
+            }.await()
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            handleFirestoreError(error, OperationType.WRITE, PublicStoryShare.COLLECTION)
+            Result.failure(error)
+        }
+    }
+
     suspend fun deletePublicStoryShare(userId: String = requireUserId()): Result<Unit> {
         return try {
             val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
@@ -3768,9 +3798,6 @@ class SocialRepository(
         private val PUBLIC_POST_VIDEO_FIELDS = PUBLIC_POST_FIELDS + setOf("videoPath", "videoDurationMillis")
         private val PRIVATE_SAVED_PUBLIC_POST_FIELDS = setOf(
             "schemaVersion", "userId", "postId", "savedAt"
-        )
-        private val PUBLIC_STORY_SHARE_FIELDS = setOf(
-            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "postId", "createdAt"
         )
     }
 }

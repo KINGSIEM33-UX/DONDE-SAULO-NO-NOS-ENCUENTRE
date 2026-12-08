@@ -68,6 +68,7 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.viewinterop.AndroidView
@@ -182,7 +183,8 @@ internal fun PublicStoryRail(
     currentAvatarUrl: String,
     onOpenStory: (PublicStoryShare) -> Unit,
     onRemoveOwnStory: () -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onCreateTextStory: (() -> Unit)? = null
 ) {
     when (state.status) {
         PublicStorySharesStatus.SIGNED_OUT -> return
@@ -233,9 +235,24 @@ internal fun PublicStoryRail(
                 )
             }
         }
+        OutlinedButton(
+            onClick = { onCreateTextStory?.invoke() },
+            enabled = onCreateTextStory != null && !state.isSharing && !state.isRemoving,
+            modifier = Modifier.fillMaxWidth().testTag("create_public_text_story")
+        ) {
+            if (state.isSharing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            else Text("Crear historia de texto")
+        }
+        if (onCreateTextStory == null) {
+            Text(
+                "Activa tu perfil público para publicar una historia independiente.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         if (ownStory == null && otherStories.isEmpty()) {
             Text(
-                "Comparte una publicación tuya como historia desde su tarjeta.",
+                "Crea una historia de texto o comparte una publicación tuya desde su tarjeta.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -261,6 +278,56 @@ internal fun PublicStoryRail(
 }
 
 @Composable
+internal fun PublicTextStoryComposerDialog(
+    text: String,
+    replacesCurrentStory: Boolean,
+    onTextChanged: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onPublish: (String) -> Unit
+) {
+    AlertDialog(
+        modifier = Modifier.testTag("public_text_story_dialog"),
+        onDismissRequest = onDismiss,
+        title = { Text("Nueva historia de texto") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Será pública durante 24 h.")
+                if (replacesCurrentStory) {
+                    Text("Al publicarla, reemplazará tu historia actual.")
+                }
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { candidate ->
+                        if (candidate.length <= PublicStoryShare.MAX_TEXT_LENGTH) onTextChanged(candidate)
+                    },
+                    label = { Text("Tu historia") },
+                    supportingText = {
+                        Text("${text.length}/${PublicStoryShare.MAX_TEXT_LENGTH}")
+                    },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth().testTag("public_text_story_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onPublish(text.trim()) },
+                enabled = text.isNotBlank(),
+                modifier = Modifier.testTag("publish_public_text_story")
+            ) {
+                Text("Publicar")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag("cancel_public_text_story")) {
+                Text("Cancelar")
+            }
+        }
+    )
+}
+
+@Composable
 internal fun PublicStoryViewer(
     story: PublicStoryShare,
     post: PublicPost?,
@@ -277,7 +344,7 @@ internal fun PublicStoryViewer(
 ) {
     val safeTotal = total.coerceAtLeast(1)
     val safePosition = position.coerceIn(1, safeTotal)
-    val sourcePost = post?.takeIf {
+    val sourcePost = post?.takeIf { !story.isTextStory &&
         it.id == story.postId && it.authorId == story.authorId && it.isValidPublicPost()
     }
 
@@ -298,12 +365,14 @@ internal fun PublicStoryViewer(
                     modifier = Modifier.testTag("public_story_position")
                 )
             }
-            TextButton(
-                onClick = onOpenPost,
-                enabled = sourcePost != null,
-                modifier = Modifier.testTag("open_public_story_post")
-            ) {
-                Text("Ver publicación")
+            if (!story.isTextStory) {
+                TextButton(
+                    onClick = onOpenPost,
+                    enabled = sourcePost != null,
+                    modifier = Modifier.testTag("open_public_story_post")
+                ) {
+                    Text("Ver publicación")
+                }
             }
         }
 
@@ -322,7 +391,23 @@ internal fun PublicStoryViewer(
             }
         }
 
-        when (detailStatus) {
+        if (story.isTextStory) {
+            Box(
+                modifier = Modifier.fillMaxWidth().weight(1f)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer)
+                    .testTag("public_text_story_canvas"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    story.storyText,
+                    modifier = Modifier.fillMaxWidth().padding(24.dp).verticalScroll(rememberScrollState()),
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    textAlign = TextAlign.Center
+                )
+            }
+        } else when (detailStatus) {
             PublicProfileDetailStatus.CLOSED,
             PublicProfileDetailStatus.LOADING -> Box(
                 modifier = Modifier.fillMaxWidth().weight(1f),
@@ -379,7 +464,7 @@ internal fun PublicStoryViewer(
         onMessageAuthor?.let { openConversation ->
             OutlinedButton(
                 onClick = openConversation,
-                enabled = sourcePost != null,
+                enabled = story.isTextStory || sourcePost != null,
                 modifier = Modifier.fillMaxWidth().testTag("public_story_message_author")
             ) {
                 Text("Mensaje privado")
@@ -532,6 +617,8 @@ fun PublicSocialScreen(
     var selectedProfilePostId by remember(uid) { mutableStateOf<String?>(null) }
     var pendingCommentsOpen by remember(uid) { mutableStateOf<PendingPublicSocialCommentsOpen?>(null) }
     var selectedStory by remember(uid) { mutableStateOf<PublicStoryShare?>(null) }
+    var textStoryComposerOpen by remember(uid) { mutableStateOf(false) }
+    var textStoryDraft by remember(uid) { mutableStateOf("") }
     var selectedSharePost by remember(uid) { mutableStateOf<PublicPost?>(null) }
     var selectedShareConversationId by remember(uid) { mutableStateOf<String?>(null) }
     var followingManagerOpen by remember(uid) { mutableStateOf(false) }
@@ -553,15 +640,15 @@ fun PublicSocialScreen(
     }
     val openSelectedStory: (PublicStoryShare) -> Unit = { story ->
         selectedStory = story
-        selectedProfilePostId = story.postId
-        selectedProfileUserId = story.authorId
+        selectedProfilePostId = story.postId.takeIf { !story.isTextStory }
+        selectedProfileUserId = story.authorId.takeIf { !story.isTextStory }
     }
     val moveSelectedStory: (Int) -> Unit = { offset ->
         if (selectedStoryIndex >= 0) {
             visibleStoryShares.getOrNull(selectedStoryIndex + offset)?.let { story ->
                 selectedStory = story
-                selectedProfilePostId = story.postId
-                selectedProfileUserId = story.authorId
+                selectedProfilePostId = story.postId.takeIf { !story.isTextStory }
+                selectedProfileUserId = story.authorId.takeIf { !story.isTextStory }
             }
         }
     }
@@ -833,7 +920,30 @@ fun PublicSocialScreen(
                 currentAvatarUrl = ownProfile?.avatarUrl.orEmpty(),
                 onOpenStory = openSelectedStory,
                 onRemoveOwnStory = viewModel::deletePublicStoryShare,
-                onRetry = viewModel::retryPublicSocial
+                onRetry = viewModel::retryPublicSocial,
+                onCreateTextStory = if (activeUid != null && ownProfile?.belongsTo(activeUid) == true) {
+                    {
+                        textStoryDraft = ""
+                        textStoryComposerOpen = true
+                    }
+                } else null
+            )
+        }
+
+        if (textStoryComposerOpen) {
+            PublicTextStoryComposerDialog(
+                text = textStoryDraft,
+                replacesCurrentStory = publicStories.shares.any { it.authorId == activeUid },
+                onTextChanged = { textStoryDraft = it },
+                onDismiss = {
+                    textStoryComposerOpen = false
+                    textStoryDraft = ""
+                },
+                onPublish = { text ->
+                    viewModel.createPublicTextStory(text)
+                    textStoryComposerOpen = false
+                    textStoryDraft = ""
+                }
             )
         }
 
@@ -843,11 +953,12 @@ fun PublicSocialScreen(
             selectedStory?.let { fallbackStory ->
                 val storyForViewer = activeSelectedStory ?: fallbackStory
                 val hasActiveShare = activeSelectedStory != null
-                val detailMatchesStory = profileDetail.targetUserId == storyForViewer.authorId &&
+                val detailMatchesStory = !storyForViewer.isTextStory &&
+                    profileDetail.targetUserId == storyForViewer.authorId &&
                     profileDetail.focusedPostId == storyForViewer.postId
                 PublicStoryViewer(
                     story = storyForViewer,
-                    post = if (hasActiveShare && detailMatchesStory) {
+                    post = if (!storyForViewer.isTextStory && hasActiveShare && detailMatchesStory) {
                         profileDetail.posts.firstOrNull {
                             it.id == storyForViewer.postId && it.authorId == storyForViewer.authorId
                         }
@@ -855,6 +966,7 @@ fun PublicSocialScreen(
                     position = if (selectedStoryIndex >= 0) selectedStoryIndex + 1 else 1,
                     total = if (hasActiveShare) visibleStoryShares.size else 1,
                     detailStatus = when {
+                        storyForViewer.isTextStory -> PublicProfileDetailStatus.READY
                         !hasActiveShare && publicStories.status == PublicStorySharesStatus.LOADING ->
                             PublicProfileDetailStatus.LOADING
                         !hasActiveShare -> PublicProfileDetailStatus.EMPTY

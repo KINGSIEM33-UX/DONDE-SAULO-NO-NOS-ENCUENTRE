@@ -3,11 +3,12 @@
 App Android en **Kotlin + Jetpack Compose** con dos mundos integrados:
 
 - **Mundo 1 (Social & Salidas):** Perfil personalizable, grupos multiusuario con invitaciones privadas, feed privado de grupo, y **Adora Social público** con perfiles, seguimiento, feed, Stories temporales de publicaciones propias, likes, comentarios, un centro privado de actividad paginado para comentarios, respuestas, nuevos seguidores y Me gusta, guardados, mensajes privados y publicaciones de texto, una foto o un vídeo MP4. También incluye calendario interactivo, mapa con **Google Maps Compose**, chat grupal con notas de voz, álbum compartido, Agente IA social y **8 minijuegos**.
+- **Mundo 1 (Social & Salidas):** Perfil personalizable, grupos multiusuario con invitaciones privadas, feed privado de grupo, y **Adora Social público** con perfiles, seguimiento, feed, Stories temporales de texto y de publicaciones propias, likes, comentarios, un centro privado de actividad paginado para comentarios, respuestas, nuevos seguidores y Me gusta, guardados, mensajes privados y publicaciones de texto, una foto o un vídeo MP4. También incluye calendario interactivo, mapa con **Google Maps Compose**, chat grupal con notas de voz, álbum compartido, Agente IA social y **8 minijuegos**.
 - **Mundo 2 (Estudio Bíblico con IA):** Lector bíblico versículo a versículo (66 libros, búsqueda, favoritos, notas y navegación entre capítulos), estudios guiados con progreso real en Room, agenda de estudio persistente, trivia bíblica y asistente **Adora IA** con Gemini.
 
 ---
 
-> **Estado: en desarrollo.** Adora todavía no es una red social completa ni está lista para producción. Las publicaciones públicas admiten texto, una foto JPEG/PNG/WebP (máximo 8 MB) o un vídeo MP4 de hasta 60 segundos y 50 MB. Una Story pública solo promociona durante unas 24 horas una publicación propia ya existente; hay una activa por autor y no se suben medios independientes. Las recomendaciones siguen fuera de este incremento. La migración privilegiada de grupos legacy sigue pendiente; las reglas e índices de Firebase no se han desplegado.
+> **Estado: en desarrollo.** Adora todavía no es una red social completa ni está lista para producción. Las publicaciones públicas admiten texto, una foto JPEG/PNG/WebP (máximo 8 MB) o un vídeo MP4 de hasta 60 segundos y 50 MB. Las Stories públicas duran unas 24 horas: se puede publicar texto independiente o compartir una publicación propia ya existente. Hay una activa por autor; las fotos y los vídeos de Story independientes siguen pendientes. Las recomendaciones siguen fuera de este incremento. La migración privilegiada de grupos legacy sigue pendiente; las reglas e índices de Firebase no se han desplegado.
 
 ## Compilación rápida
 

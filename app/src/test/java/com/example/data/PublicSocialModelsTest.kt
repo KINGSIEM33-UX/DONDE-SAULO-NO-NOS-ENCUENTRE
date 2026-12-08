@@ -513,6 +513,60 @@ class PublicSocialModelsTest {
     }
 
     @Test
+    fun standaloneTextStoryIsVersionedBoundedAndUsesServerExpiry() {
+        val createdAt = Timestamp(1_700_000_000, 123_000_000)
+        val profile = PublicProfile(
+            id = "alice_123",
+            userId = "alice_123",
+            username = "alice",
+            usernameLower = "alice",
+            discoverable = true
+        )
+        val payload = PublicStoryShare.toTextCreateMap("alice_123", profile, "  Hola desde mi historia\n ")
+
+        assertThat(payload.keys).containsExactly(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "text", "createdAt"
+        )
+        assertThat(payload["schemaVersion"]).isEqualTo(PublicStoryShare.TEXT_SCHEMA_VERSION)
+        assertThat(payload["authorId"]).isEqualTo("alice_123")
+        assertThat(payload["authorName"]).isEqualTo("alice")
+        assertThat(payload["text"]).isEqualTo("Hola desde mi historia")
+        assertThat(payload["createdAt"]).isInstanceOf(com.google.firebase.firestore.FieldValue::class.java)
+
+        val story = PublicStoryShare.fromStoredFields("alice_123", payload + ("createdAt" to createdAt))
+        val expiresAt = checkNotNull(story.expiresAt)
+        assertThat(story.isTextStory).isTrue()
+        assertThat(story.postId).isEmpty()
+        assertThat(story.storyText).isEqualTo("Hola desde mi historia")
+        assertThat(story.belongsTo("alice_123")).isTrue()
+        assertThat(expiresAt.seconds - createdAt.seconds).isEqualTo(PublicStoryShare.DURATION_MILLIS / 1000)
+        assertThat(story.isActiveAt(expiresAt.toDate().time - 1)).isTrue()
+        assertThat(story.isActiveAt(expiresAt.toDate().time)).isFalse()
+
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.toTextCreateMap("alice_123", profile, "   ")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.toTextCreateMap(
+                "alice_123", profile, "x".repeat(PublicStoryShare.MAX_TEXT_LENGTH + 1)
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.toTextCreateMap("bob_456", profile, "No soy Alice")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.fromStoredFields("alice_123", payload + ("postId" to validPostId) +
+                ("createdAt" to createdAt))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PublicStoryShare.fromStoredFields(
+                "alice_123",
+                payload + ("text" to " Hola desde mi historia") + ("createdAt" to createdAt)
+            )
+        }
+    }
+
+    @Test
     fun publicFollowingStoryObserverScopeIncludesSelfAndExcludesMutedOrBlockedAuthors() {
         val authors = effectivePublicFeedAuthors(
             viewerId = "alice_123",

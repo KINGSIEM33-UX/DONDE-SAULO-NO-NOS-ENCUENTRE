@@ -2405,6 +2405,18 @@ function validPublicStorySharePayload(authorId, authorName, postId, overrides = 
   };
 }
 
+function validPublicTextStoryPayload(authorId, authorName, text, overrides = {}) {
+  return {
+    schemaVersion: 2,
+    authorId,
+    authorName,
+    authorAvatarUrl: "",
+    text,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...overrides,
+  };
+}
+
 function validPublicPostLikePayload(userId, postId, overrides = {}) {
   return {
     schemaVersion: 1,
@@ -3094,11 +3106,12 @@ test("Blocking is symmetric for public visibility and atomically removes both fo
     .doc(ALICE_UID).delete());
 });
 
-test("Public story shares are author-scoped, short-lived, post-bound and block-aware", async () => {
+test("Public story shares are author-scoped, short-lived, post-bound, profile-bound and block-aware", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
   const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID).firestore();
   const anonymousDb = testEnv.unauthenticatedContext().firestore();
   const alicePostId = PUBLIC_POST_ID;
   const aliceReplacementPostId = "public_post_" + "e".repeat(32);
@@ -3109,6 +3122,10 @@ test("Public story shares are author-scoped, short-lived, post-bound and block-a
 
   await testEnv.withSecurityRulesDisabled(async (context) => {
     const adminDb = context.firestore();
+    await adminDb.collection("public_profiles").doc(ALICE_UID)
+      .set(validPublicProfilePayload(ALICE_UID, "Alice"));
+    await adminDb.collection("public_profiles").doc(DAVE_UID)
+      .set(validPublicProfilePayload(DAVE_UID, "Dave"));
     await adminDb.collection("public_posts").doc(alicePostId)
       .set(validPublicPostPayload(ALICE_UID, "Alice"));
     await adminDb.collection("public_posts").doc(aliceReplacementPostId)
@@ -3127,6 +3144,11 @@ test("Public story shares are author-scoped, short-lived, post-bound and block-a
     await adminDb.collection("public_story_shares").doc(EVE_UID).set(
       validPublicStorySharePayload(EVE_UID, "Eve", orphanedPostId)
     );
+    await adminDb.collection("public_story_shares").doc(DAVE_UID).set(
+      validPublicTextStoryPayload(DAVE_UID, "Dave", "Historia caducada", {
+        createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+      })
+    );
   });
 
   const aliceStory = aliceDb.collection("public_story_shares").doc(ALICE_UID);
@@ -3134,6 +3156,19 @@ test("Public story shares are author-scoped, short-lived, post-bound and block-a
   const carolStory = carolDb.collection("public_story_shares").doc(CAROL_UID);
   const bobViewOfCarolStory = bobDb.collection("public_story_shares").doc(CAROL_UID);
   const eveStory = eveDb.collection("public_story_shares").doc(EVE_UID);
+  const daveStory = daveDb.collection("public_story_shares").doc(DAVE_UID);
+  const bobViewOfDaveStory = bobDb.collection("public_story_shares").doc(DAVE_UID);
+  const setAlicePublicProfile = async (username, avatarUrl = "") => {
+    const timestamp = new Date(Date.now() - 60 * 1000);
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      await context.firestore().collection("public_profiles").doc(ALICE_UID)
+        .set(validPublicProfilePayload(ALICE_UID, username, {
+          avatarUrl,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        }));
+    });
+  };
   await assertSucceeds(aliceStory.set(validPublicStorySharePayload(ALICE_UID, "Alice", alicePostId)));
   assert.equal((await assertSucceeds(bobViewOfAliceStory.get())).get("postId"), alicePostId);
   await assertSucceeds(aliceStory.set(
@@ -3157,6 +3192,63 @@ test("Public story shares are author-scoped, short-lived, post-bound and block-a
   await assertFails(aliceStory.set(validPublicStorySharePayload(ALICE_UID, "Alice", alicePostId, {
     createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
   })));
+
+  const textStoryPayload = validPublicTextStoryPayload(ALICE_UID, "Alice", "Mi historia independiente");
+  await assertSucceeds(aliceStory.set(textStoryPayload));
+  assert.equal((await assertSucceeds(bobViewOfAliceStory.get())).get("text"), "Mi historia independiente");
+  await assertSucceeds(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Alice", "x".repeat(500))));
+  await assertFails(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Alice", "x".repeat(501))));
+  await assertFails(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Alice", "")));
+  await assertFails(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Alice", " texto")));
+  await assertFails(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Alice", "texto ")));
+  await assertFails(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Impersonated", "Texto")));
+  await assertFails(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Alice", "Texto", {
+    authorAvatarUrl: "https://avatars.example.test/alice.png",
+  })));
+  await assertFails(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Alice", "Texto", {
+    postId: alicePostId,
+  })));
+  await assertFails(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Alice", "Texto", {
+    privateField: "not allowed",
+  })));
+  await assertFails(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Alice", "Texto", {
+    schemaVersion: 3,
+  })));
+  await assertFails(aliceStory.set(validPublicTextStoryPayload(ALICE_UID, "Alice", "Texto", {
+    createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+  })));
+  await assertFails(bobViewOfAliceStory.update({ text: "Texto editado por otra persona" }));
+  await assertFails(bobViewOfAliceStory.delete());
+
+  await setAlicePublicProfile("AliceUpdated");
+  await assertFails(bobViewOfAliceStory.get());
+  await assertSucceeds(aliceStory.get());
+  await setAlicePublicProfile("Alice", "https://avatars.example.test/alice.png");
+  await assertFails(bobViewOfAliceStory.get());
+  await assertSucceeds(aliceStory.get());
+  await setAlicePublicProfile("Alice");
+  await assertSucceeds(bobViewOfAliceStory.get());
+
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().collection("public_profiles").doc(ALICE_UID).delete();
+  });
+  await assertFails(bobViewOfAliceStory.get());
+  await assertSucceeds(aliceStory.get());
+  await setAlicePublicProfile("Alice");
+  await assertSucceeds(bobViewOfAliceStory.get());
+
+  await assertSucceeds(aliceDb.collection("social_graph").doc(ALICE_UID).collection("blocked").doc(BOB_UID)
+    .set(validPublicAccountBlockPayload(ALICE_UID, BOB_UID, "Bob")));
+  await assertFails(bobViewOfAliceStory.get());
+  await assertSucceeds(aliceDb.collection("social_graph").doc(ALICE_UID).collection("blocked").doc(BOB_UID)
+    .delete());
+  await assertSucceeds(bobDb.collection("social_graph").doc(BOB_UID).collection("blocked").doc(ALICE_UID)
+    .set(validPublicAccountBlockPayload(BOB_UID, ALICE_UID, "Alice")));
+  await assertFails(bobViewOfAliceStory.get());
+  await assertSucceeds(bobDb.collection("social_graph").doc(BOB_UID).collection("blocked").doc(ALICE_UID)
+    .delete());
+  await assertFails(bobViewOfDaveStory.get());
+  await assertSucceeds(daveStory.get());
 
   await assertSucceeds(aliceStory.set(
     validPublicStorySharePayload(ALICE_UID, "Alice", aliceReplacementPostId)

@@ -313,8 +313,12 @@ data class PublicStoryShare(
     val authorName: String = "",
     val authorAvatarUrl: String = "",
     val postId: String = "",
+    val storyText: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null
 ) {
+    val isTextStory: Boolean
+        get() = schemaVersion == TEXT_SCHEMA_VERSION
+
     val expiresAt: Timestamp?
         get() = createdAt?.let { Timestamp(it.seconds + DURATION_MILLIS / 1000, it.nanoseconds) }
 
@@ -323,8 +327,15 @@ data class PublicStoryShare(
         val created = createdAt?.toDate()?.time ?: return false
         val expires = expiresAt?.toDate()?.time ?: return false
         val duration = expires - created
+        val contentIsValid = when (schemaVersion) {
+            CURRENT_SCHEMA_VERSION -> isValidPublicPostId(postId) && storyText.isEmpty()
+            TEXT_SCHEMA_VERSION -> postId.isEmpty() && storyText.isNotBlank() &&
+                storyText == storyText.trim() &&
+                storyText.length <= MAX_TEXT_LENGTH
+            else -> false
+        }
         return isValidSocialId(uid) && id == uid && authorId == uid &&
-            schemaVersion == CURRENT_SCHEMA_VERSION && isValidPublicPostId(postId) &&
+            contentIsValid &&
             authorName.isNotBlank() && authorName.length <= PublicProfile.MAX_USERNAME_LENGTH &&
             authorAvatarUrl.length <= PublicProfile.MAX_AVATAR_URL_LENGTH &&
             (authorAvatarUrl.isBlank() || PublicProfile.sanitizePublicAvatarUrl(authorAvatarUrl) == authorAvatarUrl) &&
@@ -337,24 +348,56 @@ data class PublicStoryShare(
     companion object {
         const val COLLECTION = "public_story_shares"
         const val CURRENT_SCHEMA_VERSION = 1L
+        const val TEXT_SCHEMA_VERSION = 2L
+        const val MAX_TEXT_LENGTH = 500
         const val DURATION_MILLIS = 24L * 60 * 60 * 1000
-        private val STORED_FIELDS = setOf(
+        private val POST_STORED_FIELDS = setOf(
             "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "postId", "createdAt"
+        )
+        private val TEXT_STORED_FIELDS = setOf(
+            "schemaVersion", "authorId", "authorName", "authorAvatarUrl", "text", "createdAt"
         )
 
         fun fromStoredFields(documentId: String, fields: Map<String, Any?>): PublicStoryShare {
-            require(fields.keys == STORED_FIELDS) { "La historia pública contiene campos no válidos" }
-            val share = PublicStoryShare(
-                id = documentId,
-                schemaVersion = fields["schemaVersion"] as? Long
-                    ?: throw IllegalArgumentException("La versión de la historia pública no es válida"),
-                authorId = fields["authorId"] as? String ?: error("El autor de la historia no es válido"),
-                authorName = fields["authorName"] as? String ?: error("El nombre del autor no es válido"),
-                authorAvatarUrl = fields["authorAvatarUrl"] as? String
-                    ?: error("El avatar del autor no es válido"),
-                postId = fields["postId"] as? String ?: error("La publicación de la historia no es válida"),
-                createdAt = fields["createdAt"] as? Timestamp ?: error("La fecha de la historia no es válida")
-            )
+            val version = fields["schemaVersion"] as? Long
+                ?: throw IllegalArgumentException("La versión de la historia pública no es válida")
+            val share = when (version) {
+                CURRENT_SCHEMA_VERSION -> {
+                    require(fields.keys == POST_STORED_FIELDS) {
+                        "La historia pública contiene campos no válidos"
+                    }
+                    PublicStoryShare(
+                        id = documentId,
+                        schemaVersion = version,
+                        authorId = fields["authorId"] as? String ?: error("El autor de la historia no es válido"),
+                        authorName = fields["authorName"] as? String ?: error("El nombre de la historia no es válido"),
+                        authorAvatarUrl = fields["authorAvatarUrl"] as? String
+                            ?: error("El avatar de la historia no es válido"),
+                        postId = fields["postId"] as? String
+                            ?: error("La publicación de la historia no es válida"),
+                        createdAt = fields["createdAt"] as? Timestamp
+                            ?: error("La fecha de la historia no es válida")
+                    )
+                }
+                TEXT_SCHEMA_VERSION -> {
+                    require(fields.keys == TEXT_STORED_FIELDS) {
+                        "La historia pública contiene campos no válidos"
+                    }
+                    PublicStoryShare(
+                        id = documentId,
+                        schemaVersion = version,
+                        authorId = fields["authorId"] as? String ?: error("El autor de la historia no es válido"),
+                        authorName = fields["authorName"] as? String ?: error("El nombre de la historia no es válido"),
+                        authorAvatarUrl = fields["authorAvatarUrl"] as? String
+                            ?: error("El avatar de la historia no es válido"),
+                        storyText = fields["text"] as? String
+                            ?: error("El texto de la historia no es válido"),
+                        createdAt = fields["createdAt"] as? Timestamp
+                            ?: error("La fecha de la historia no es válida")
+                    )
+                }
+                else -> throw IllegalArgumentException("La versión de la historia pública no es válida")
+            }
             require(share.belongsTo(documentId)) { "La historia pública no coincide con su autor o ruta" }
             return share
         }
@@ -373,6 +416,32 @@ data class PublicStoryShare(
                 "authorName" to post.authorName,
                 "authorAvatarUrl" to post.authorAvatarUrl,
                 "postId" to post.id,
+                "createdAt" to FieldValue.serverTimestamp()
+            )
+        }
+
+        fun toTextCreateMap(
+            authenticatedUserId: String,
+            profile: PublicProfile,
+            text: String
+        ): Map<String, Any> {
+            val uid = authenticatedUserId.trim()
+            val cleanText = text.trim()
+            val cleanAvatar = PublicProfile.sanitizePublicAvatarUrl(profile.avatarUrl)
+            require(isValidSocialId(uid) && profile.belongsTo(uid) &&
+                isValidPublicHandle(profile.username) && cleanAvatar == profile.avatarUrl
+            ) {
+                "Activa un perfil público válido para crear una historia"
+            }
+            require(cleanText.isNotBlank() && cleanText.length <= MAX_TEXT_LENGTH) {
+                "La historia debe tener entre 1 y $MAX_TEXT_LENGTH caracteres"
+            }
+            return mapOf(
+                "schemaVersion" to TEXT_SCHEMA_VERSION,
+                "authorId" to uid,
+                "authorName" to profile.username,
+                "authorAvatarUrl" to profile.avatarUrl,
+                "text" to cleanText,
                 "createdAt" to FieldValue.serverTimestamp()
             )
         }

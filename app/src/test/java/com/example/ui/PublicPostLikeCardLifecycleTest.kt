@@ -23,11 +23,14 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [36])
@@ -156,6 +159,66 @@ class PublicPostLikeCardLifecycleTest {
         assertThat(openedPostIds).containsExactly(followedStory.postId)
         composeTestRule.onNodeWithTag("remove_public_story").assertIsDisplayed().performClick()
         assertThat(removals.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun textStoryComposerRequiresTextAndTrimsWhatItPublishes() {
+        val draft = mutableStateOf("")
+        val published = mutableListOf<String>()
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicTextStoryComposerDialog(
+                    text = draft.value,
+                    replacesCurrentStory = true,
+                    onTextChanged = { draft.value = it },
+                    onDismiss = {},
+                    onPublish = { published += it }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithText("Al publicarla, reemplazará tu historia actual.").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("publish_public_text_story").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("public_text_story_input").performTextInput("  Texto de prueba  ")
+        composeTestRule.onNodeWithTag("publish_public_text_story").assertIsEnabled().performClick()
+        assertThat(published).containsExactly("Texto de prueba")
+    }
+
+    @Test
+    fun textStoryViewerDoesNotDependOnLoadingItsAuthorPosts() {
+        val story = PublicStoryShare(
+            id = "author_123",
+            schemaVersion = PublicStoryShare.TEXT_SCHEMA_VERSION,
+            authorId = "author_123",
+            authorName = "author",
+            storyText = "Una historia sin post asociado"
+        )
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicStoryViewer(
+                    story = story,
+                    post = null,
+                    position = 1,
+                    total = 1,
+                    detailStatus = PublicProfileDetailStatus.CLOSED,
+                    message = null,
+                    onClose = {},
+                    onPrevious = {},
+                    onNext = {},
+                    onOpenPost = {},
+                    onRetry = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("public_text_story_canvas").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Una historia sin post asociado").assertIsDisplayed()
+        assertThat(composeTestRule.onAllNodesWithTag("public_story_content_loading").fetchSemanticsNodes())
+            .isEmpty()
+        assertThat(composeTestRule.onAllNodesWithTag("open_public_story_post").fetchSemanticsNodes())
+            .isEmpty()
     }
 
     @Test

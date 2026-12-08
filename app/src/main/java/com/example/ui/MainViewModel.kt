@@ -2708,6 +2708,48 @@ class MainViewModel(
         }
     }
 
+    fun createPublicTextStory(text: String) {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        val cleanText = text.trim()
+        val state = publicStorySharesState.value
+        if (uid == null || repo == null || state.status != PublicStorySharesStatus.READY) {
+            publicStorySharesState.value = state.copy(
+                actionMessage = "Las historias no están disponibles ahora. Comprueba la conexión e inténtalo de nuevo."
+            )
+            return
+        }
+        if (cleanText.isBlank() || cleanText.length > PublicStoryShare.MAX_TEXT_LENGTH) {
+            publicStorySharesState.value = state.copy(
+                actionMessage = "Escribe un texto de hasta ${PublicStoryShare.MAX_TEXT_LENGTH} caracteres."
+            )
+            return
+        }
+        if (state.isSharing || state.isRemoving) return
+        val authors = publicStorySharesObservedAuthors ?: return
+        val generation = publicStorySharesSessionGeneration
+        if (!isCurrentPublicStorySharesScope(uid, authors, generation)) return
+        publicStorySharesState.value = state.copy(isSharing = true, actionMessage = null)
+        launchPublicSocialAction(uid, onUnexpectedFailure = {
+            if (isCurrentPublicStorySharesScope(uid, authors, generation)) {
+                publicStorySharesState.value = publicStorySharesState.value.copy(
+                    isSharing = false,
+                    actionMessage = "No se pudo publicar la historia de texto."
+                )
+            }
+        }) {
+            val result = repo.createPublicTextStory(cleanText, uid)
+            if (!isCurrentPublicStorySharesScope(uid, authors, generation)) return@launchPublicSocialAction
+            publicStorySharesState.value = publicStorySharesState.value.copy(
+                isSharing = false,
+                actionMessage = result.fold(
+                    onSuccess = { "Tu historia de texto se publicó durante 24 h." },
+                    onFailure = { "No se pudo publicar la historia. Comprueba que tu perfil público siga activo." }
+                )
+            )
+        }
+    }
+
     fun deletePublicStoryShare() {
         val uid = currentUserId.value
         val repo = socialRepository
