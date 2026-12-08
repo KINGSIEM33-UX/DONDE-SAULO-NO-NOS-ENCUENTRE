@@ -1406,6 +1406,43 @@ class SocialRepository(
         }
     }
 
+    suspend fun submitPublicAccountReport(
+        target: PublicAccountReportTarget,
+        reason: PublicContentReportReason,
+        userId: String = requireUserId()
+    ): Result<PublicContentReportSubmission> {
+        return try {
+            require(target.isValid()) { "La cuenta que quieres denunciar no es válida" }
+            val cleanUid = userId.trim()
+            check(cleanUid.isNotBlank() && cleanUid == requireUserId()) {
+                "La cuenta autenticada cambió; vuelve a intentarlo"
+            }
+            require(target.accountId != cleanUid) { "No puedes denunciar tu propia cuenta" }
+            val reportRef = db.collection(PublicContentReport.COLLECTION)
+                .document(cleanUid)
+                .collection(PublicContentReport.ACCOUNTS_SUBCOLLECTION)
+                .document(target.accountId)
+            val submission = db.runTransaction { transaction ->
+                if (transaction.get(reportRef).exists()) {
+                    PublicContentReportSubmission.ALREADY_SUBMITTED
+                } else {
+                    transaction.set(reportRef, PublicContentReport.toCreateMap(cleanUid, reason))
+                    PublicContentReportSubmission.SUBMITTED
+                }
+            }.await()
+            Result.success(submission)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(
+                e,
+                OperationType.CREATE,
+                "${PublicContentReport.COLLECTION}/$userId/${PublicContentReport.ACCOUNTS_SUBCOLLECTION}/${target.accountId}"
+            )
+            Result.failure(e)
+        }
+    }
+
     fun observeGroupPostComments(
         postId: String,
         groupId: String,

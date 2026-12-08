@@ -180,6 +180,7 @@ class PublicSocialActivityNavigationIntegrationTest : FirestoreEmulatorTestBase(
         waitForNode("public_profile_back")
         try {
             composeTestRule.waitUntil(timeoutMillis = TEST_TIMEOUT_MS) {
+                shadowOf(Looper.getMainLooper()).idle()
                 val detail = viewModel.publicProfileDetailState.value
                 detail.status == PublicProfileDetailStatus.READY &&
                     detail.targetUserId == fixture.authorUid &&

@@ -71,6 +71,8 @@ import com.example.data.PublicPostCommentCursor
 import com.example.data.PublicPostCommentsPaging
 import com.example.data.PublicPostCommentsState
 import com.example.data.PublicPostCommentsStatus
+import com.example.data.PublicAccountReportState
+import com.example.data.PublicAccountReportTarget
 import com.example.data.PublicContentReportReason
 import com.example.data.PublicContentReportState
 import com.example.data.PublicContentReportSubmission
@@ -237,6 +239,7 @@ class MainViewModel(
     val savedPostsState = MutableStateFlow(SavedPostsState())
     val publicPostCommentsStates = MutableStateFlow<Map<String, PublicPostCommentsState>>(emptyMap())
     val publicContentReportState = MutableStateFlow(PublicContentReportState())
+    val publicAccountReportState = MutableStateFlow(PublicAccountReportState())
     val ownSocialDataExportState = MutableStateFlow(OwnSocialDataExportUiState())
     val publicProfileSearchState = MutableStateFlow(PublicProfileSearchState())
     val publicProfileDetailState = MutableStateFlow(PublicProfileDetailState())
@@ -326,6 +329,7 @@ class MainViewModel(
     private var publicPostCommentsOlder: List<PublicPostComment> = emptyList()
     private var publicPostCommentsHasStartedPagination = false
     private var publicContentReportSessionGeneration = 0L
+    private var publicAccountReportSessionGeneration = 0L
     private var ownSocialDataExportJob: Job? = null
     private var publicPostEditSessionGeneration = 0L
     private var publicFeedObservedAuthors: List<String>? = null
@@ -1595,6 +1599,7 @@ class MainViewModel(
         stopPublicStorySharesObserver()
         clearPublicPostEditState()
         clearPublicContentReportState()
+        clearPublicAccountReportState()
         clearPublicPostLikeStates()
         clearPublicPostSaveStates()
         stopSavedPostsObserver()
@@ -1922,6 +1927,11 @@ class MainViewModel(
     private fun clearPublicContentReportState() {
         publicContentReportSessionGeneration++
         publicContentReportState.value = PublicContentReportState()
+    }
+
+    private fun clearPublicAccountReportState() {
+        publicAccountReportSessionGeneration++
+        publicAccountReportState.value = PublicAccountReportState()
     }
 
     private fun stopPublicPostComments(clearState: Boolean) {
@@ -2947,6 +2957,7 @@ class MainViewModel(
         }
         val uid = currentUserId.value
         val repo = socialRepository
+        clearPublicAccountReportState()
         val previousPosts = publicProfileDetailState.value.posts
         publicProfileDetailSessionGeneration++
         val generation = publicProfileDetailSessionGeneration
@@ -3137,6 +3148,7 @@ class MainViewModel(
     }
 
     private fun markPublicProfileDetailUnavailable(targetUserId: String) {
+        clearPublicAccountReportState()
         val hiddenCommentPost = publicPostCommentsStates.value.keys.any { postId ->
             activePublicPost(postId)?.authorId == targetUserId
         }
@@ -3161,6 +3173,7 @@ class MainViewModel(
     }
 
     fun closePublicProfileDetail() {
+        clearPublicAccountReportState()
         val previousPosts = publicProfileDetailState.value.posts
         publicProfileDetailSessionGeneration++
         publicProfileDetailJob?.cancel()
@@ -3923,6 +3936,118 @@ class MainViewModel(
             !isReportablePublicContentTarget(target, uid)
         ) {
             clearPublicContentReportState()
+        }
+    }
+
+    fun openPublicAccountReport(target: PublicAccountReportTarget) {
+        val uid = currentUserId.value ?: return
+        if (publicAccountReportState.value.isSubmitting) return
+        if (socialSyncState.value.origin != DataOrigin.CLOUD_REAL ||
+            !target.isValid() || !isReportablePublicAccountTarget(target, uid)
+        ) return
+        publicAccountReportSessionGeneration++
+        publicAccountReportState.value = PublicAccountReportState(target = target)
+    }
+
+    fun selectPublicAccountReportReason(reason: PublicContentReportReason) {
+        val current = publicAccountReportState.value
+        if (current.target == null || current.isSubmitting || current.submission != null) return
+        publicAccountReportState.value = current.copy(reason = reason, errorMessage = null)
+    }
+
+    fun dismissPublicAccountReport() {
+        if (publicAccountReportState.value.isSubmitting) return
+        clearPublicAccountReportState()
+    }
+
+    fun submitPublicAccountReport() {
+        val uid = currentUserId.value
+        val repo = socialRepository
+        val current = publicAccountReportState.value
+        val target = current.target ?: return
+        val reason = current.reason ?: return
+        if (current.isSubmitting || current.submission != null) return
+        if (uid == null || repo == null || socialSyncState.value.origin != DataOrigin.CLOUD_REAL) {
+            publicAccountReportState.value = current.copy(errorMessage = "Inicia sesión para enviar un reporte.")
+            return
+        }
+        if (!isReportablePublicAccountTarget(target, uid)) {
+            publicAccountReportState.value = current.copy(
+                errorMessage = "Esta cuenta ya no está disponible para denunciar."
+            )
+            return
+        }
+
+        val sessionGeneration = publicAccountReportSessionGeneration
+        publicAccountReportState.value = current.copy(isSubmitting = true, errorMessage = null)
+        launchPublicSocialAction(
+            uid,
+            onUnexpectedFailure = { error ->
+                if (isCurrentPublicAccountReportScope(uid, target, sessionGeneration)) {
+                    publicAccountReportState.value = publicAccountReportState.value.copy(
+                        isSubmitting = false,
+                        errorMessage = "No se pudo guardar el reporte. Inténtalo de nuevo."
+                    )
+                }
+                Log.w("MainViewModel", "Unexpected public-account report failure: ${error.message}")
+            }
+        ) {
+            try {
+                val result = repo.submitPublicAccountReport(target, reason, uid)
+                if (isCurrentPublicAccountReportScope(uid, target, sessionGeneration)) {
+                    result.fold(
+                        onSuccess = { submission ->
+                            publicAccountReportState.value = publicAccountReportState.value.copy(
+                                isSubmitting = false,
+                                submission = submission,
+                                errorMessage = null
+                            )
+                        },
+                        onFailure = {
+                            publicAccountReportState.value = publicAccountReportState.value.copy(
+                                isSubmitting = false,
+                                errorMessage = "No se pudo guardar el reporte. Comprueba la conexión e inténtalo de nuevo."
+                            )
+                        }
+                    )
+                }
+            } finally {
+                clearUnavailablePublicAccountReportIfCurrent(target, sessionGeneration)
+            }
+        }
+    }
+
+    private fun isReportablePublicAccountTarget(target: PublicAccountReportTarget, uid: String): Boolean {
+        val detail = publicProfileDetailState.value
+        return target.isValid() && target.accountId != uid &&
+            socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            publicAccountBlocksState.value.status == PublicAccountBlocksStatus.READY &&
+            target.accountId !in publicAccountBlocksState.value.blockedUserIds &&
+            detail.targetUserId == target.accountId &&
+            detail.status in setOf(PublicProfileDetailStatus.READY, PublicProfileDetailStatus.EMPTY) &&
+            detail.profile?.belongsTo(target.accountId) == true
+    }
+
+    private fun isCurrentPublicAccountReportScope(
+        uid: String,
+        target: PublicAccountReportTarget,
+        sessionGeneration: Long
+    ): Boolean = currentUserId.value == uid &&
+        socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+        publicAccountReportSessionGeneration == sessionGeneration &&
+        publicAccountReportState.value.target == target &&
+        isReportablePublicAccountTarget(target, uid)
+
+    private fun clearUnavailablePublicAccountReportIfCurrent(
+        target: PublicAccountReportTarget,
+        sessionGeneration: Long
+    ) {
+        val uid = currentUserId.value ?: return
+        if (publicAccountReportSessionGeneration == sessionGeneration &&
+            publicAccountReportState.value.target == target &&
+            !isReportablePublicAccountTarget(target, uid)
+        ) {
+            clearPublicAccountReportState()
         }
     }
 

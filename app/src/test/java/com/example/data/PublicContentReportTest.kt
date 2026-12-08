@@ -24,6 +24,16 @@ class PublicContentReportTest {
     }
 
     @Test
+    fun accountReportTargetsAcceptOnlyFirestoreSafeAccountIds() {
+        assertThat(PublicAccountReportTarget("alice_123").isValid()).isTrue()
+        assertThat(PublicAccountReportTarget("user-123").isValid()).isTrue()
+        assertThat(PublicAccountReportTarget("").isValid()).isFalse()
+        assertThat(PublicAccountReportTarget("bad/account").isValid()).isFalse()
+        assertThat(PublicAccountReportTarget("user with spaces").isValid()).isFalse()
+        assertThat(PublicAccountReportTarget("x".repeat(129)).isValid()).isFalse()
+    }
+
+    @Test
     fun reportPayloadContainsOnlyPrivateIdentityReasonAndServerTimestamp() {
         val payload = PublicContentReport.toCreateMap(reporterId, PublicContentReportReason.HARASSMENT)
         assertThat(payload.keys).containsExactly("schemaVersion", "reporterId", "reason", "createdAt")

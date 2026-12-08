@@ -4906,6 +4906,56 @@ test("Public content reports are private, create-only, deduplicated per account 
     .set(validPublicContentReportPayload(ALICE_UID, "OTHER")));
 });
 
+test("Public account reports are private, create-only, and tied to a different discoverable account", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
+  await seedPublicCommentUser(aliceDb, ALICE_UID, "ReportAlice");
+  await seedPublicCommentUser(bobDb, BOB_UID, "ReportBob");
+  await seedPublicCommentUser(eveDb, EVE_UID, "ReportEve");
+
+  const aliceReports = aliceDb.collection("moderation_reports").doc(ALICE_UID).collection("accounts");
+  const bobReport = aliceReports.doc(BOB_UID);
+  await assertSucceeds(bobReport.set(validPublicContentReportPayload(ALICE_UID, "HARASSMENT")));
+  const ownReport = await assertSucceeds(bobReport.get());
+  assert.equal(ownReport.get("reporterId"), ALICE_UID);
+  assert.equal(ownReport.get("reason"), "HARASSMENT");
+  assert.equal(Object.keys(ownReport.data()).sort().join(","), "createdAt,reason,reporterId,schemaVersion");
+
+  await assertFails(bobDb.collection("moderation_reports").doc(ALICE_UID)
+    .collection("accounts").doc(BOB_UID).get());
+  await assertFails(aliceReports.limit(10).get());
+  await assertFails(aliceDb.collection("moderation_reports").get());
+  await assertFails(bobReport.update({ reason: "HATE" }));
+  await assertFails(bobReport.delete());
+  await assertFails(bobReport.set(validPublicContentReportPayload(ALICE_UID, "SPAM")));
+
+  await assertSucceeds(eveDb.collection("moderation_reports").doc(EVE_UID)
+    .collection("accounts").doc(BOB_UID).set(validPublicContentReportPayload(EVE_UID, "SPAM")));
+  await assertFails(aliceReports.doc(ALICE_UID).set(validPublicContentReportPayload(ALICE_UID, "SPAM")));
+  await assertFails(aliceReports.doc("missing_account_1")
+    .set(validPublicContentReportPayload(ALICE_UID, "SPAM")));
+  await assertFails(aliceReports.doc(EVE_UID).set(validPublicContentReportPayload(
+    ALICE_UID, "SPAM", { privateNote: "must not be stored" }
+  )));
+  await assertFails(aliceReports.doc(EVE_UID).set(validPublicContentReportPayload(ALICE_UID, "NOT_A_REASON")));
+  await assertFails(aliceReports.doc(EVE_UID).set(validPublicContentReportPayload(
+    ALICE_UID, "SPAM", { reporterId: BOB_UID }
+  )));
+  await assertFails(anonymousDb.collection("moderation_reports").doc(ALICE_UID)
+    .collection("accounts").doc(EVE_UID).set(validPublicContentReportPayload(ALICE_UID, "SPAM")));
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("moderation_reports").doc(ALICE_UID)
+      .collection("accounts").doc(EVE_UID).set({
+        schemaVersion: 1, reporterId: ALICE_UID, reason: "SPAM", createdAt: new Date(),
+        reviewerNote: "must not leak to the client",
+      });
+  });
+  await assertFails(aliceReports.doc(EVE_UID).get());
+});
+
 
 function directConversationIdFor(firstUserId, secondUserId) {
   const [first, second] = [firstUserId, secondUserId].sort();

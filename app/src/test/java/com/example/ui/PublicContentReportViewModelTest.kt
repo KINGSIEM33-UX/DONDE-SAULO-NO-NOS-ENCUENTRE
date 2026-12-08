@@ -6,11 +6,14 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.base.FirestoreEmulatorTestBase
 import com.example.data.AppDatabase
+import com.example.data.PublicAccountBlocksStatus
+import com.example.data.PublicAccountReportTarget
 import com.example.data.PublicContentReportReason
 import com.example.data.PublicContentReportSubmission
 import com.example.data.PublicContentReportTarget
 import com.example.data.PublicFeedStatus
 import com.example.data.PublicPostCommentsStatus
+import com.example.data.PublicProfileDetailStatus
 import com.example.data.Repository
 import com.example.data.SocialRepository
 import com.example.data.UserProfile
@@ -192,9 +195,58 @@ class PublicContentReportViewModelTest : FirestoreEmulatorTestBase() {
             assertThat(viewModel.publicPostCommentsStates.value.getValue(postId).comments
                 .single { it.id == commentId }.isDeleted).isFalse()
 
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicAccountBlocksState.first { it.status == PublicAccountBlocksStatus.READY }
+            }
+            viewModel.openPublicProfileDetail(bobUid)
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicProfileDetailState.first {
+                    it.targetUserId == bobUid && it.profile?.userId == bobUid &&
+                        it.status in setOf(PublicProfileDetailStatus.READY, PublicProfileDetailStatus.EMPTY)
+                }
+            }
+            viewModel.openPublicAccountReport(PublicAccountReportTarget("other-account"))
+            assertThat(viewModel.publicAccountReportState.value.target).isNull()
+
+            val accountTarget = PublicAccountReportTarget(bobUid)
+            viewModel.openPublicAccountReport(accountTarget)
+            assertThat(viewModel.publicAccountReportState.value.target).isEqualTo(accountTarget)
+            viewModel.selectPublicAccountReportReason(PublicContentReportReason.HARASSMENT)
+            viewModel.submitPublicAccountReport()
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicAccountReportState.first {
+                    it.submission == PublicContentReportSubmission.SUBMITTED && !it.isSubmitting
+                }
+            }
+
+            viewModel.dismissPublicAccountReport()
+            viewModel.openPublicAccountReport(accountTarget)
+            viewModel.selectPublicAccountReportReason(PublicContentReportReason.SPAM)
+            viewModel.submitPublicAccountReport()
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicAccountReportState.first {
+                    it.submission == PublicContentReportSubmission.ALREADY_SUBMITTED && !it.isSubmitting
+                }
+            }
+
+            viewModel.closePublicProfileDetail()
+            viewModel.openPublicProfileDetail(aliceUid)
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicProfileDetailState.first {
+                    it.targetUserId == aliceUid && it.profile?.userId == aliceUid &&
+                        it.status in setOf(PublicProfileDetailStatus.READY, PublicProfileDetailStatus.EMPTY)
+                }
+            }
+            viewModel.openPublicAccountReport(PublicAccountReportTarget(aliceUid))
+            assertThat(viewModel.publicAccountReportState.value.target).isNull()
+            viewModel.closePublicProfileDetail()
+
             auth.signOut()
             withTimeout(TEST_TIMEOUT_MS) {
                 viewModel.publicContentReportState.first { it.target == null && it.submission == null }
+            }
+            withTimeout(TEST_TIMEOUT_MS) {
+                viewModel.publicAccountReportState.first { it.target == null && it.submission == null }
             }
             withTimeout(TEST_TIMEOUT_MS) {
                 viewModel.publicFeedState.first { it.status == PublicFeedStatus.SIGNED_OUT }

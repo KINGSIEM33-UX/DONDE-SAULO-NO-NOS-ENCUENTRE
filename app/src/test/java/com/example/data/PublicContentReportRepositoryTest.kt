@@ -43,6 +43,16 @@ class PublicContentReportRepositoryTest : FirestoreEmulatorTestBase() {
                 PublicContentReportTarget.comment(postId, replyId, rootId), PublicContentReportReason.OTHER, aliceUid
             ).getOrThrow()
         }).isEqualTo(PublicContentReportSubmission.SUBMITTED)
+        assertThat(withTimeout(TEST_TIMEOUT_MS) {
+            repository.submitPublicAccountReport(
+                PublicAccountReportTarget(bobUid), PublicContentReportReason.HARASSMENT, aliceUid
+            ).getOrThrow()
+        }).isEqualTo(PublicContentReportSubmission.SUBMITTED)
+        assertThat(withTimeout(TEST_TIMEOUT_MS) {
+            repository.submitPublicAccountReport(
+                PublicAccountReportTarget(bobUid), PublicContentReportReason.SPAM, aliceUid
+            ).getOrThrow()
+        }).isEqualTo(PublicContentReportSubmission.ALREADY_SUBMITTED)
 
         val postReport = firestore.collection(PublicContentReport.COLLECTION).document(aliceUid)
             .collection(PublicContentReport.POSTS_SUBCOLLECTION).document(postId).get().await()
@@ -50,6 +60,12 @@ class PublicContentReportRepositoryTest : FirestoreEmulatorTestBase() {
         assertThat(postReport.getString("reporterId")).isEqualTo(aliceUid)
         assertThat(postReport.getString("reason")).isEqualTo("SPAM")
         assertThat(postReport.get("createdAt")).isNotNull()
+        val accountReport = firestore.collection(PublicContentReport.COLLECTION).document(aliceUid)
+            .collection(PublicContentReport.ACCOUNTS_SUBCOLLECTION).document(bobUid).get().await()
+        assertThat(accountReport.data?.keys).containsExactly("schemaVersion", "reporterId", "reason", "createdAt")
+        assertThat(accountReport.getString("reporterId")).isEqualTo(aliceUid)
+        assertThat(accountReport.getString("reason")).isEqualTo("HARASSMENT")
+        assertThat(accountReport.get("createdAt")).isNotNull()
 
         assertThat(withTimeout(TEST_TIMEOUT_MS) {
             repository.submitPublicContentReport(
@@ -59,6 +75,16 @@ class PublicContentReportRepositoryTest : FirestoreEmulatorTestBase() {
         assertThat(withTimeout(TEST_TIMEOUT_MS) {
             repository.submitPublicContentReport(
                 PublicContentReportTarget.post(postId), PublicContentReportReason.SPAM, bobUid
+            )
+        }.isFailure).isTrue()
+        assertThat(withTimeout(TEST_TIMEOUT_MS) {
+            repository.submitPublicAccountReport(
+                PublicAccountReportTarget("bad/account"), PublicContentReportReason.SPAM, aliceUid
+            )
+        }.isFailure).isTrue()
+        assertThat(withTimeout(TEST_TIMEOUT_MS) {
+            repository.submitPublicAccountReport(
+                PublicAccountReportTarget("missing-account"), PublicContentReportReason.SPAM, aliceUid
             )
         }.isFailure).isTrue()
     }

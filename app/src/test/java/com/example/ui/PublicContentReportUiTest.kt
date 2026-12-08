@@ -10,6 +10,8 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.example.data.PublicAccountReportState
+import com.example.data.PublicAccountReportTarget
 import com.example.data.PublicContentReportReason
 import com.example.data.PublicContentReportState
 import com.example.data.PublicContentReportTarget
@@ -17,6 +19,7 @@ import com.example.data.PublicPost
 import com.example.data.PublicPostComment
 import com.example.data.PublicPostCommentsState
 import com.example.data.PublicPostCommentsStatus
+import com.example.data.PublicProfile
 import com.example.ui.theme.MyApplicationTheme
 import com.google.common.truth.Truth.assertThat
 import java.util.concurrent.atomic.AtomicReference
@@ -84,6 +87,72 @@ class PublicContentReportUiTest {
     }
 
     @Test
+    fun foreignLoadedProfileShowsAccountReportAction() {
+        val profile = PublicProfile(
+            id = "bob_123",
+            userId = "bob_123",
+            username = "Bob",
+            usernameLower = "bob",
+            discoverable = true
+        )
+        val reportedAccountId = AtomicReference<String?>(null)
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicProfileDetailHeader(
+                    profile = profile,
+                    fallbackPost = null,
+                    isOwnProfile = false,
+                    isFollowing = false,
+                    isBusy = false,
+                    isMuted = false,
+                    isMuteBusy = false,
+                    isMuteEnabled = true,
+                    notice = null,
+                    actionMessage = null,
+                    onFollowChanged = { _, _ -> },
+                    onMuteChanged = { _, _, _ -> },
+                    onReportAccount = { reportedAccountId.set(profile.userId) }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("public_profile_detail_report_account").assertIsDisplayed().performClick()
+        composeTestRule.runOnIdle { assertThat(reportedAccountId.get()).isEqualTo("bob_123") }
+    }
+
+    @Test
+    fun ownProfileDoesNotShowAccountReportAction() {
+        val profile = PublicProfile(
+            id = "alice_123",
+            userId = "alice_123",
+            username = "Alice",
+            usernameLower = "alice",
+            discoverable = true
+        )
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicProfileDetailHeader(
+                    profile = profile,
+                    fallbackPost = null,
+                    isOwnProfile = true,
+                    isFollowing = false,
+                    isBusy = false,
+                    isMuted = false,
+                    isMuteBusy = false,
+                    isMuteEnabled = true,
+                    notice = null,
+                    actionMessage = null,
+                    onFollowChanged = { _, _ -> },
+                    onMuteChanged = { _, _, _ -> },
+                    onReportAccount = {}
+                )
+            }
+        }
+
+        composeTestRule.onAllNodesWithTag("public_profile_detail_report_account").assertCountEquals(0)
+    }
+
+    @Test
     fun ownPostsAndRemovedCommentsDoNotShowReportActions() {
         val removedComment = PublicPostComment(
             id = commentId,
@@ -142,6 +211,32 @@ class PublicContentReportUiTest {
         composeTestRule.onNodeWithTag("public_content_report_reason_${PublicContentReportReason.SPAM.name}")
             .performClick()
         composeTestRule.onNodeWithTag("submit_public_content_report").performClick()
+        composeTestRule.runOnIdle { assertThat(submitted.get()).isTrue() }
+    }
+
+    @Test
+    fun accountReportRequiresReasonAndExplainsPrivateStorageWithoutAutomaticReview() {
+        val dialogState = mutableStateOf(
+            PublicAccountReportState(target = PublicAccountReportTarget("bob_123"))
+        )
+        val submitted = AtomicReference(false)
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PublicAccountReportDialog(
+                    state = dialogState.value,
+                    onReasonSelected = { reason -> dialogState.value = dialogState.value.copy(reason = reason) },
+                    onDismiss = {},
+                    onSubmit = { submitted.set(true) }
+                )
+            }
+        }
+
+        composeTestRule.onAllNodesWithText("El reporte se guarda de forma privada, pero todavía no hay revisión automática.")
+            .assertCountEquals(1)
+        composeTestRule.onNodeWithTag("submit_public_account_report").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("public_account_report_reason_${PublicContentReportReason.HATE.name}")
+            .performClick()
+        composeTestRule.onNodeWithTag("submit_public_account_report").performClick()
         composeTestRule.runOnIdle { assertThat(submitted.get()).isTrue() }
     }
 }

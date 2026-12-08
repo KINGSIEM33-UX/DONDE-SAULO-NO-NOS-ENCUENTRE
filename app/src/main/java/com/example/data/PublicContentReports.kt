@@ -33,6 +33,11 @@ data class PublicContentReportTarget(
     }
 }
 
+/** A discoverable account that can be reported from its loaded public profile. */
+data class PublicAccountReportTarget(val accountId: String) {
+    fun isValid(): Boolean = accountId.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$"))
+}
+
 enum class PublicContentReportReason(val label: String) {
     SPAM("Spam o publicidad"),
     HARASSMENT("Acoso"),
@@ -61,10 +66,19 @@ data class PublicContentReportState(
     val errorMessage: String? = null
 )
 
+data class PublicAccountReportState(
+    val target: PublicAccountReportTarget? = null,
+    val reason: PublicContentReportReason? = null,
+    val isSubmitting: Boolean = false,
+    val submission: PublicContentReportSubmission? = null,
+    val errorMessage: String? = null
+)
+
 internal object PublicContentReport {
     const val CURRENT_SCHEMA_VERSION = 1L
     const val COLLECTION = "moderation_reports"
     const val POSTS_SUBCOLLECTION = "posts"
+    const val ACCOUNTS_SUBCOLLECTION = "accounts"
     const val COMMENTS_SUBCOLLECTION = "comments"
     const val REPLIES_SUBCOLLECTION = "replies"
 

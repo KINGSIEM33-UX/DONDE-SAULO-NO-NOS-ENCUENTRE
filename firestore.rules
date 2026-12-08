@@ -1413,6 +1413,13 @@ service cloud.firestore {
              get(postPath).data.authorId != request.auth.uid;
     }
 
+    function isActivePublicAccountForReport(accountId) {
+      let profilePath = /databases/$(database)/documents/public_profiles/$(accountId);
+      return isValidId(accountId) && accountId != request.auth.uid &&
+             hasPrivateUserProfile(accountId) && exists(profilePath) &&
+             matchesDiscoverablePublicProfile(get(profilePath).data, accountId);
+    }
+
     function publicPostCommentAuthorSnapshotMatches(data) {
       let profilePath = /databases/$(database)/documents/public_profiles/$(data.authorId);
       let profileData = get(profilePath).data;
@@ -2321,6 +2328,16 @@ service cloud.firestore {
                              isValidPublicContentReport(incoming(), reporterId);
           }
         }
+      }
+
+      match /accounts/{accountId} {
+        allow get: if isSignedIn() && reporterId == request.auth.uid &&
+                      isValidId(accountId) && accountId != reporterId &&
+                      (resource == null || hasOnlyPublicReportFields(resource.data));
+        allow list, update, delete: if false;
+        allow create: if isSignedIn() && reporterId == request.auth.uid &&
+                         isActivePublicAccountForReport(accountId) &&
+                         isValidPublicContentReport(incoming(), reporterId);
       }
     }
 

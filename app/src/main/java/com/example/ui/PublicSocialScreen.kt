@@ -78,6 +78,8 @@ import kotlinx.coroutines.tasks.await
 import android.net.Uri
 import android.widget.MediaController
 import android.widget.VideoView
+import com.example.data.PublicAccountReportState
+import com.example.data.PublicAccountReportTarget
 import com.example.data.PublicContentReportReason
 import com.example.data.PublicContentReportState
 import com.example.data.PublicContentReportSubmission
@@ -505,6 +507,7 @@ fun PublicSocialScreen(
     val savedPosts by viewModel.savedPostsState.collectAsStateWithLifecycle()
     val postCommentStates by viewModel.publicPostCommentsStates.collectAsStateWithLifecycle()
     val contentReport by viewModel.publicContentReportState.collectAsStateWithLifecycle()
+    val accountReport by viewModel.publicAccountReportState.collectAsStateWithLifecycle()
     val postEdit by viewModel.publicPostEditState.collectAsStateWithLifecycle()
     val search by viewModel.publicProfileSearchState.collectAsStateWithLifecycle()
     val profileDetail by viewModel.publicProfileDetailState.collectAsStateWithLifecycle()
@@ -921,7 +924,12 @@ fun PublicSocialScreen(
                                             onOpenMessages()
                                         }
                                     }
-                            } else null
+                            } else null,
+                            onReportAccount = profileDetail.profile
+                                ?.takeIf { it.userId != activeUid }
+                                ?.let { accountProfile ->
+                                    { viewModel.openPublicAccountReport(PublicAccountReportTarget(accountProfile.userId)) }
+                                }
                         )
                     }
                     if (profileDetail.status == PublicProfileDetailStatus.ERROR) {
@@ -1301,6 +1309,12 @@ fun PublicSocialScreen(
         onReasonSelected = viewModel::selectPublicContentReportReason,
         onDismiss = viewModel::dismissPublicContentReport,
         onSubmit = viewModel::submitPublicContentReport
+    )
+    PublicAccountReportDialog(
+        state = accountReport,
+        onReasonSelected = viewModel::selectPublicAccountReportReason,
+        onDismiss = viewModel::dismissPublicAccountReport,
+        onSubmit = viewModel::submitPublicAccountReport
     )
     PublicPostEditDialog(
         state = postEdit,
@@ -1895,7 +1909,8 @@ internal fun PublicProfileDetailHeader(
     isBlockBusy: Boolean = false,
     isBlockEnabled: Boolean = false,
     onBlockChanged: (String, String, String, Boolean) -> Unit = { _, _, _, _ -> },
-    onMessage: (() -> Unit)? = null
+    onMessage: (() -> Unit)? = null,
+    onReportAccount: (() -> Unit)? = null
 ) {
     val name = profile?.username ?: fallbackPost?.authorName ?: "Perfil público"
     val avatarUrl = profile?.avatarUrl ?: fallbackPost?.authorAvatarUrl.orEmpty()
@@ -1968,6 +1983,14 @@ internal fun PublicProfileDetailHeader(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                onReportAccount?.let { reportAccount ->
+                    TextButton(
+                        onClick = reportAccount,
+                        modifier = Modifier.fillMaxWidth().testTag("public_profile_detail_report_account")
+                    ) {
+                        Text("Denunciar cuenta")
+                    }
+                }
             }
             Text(
                 if (isFocusedPostOnly) "Publicación enlazada" else "Publicaciones recientes · se muestran hasta 60",
@@ -2661,6 +2684,94 @@ internal fun PublicContentReportDialog(
                     onClick = onSubmit,
                     enabled = state.reason != null && !state.isSubmitting,
                     modifier = Modifier.testTag("submit_public_content_report")
+                ) {
+                    if (state.isSubmitting) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.size(8.dp))
+                    }
+                    Text(if (state.isSubmitting) "Enviando…" else "Enviar")
+                }
+            }
+        },
+        dismissButton = {
+            if (submission == null) {
+                TextButton(onClick = onDismiss, enabled = !state.isSubmitting) { Text("Cancelar") }
+            }
+        }
+    )
+}
+
+@Composable
+internal fun PublicAccountReportDialog(
+    state: PublicAccountReportState,
+    onReasonSelected: (PublicContentReportReason) -> Unit,
+    onDismiss: () -> Unit,
+    onSubmit: () -> Unit
+) {
+    if (state.target == null) return
+    val submission = state.submission
+    AlertDialog(
+        modifier = Modifier.testTag("public_account_report_dialog"),
+        onDismissRequest = { if (!state.isSubmitting) onDismiss() },
+        title = {
+            Text(
+                when (submission) {
+                    PublicContentReportSubmission.SUBMITTED -> "Reporte de cuenta guardado"
+                    PublicContentReportSubmission.ALREADY_SUBMITTED -> "Ya habías enviado un reporte"
+                    null -> "Denunciar cuenta"
+                }
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when (submission) {
+                    PublicContentReportSubmission.SUBMITTED -> Text(
+                        "Se guardó tu reporte. Adora todavía no revisa reportes automáticamente."
+                    )
+                    PublicContentReportSubmission.ALREADY_SUBMITTED -> Text(
+                        "Ya habías enviado un reporte para esta cuenta. Adora todavía no revisa reportes automáticamente."
+                    )
+                    null -> {
+                        Text("Elige el motivo que mejor describa la cuenta.")
+                        PublicContentReportReason.entries.forEach { reason ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !state.isSubmitting) { onReasonSelected(reason) }
+                                    .testTag("public_account_report_reason_${reason.name}"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = state.reason == reason,
+                                    onClick = { onReasonSelected(reason) },
+                                    enabled = !state.isSubmitting
+                                )
+                                Text(reason.label)
+                            }
+                        }
+                        Text(
+                            "El reporte se guarda de forma privada, pero todavía no hay revisión automática.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                state.errorMessage?.let { message ->
+                    Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            if (submission != null) {
+                TextButton(onClick = onDismiss) { Text("Cerrar") }
+            } else {
+                Button(
+                    onClick = onSubmit,
+                    enabled = state.reason != null && !state.isSubmitting,
+                    modifier = Modifier.testTag("submit_public_account_report")
                 ) {
                     if (state.isSubmitting) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
