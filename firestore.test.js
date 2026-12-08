@@ -1667,6 +1667,9 @@ function validGroupPostComment({
 
 test("Private group feed: v2 member can create, query, read and delete own post", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const anonymousDb = testEnv.unauthenticatedContext().firestore();
   const groupId = "v2_grp_FEED7P4R6T8V3W5X7Y9Z2A4B6";
   await assertSucceeds(createV2GroupAtomically(aliceDb, groupId, ALICE_UID, "Alice"));
 
@@ -1699,7 +1702,79 @@ test("Private group feed: v2 member can create, query, read and delete own post"
   await assertFails(aliceDb.collection("group_posts").where("groupId", "==", groupId).get());
   await assertFails(aliceDb.collection("group_posts").get());
   await assertFails(postRef.update({ text: "Editado", updatedAt: new Date() }));
+  const beforeEdit = await assertSucceeds(postRef.get());
+  await assertSucceeds(postRef.update({
+    text: "Texto corregido por Alice",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  const afterEdit = await assertSucceeds(postRef.get());
+  assert.equal(afterEdit.get("text"), "Texto corregido por Alice");
+  for (const field of ["authorId", "authorName", "groupId", "groupGenerationId", "createdAt"]) {
+    assert.deepEqual(afterEdit.get(field), beforeEdit.get(field));
+  }
+  assert.ok(afterEdit.get("updatedAt").toMillis() >= beforeEdit.get("updatedAt").toMillis());
+
+  const edit = (db, changes = {}) => db.collection("group_posts").doc(postId).update({
+    text: "Texto corregido por otra cuenta",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    ...changes,
+  });
+  await assertFails(edit(bobDb));
+  await assertFails(edit(eveDb));
+  await assertFails(edit(anonymousDb));
+  await assertFails(postRef.update({
+    text: "Intento de cambiar autor",
+    authorId: BOB_UID,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(postRef.update({
+    text: "Intento de cambiar nombre",
+    authorName: "Nombre falsificado",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(postRef.update({
+    text: "Intento de cambiar grupo",
+    groupId: "v2_grp_OTHER7P4R6T8V3W5X7Y9Z2A4B6",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(postRef.update({
+    text: "Intento de cambiar generación",
+    groupGenerationId: "0".repeat(32),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(postRef.update({
+    text: "Intento de cambiar fecha de creación",
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
+  await assertFails(postRef.update({ text: "   ", updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertFails(postRef.update({ text: "x".repeat(2001), updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  await assertFails(postRef.update({ text: "Marca falsa", updatedAt: new Date(0) }));
+  await assertFails(postRef.update({
+    text: "Campo adicional",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    unexpectedField: true,
+  }));
   await assertSucceeds(postRef.delete());
+});
+
+test("Private group post edit: an old group generation cannot be edited", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const groupId = "v2_grp_OLDEDIT7P4R6T8V3W5X7Y9Z2A4B6";
+  await assertSucceeds(createV2GroupAtomically(aliceDb, groupId, ALICE_UID, "Alice"));
+  const currentGeneration = groupGenerationIds.get(groupId);
+  const staleGeneration = currentGeneration === "0".repeat(32) ? "1".repeat(32) : "0".repeat(32);
+  const postId = "post_old_generation_001";
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("group_posts").doc(postId).set(
+      validGroupPost(ALICE_UID, "Alice", groupId, new Date(), "Historical post", staleGeneration)
+    );
+  });
+
+  await assertFails(aliceDb.collection("group_posts").doc(postId).update({
+    text: "Attempt to edit old generation",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
 });
 
 test("Private group feed: non-member cannot read, query, create or delete posts", async () => {
@@ -1723,6 +1798,10 @@ test("Private group feed: non-member cannot read, query, create or delete posts"
       validGroupPost(EVE_UID, "Eve", groupId, new Date())
     )
   );
+  await assertFails(eveDb.collection("group_posts").doc("post_private_001").update({
+    text: "Intento de edición de miembro ajeno",
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  }));
   await assertFails(eveDb.collection("group_posts").doc("post_private_001").delete());
 });
 

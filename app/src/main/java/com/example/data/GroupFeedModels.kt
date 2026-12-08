@@ -44,6 +44,32 @@ data class GroupPost(
             "updatedAt" to FieldValue.serverTimestamp()
         )
     }
+
+    fun toEditUpdateMap(
+        authenticatedUid: String,
+        expectedPostId: String,
+        expectedGroupId: String,
+        expectedGenerationId: String,
+        replacementText: String
+    ): Map<String, Any> {
+        val uid = authenticatedUid.trim()
+        val cleanText = replacementText.trim()
+        require(uid.isNotBlank() && authorId == uid) { "Solo puedes editar tus propias publicaciones" }
+        require(id == expectedPostId && belongsToGeneration(expectedGroupId, expectedGenerationId)) {
+            "La publicación ya no pertenece al grupo activo"
+        }
+        require(createdAt != null && updatedAt != null && authorName.isNotBlank() && authorName.length <= 80) {
+            "La publicación no es válida para editar"
+        }
+        require(text.isNotBlank() && text.length <= 2000) { "La publicación original no es válida" }
+        require(cleanText.isNotBlank() && cleanText.length <= 2000) {
+            "El texto debe tener entre 1 y 2000 caracteres"
+        }
+        return mapOf(
+            "text" to cleanText,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
 }
 
 @IgnoreExtraProperties
@@ -274,6 +300,20 @@ data class GroupFeedState(
     val hasNewerPosts: Boolean = false,
     val postLikeStates: Map<String, GroupPostLikeState> = emptyMap()
 )
+
+data class GroupPostEditState(
+    val postId: String? = null,
+    val groupId: String? = null,
+    val groupGenerationId: String? = null,
+    val originalText: String = "",
+    val draft: String = "",
+    val isSaving: Boolean = false,
+    val message: String? = null,
+    val sessionGeneration: Long = 0L
+) {
+    val isOpen: Boolean
+        get() = postId != null && groupId != null && groupGenerationId != null
+}
 
 data class GroupPostLikeState(
     val status: GroupPostLikeStatus = GroupPostLikeStatus.LOADING,

@@ -2659,6 +2659,23 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidGroupPostEdit(incomingData, existingData, postId) {
+      let changed = incomingData.diff(existingData).affectedKeys();
+      return isValidGroupPost(existingData, postId) &&
+             isValidGroupPost(incomingData, postId) &&
+             isCurrentGroupContent(existingData) &&
+             hasV2MemberDoc(existingData.groupId, request.auth.uid) &&
+             existingData.authorId == request.auth.uid &&
+             incomingData.authorId == existingData.authorId &&
+             incomingData.authorName == existingData.authorName &&
+             incomingData.groupId == existingData.groupId &&
+             incomingData.groupGenerationId == existingData.groupGenerationId &&
+             incomingData.createdAt == existingData.createdAt &&
+             incomingData.text.matches('^[\\s\\S]*[^\\s][\\s\\S]*$') &&
+             incomingData.updatedAt == request.time &&
+             changed.hasOnly(['text', 'updatedAt']);
+    }
+
     function isCurrentGroupPostAuthorName(groupId, authorName) {
       return hasV2MemberDoc(groupId, request.auth.uid) &&
              get(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid)).data.displayName == authorName;
@@ -2841,8 +2858,10 @@ service cloud.firestore {
                        hasV2MemberDoc(incoming().groupId, request.auth.uid) &&
                        isCurrentGroupPostAuthorName(incoming().groupId, incoming().authorName);
 
-      // Posts are immutable after publishing; the author may remove their own post.
-      allow update: if false;
+      // Only the author may revise text after publishing; identity, group scope and creation time stay immutable.
+      allow update: if isSignedIn() &&
+                       isValidId(postId) &&
+                       isValidGroupPostEdit(incoming(), existing(), postId);
       allow delete: if isSignedIn() &&
                        isValidId(postId) &&
                        existing().authorId == request.auth.uid &&

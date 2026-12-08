@@ -161,6 +161,67 @@ class SocialRepositoryRuleTest : FirestoreEmulatorTestBase() {
     }
 
     @Test
+    fun editGroupPost_changesOnlyTextAndKeepsTheOriginalPostIdentity() = runBlocking {
+        val aliceUid = signInTestUser(ALICE_EMAIL)
+        val repository = SocialRepository(firestore)
+        val group = withTimeout(30_000L) {
+            repository.createGroupAtomic("Edición privada", aliceUid, "Alice").getOrThrow()
+        }
+        val postId = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.createGroupPost(
+                GroupPost(
+                    authorId = aliceUid,
+                    authorName = "Alice",
+                    groupId = group.id,
+                    text = "Texto original"
+                ),
+                aliceUid
+            ).getOrThrow()
+        }
+        val postRef = firestore.collection(SocialRepository.GROUP_POSTS_COLLECTION).document(postId)
+        val before = withTimeout(DEFAULT_TIMEOUT_MS) { postRef.get().await() }
+        val beforeCreatedAt = before.getTimestamp("createdAt")
+            ?: error("Falta la fecha original")
+        val beforeUpdatedAt = before.getTimestamp("updatedAt")
+            ?: error("Falta la fecha de actualización original")
+
+        val updated = withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.editGroupPost(postId, group.id, group.generationId, "  Texto corregido  ", aliceUid)
+                .getOrThrow()
+        }
+        assertThat(updated.text).isEqualTo("Texto corregido")
+        assertThat(updated.authorId).isEqualTo(aliceUid)
+        assertThat(updated.groupId).isEqualTo(group.id)
+        assertThat(updated.groupGenerationId).isEqualTo(group.generationId)
+        assertThat(updated.createdAt).isEqualTo(beforeCreatedAt)
+        assertThat(updated.updatedAt?.toDate()?.time).isAtLeast(beforeUpdatedAt.toDate().time)
+
+        val after = withTimeout(DEFAULT_TIMEOUT_MS) { postRef.get().await() }
+        assertThat(after.data?.keys).containsExactlyElementsIn(
+            setOf("authorId", "authorName", "groupId", "groupGenerationId", "text", "createdAt", "updatedAt")
+        )
+        assertThat(after.getString("text")).isEqualTo("Texto corregido")
+        assertThat(after.getTimestamp("createdAt")).isEqualTo(beforeCreatedAt)
+
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.editGroupPost(postId, group.id, group.generationId, "   ", aliceUid).isFailure
+        }).isTrue()
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.editGroupPost(postId, group.id, group.generationId, "x".repeat(2001), aliceUid).isFailure
+        }).isTrue()
+        val staleGeneration = if (group.generationId == "0".repeat(32)) "1".repeat(32) else "0".repeat(32)
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            repository.editGroupPost(postId, group.id, staleGeneration, "Edición antigua", aliceUid).isFailure
+        }).isTrue()
+
+        val bobUid = signInTestUser(BOB_EMAIL)
+        val bobRepository = SocialRepository(firestore)
+        assertThat(withTimeout(DEFAULT_TIMEOUT_MS) {
+            bobRepository.editGroupPost(postId, group.id, group.generationId, "Edición ajena", bobUid).isFailure
+        }).isTrue()
+    }
+
+    @Test
     fun ownGroupPostLike_isPrivateIdempotentAndBoundToTheCurrentGeneration() = runBlocking {
         val aliceUid = signInTestUser(ALICE_EMAIL)
         val aliceRepository = SocialRepository(firestore)

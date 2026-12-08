@@ -93,6 +93,39 @@ class GroupFeedModelsTest {
     }
 
     @Test
+    fun editUpdateMapChangesOnlyTextAndServerTimestampWithinTheSameAuthorAndGroup() {
+        val generationId = "a".repeat(32)
+        val post = GroupPost(
+            id = "post_1",
+            authorId = "alice",
+            authorName = "Alice",
+            groupId = "group_1",
+            groupGenerationId = generationId,
+            text = "Texto original",
+            createdAt = Timestamp(10L, 0),
+            updatedAt = Timestamp(11L, 0)
+        )
+
+        val update = post.toEditUpdateMap("alice", "post_1", "group_1", generationId, "  Texto corregido  ")
+
+        assertThat(update.keys).containsExactly("text", "updatedAt")
+        assertThat(update["text"]).isEqualTo("Texto corregido")
+        assertThat(update["updatedAt"]).isNotNull()
+        assertThrows(IllegalArgumentException::class.java) {
+            post.toEditUpdateMap("bob", "post_1", "group_1", generationId, "No")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            post.toEditUpdateMap("alice", "post_1", "group_2", generationId, "No")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            post.toEditUpdateMap("alice", "post_1", "group_1", generationId, "   ")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            post.toEditUpdateMap("alice", "post_1", "group_1", generationId, "x".repeat(2001))
+        }
+    }
+
+    @Test
     fun feedState_tracksPublishingFailureAndSuccess() {
         val pending = GroupFeedState(status = GroupFeedStatus.EMPTY, isPublishing = true)
         val failed = pending.copy(isPublishing = false, actionMessage = "No se pudo publicar")

@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DynamicFeed
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -34,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -42,6 +44,7 @@ import com.example.data.GroupPostComment
 import com.example.data.GroupPostCommentsState
 import com.example.data.GroupPostCommentsStatus
 import com.example.data.GroupPost
+import com.example.data.GroupPostEditState
 import com.example.data.GroupPostLikeState
 import com.example.data.GroupPostLikeStatus
 import java.text.DateFormat
@@ -52,6 +55,7 @@ fun GroupFeedScreen(viewModel: MainViewModel) {
     val activeGroup by viewModel.activeSocialGroup.collectAsStateWithLifecycle()
     val currentUid by viewModel.currentUserId.collectAsStateWithLifecycle()
     val commentStates by viewModel.groupPostCommentsStates.collectAsStateWithLifecycle()
+    val editState by viewModel.groupPostEditState.collectAsStateWithLifecycle()
     val visiblePosts = viewModel.visibleGroupFeedPosts(state.posts)
     var draft by remember(activeGroup?.id) { mutableStateOf("") }
 
@@ -140,6 +144,7 @@ fun GroupFeedScreen(viewModel: MainViewModel) {
                                         currentUid = currentUid,
                                         likeState = state.postLikeStates[post.id],
                                         commentsState = commentStates[post.id],
+                                        editState = editState,
                                         viewModel = viewModel
                                     )
                                 }
@@ -168,6 +173,14 @@ fun GroupFeedScreen(viewModel: MainViewModel) {
                 }
             }
         }
+    }
+    if (editState.isOpen) {
+        GroupPostEditDialog(
+            state = editState,
+            onDraftChange = viewModel::updateGroupPostEditDraft,
+            onSave = viewModel::saveGroupPostEdit,
+            onCancel = viewModel::cancelGroupPostEdit
+        )
     }
 }
 
@@ -206,6 +219,7 @@ private fun GroupPostCard(
     currentUid: String?,
     likeState: GroupPostLikeState?,
     commentsState: GroupPostCommentsState?,
+    editState: GroupPostEditState,
     viewModel: MainViewModel
 ) {
     LaunchedEffect(post.id, post.groupId, post.groupGenerationId) {
@@ -227,9 +241,18 @@ private fun GroupPostCard(
                 }
                 if (post.authorId == currentUid) {
                     val deleting = post.id in viewModel.groupFeedState.value.deletingPostIds
+                    TextButton(
+                        onClick = { viewModel.beginEditGroupPost(post.id) },
+                        enabled = !deleting && !editState.isSaving,
+                        modifier = Modifier.testTag("edit_group_post_${post.id}")
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text("Editar")
+                    }
                     IconButton(
                         onClick = { viewModel.deleteGroupPost(post.id) },
-                        enabled = !deleting && likeState?.isSaving != true
+                        enabled = !deleting && likeState?.isSaving != true && !editState.isSaving
                     ) {
                         if (deleting) {
                             CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -290,6 +313,54 @@ private fun GroupPostCard(
             }
         }
     }
+}
+
+@Composable
+internal fun GroupPostEditDialog(
+    state: GroupPostEditState,
+    onDraftChange: (String) -> Unit,
+    onSave: () -> Unit,
+    onCancel: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Editar publicación del grupo") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = state.draft,
+                    onValueChange = { if (it.length <= 2000) onDraftChange(it) },
+                    modifier = Modifier.fillMaxWidth().testTag("group_post_edit_text"),
+                    label = { Text("Texto de la publicación") },
+                    minLines = 3,
+                    maxLines = 8,
+                    enabled = !state.isSaving,
+                    supportingText = { Text("${state.draft.length}/2000") }
+                )
+                state.message?.let { message ->
+                    Text(message, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onSave,
+                enabled = state.draft.isNotBlank() && !state.isSaving,
+                modifier = Modifier.testTag("save_group_post_edit")
+            ) {
+                if (state.isSaving) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.size(8.dp))
+                }
+                Text(if (state.isSaving) "Guardando…" else "Guardar")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel, enabled = !state.isSaving) {
+                Text("Cancelar")
+            }
+        }
+    )
 }
 
 @Composable

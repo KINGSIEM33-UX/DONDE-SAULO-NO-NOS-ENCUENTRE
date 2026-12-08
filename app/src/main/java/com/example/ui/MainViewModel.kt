@@ -27,6 +27,7 @@ import com.example.data.GroupPostCommentsPaging
 import com.example.data.GroupPostCommentsState
 import com.example.data.GroupPostCommentsStatus
 import com.example.data.GroupPost
+import com.example.data.GroupPostEditState
 import com.example.data.GroupPostCursor
 import com.example.data.GroupPostLikeState
 import com.example.data.GroupPostLikeStatus
@@ -225,6 +226,7 @@ class MainViewModel(
     val groupOutingRsvpState = MutableStateFlow<CloudLoadState>(CloudLoadState.GuestDemo)
     val groupOutingRsvpResponsesState = MutableStateFlow<List<OutingRsvp>>(emptyList())
     val groupFeedState = MutableStateFlow(GroupFeedState())
+    val groupPostEditState = MutableStateFlow(GroupPostEditState())
     val publicProfile = MutableStateFlow<PublicProfile?>(null)
     val publicProfileActionMessage = MutableStateFlow<String?>(null)
     val isUpdatingPublicProfile = MutableStateFlow(false)
@@ -354,6 +356,7 @@ class MainViewModel(
     private var groupPostCommentsOlder: List<GroupPostComment> = emptyList()
     private var groupPostCommentsHasStartedPagination = false
     private var groupFeedObservedScope: String? = null
+    private var groupPostEditSessionGeneration = 0L
     private var groupFeedRecentPosts: List<GroupPost> = emptyList()
     private var groupFeedOlderPosts: List<GroupPost> = emptyList()
     private var groupFeedRecentPageIds: List<String> = emptyList()
@@ -969,6 +972,7 @@ class MainViewModel(
 
     private fun startPersonalScopedObservers(uid: String) {
         val repo = socialRepository ?: return
+        clearGroupPostEditState()
         resetGroupOutingRsvpObserver()
         groupOutingRsvpState.value = CloudLoadState.Loaded
         observedGroupId = PERSONAL_SCOPE_SENTINEL
@@ -1060,6 +1064,7 @@ class MainViewModel(
 
     private fun startGroupScopedObservers(uid: String, groupId: String, profile: UserProfile) {
         val repo = socialRepository ?: return
+        clearGroupPostEditState()
         resetGroupOutingRsvpObserver()
         groupOutingRsvpState.value = CloudLoadState.Loading
         observedGroupId = groupId
@@ -1096,6 +1101,7 @@ class MainViewModel(
                 .catch { e ->
                     Log.w("MainViewModel", "Group observer error: ${e::class.simpleName ?: "Unknown"}")
                     if (isCurrentGroupFeedScope(uid, groupId)) {
+                        clearGroupPostEditState()
                         groupFeedJob?.cancel()
                         groupFeedJob = null
                         groupFeedObservedScope = null
@@ -1116,6 +1122,7 @@ class MainViewModel(
                 }
                 .collect { remoteGroup ->
                     activeSocialGroup.value = remoteGroup
+                    invalidateUnavailableGroupPostEdit()
                     if (remoteGroup != null) {
                         if (remoteGroup.name.isNotBlank() && userProfile.value.groupName != remoteGroup.name) {
                             userProfile.value = userProfile.value.copy(groupName = remoteGroup.name)
@@ -1138,6 +1145,7 @@ class MainViewModel(
                         groupMembers.value = emptyList()
                         currentGroupRole.value = null
                         activeGroupMembers.value = emptyList()
+                        clearGroupPostEditState()
                         failGroupOutingRsvpObserver("No se pudo verificar la generación del grupo para las respuestas.")
                         groupFeedJob?.cancel()
                         groupFeedJob = null
@@ -1158,6 +1166,7 @@ class MainViewModel(
                 .catch { e ->
                     Log.w("MainViewModel", "Group members observer error: ${e::class.simpleName ?: "Unknown"}")
                     if (isCurrentGroupFeedScope(uid, groupId)) {
+                        clearGroupPostEditState()
                         groupFeedJob?.cancel()
                         groupFeedJob = null
                         groupFeedObservedScope = null
@@ -1175,6 +1184,7 @@ class MainViewModel(
                 }
                 .collect { v2Members ->
                     activeGroupMembers.value = v2Members
+                    invalidateUnavailableGroupPostEdit()
                     refreshDerivedGroupState(uid, activeSocialGroup.value, v2Members)
                     ensureGroupOutingRsvpObserver(uid, groupId, activeSocialGroup.value)
                 }
@@ -1324,6 +1334,7 @@ class MainViewModel(
             ?.generationId
             .orEmpty()
         if (!generationId.matches(Regex("^[a-f0-9]{32}$"))) {
+            clearGroupPostEditState()
             groupFeedJob?.cancel()
             groupFeedJob = null
             groupFeedObservedScope = null
@@ -1339,6 +1350,7 @@ class MainViewModel(
             it.userId == uid && it.groupId == groupId && it.groupGenerationId == generationId
         }
         if (membership == null) {
+            clearGroupPostEditState()
             groupFeedJob?.cancel()
             groupFeedJob = null
             groupFeedObservedScope = null
@@ -1368,6 +1380,7 @@ class MainViewModel(
                 .catch { e ->
                     if (!isCurrentGroupFeedScope(uid, groupId, generationId)) return@catch
                     Log.w("MainViewModel", "Group feed observer error: ${e::class.simpleName ?: "Unknown"}")
+                    clearGroupPostEditState()
                     groupFeedObservedScope = null
                     clearGroupFeedPagination()
                     groupFeedState.value = GroupFeedState(
@@ -1406,6 +1419,7 @@ class MainViewModel(
                         message = null,
                         hasMore = hasMore
                     )
+                    invalidateUnavailableGroupPostEdit()
                 }
         }
     }
@@ -1647,6 +1661,7 @@ class MainViewModel(
         publicFeedObserverGeneration++
         clearPublicFollowingFeedPagination(clearDeletedPostIds = true)
         groupFeedState.value = GroupFeedState(status = GroupFeedStatus.SIGNED_OUT)
+        clearGroupPostEditState()
         publicProfile.value = null
         publicProfileActionMessage.value = null
         isUpdatingPublicProfile.value = false
@@ -6129,6 +6144,160 @@ class MainViewModel(
         mutationJob.start()
     }
 
+    fun beginEditGroupPost(postId: String) {
+        val uid = currentUserId.value ?: return
+        val group = activeSocialGroup.value ?: return
+        if (socialSyncState.value.origin != DataOrigin.CLOUD_REAL || groupPostEditState.value.isSaving) return
+        val post = groupFeedState.value.posts.firstOrNull { it.id == postId } ?: return
+        if (post.authorId != uid || !post.belongsToGeneration(group.id, group.generationId) ||
+            postId in groupFeedState.value.deletingPostIds ||
+            !isCurrentGroupFeedScope(uid, group.id, group.generationId) ||
+            activeGroupMembers.value.none { it.belongsToActiveGroup(uid, group) }
+        ) return
+        val sessionGeneration = ++groupPostEditSessionGeneration
+        groupPostEditState.value = GroupPostEditState(
+            postId = post.id,
+            groupId = group.id,
+            groupGenerationId = group.generationId,
+            originalText = post.text,
+            draft = post.text,
+            sessionGeneration = sessionGeneration
+        )
+    }
+
+    fun updateGroupPostEditDraft(text: String) {
+        val state = groupPostEditState.value
+        if (!state.isOpen || state.isSaving) return
+        if (text.length > 2000) {
+            groupPostEditState.value = state.copy(message = "El texto no puede superar 2000 caracteres.")
+            return
+        }
+        groupPostEditState.value = state.copy(draft = text, message = null)
+    }
+
+    fun cancelGroupPostEdit() {
+        if (groupPostEditState.value.isSaving) return
+        clearGroupPostEditState()
+    }
+
+    fun saveGroupPostEdit() {
+        val state = groupPostEditState.value
+        val postId = state.postId ?: return
+        val groupId = state.groupId ?: return
+        val generationId = state.groupGenerationId ?: return
+        val uid = currentUserId.value ?: return
+        val repo = socialRepository ?: return
+        if (state.isSaving) return
+        if (!isCurrentGroupPostEditScope(uid, postId, groupId, generationId, state.sessionGeneration)) {
+            clearGroupPostEditStateIfCurrent(postId, state.sessionGeneration)
+            return
+        }
+        val post = groupFeedState.value.posts.firstOrNull { it.id == postId } ?: run {
+            clearGroupPostEditStateIfCurrent(postId, state.sessionGeneration)
+            return
+        }
+        val cleanText = state.draft.trim()
+        if (cleanText.isBlank() || cleanText.length > 2000) {
+            groupPostEditState.value = state.copy(
+                message = "Escribe un texto de 1 a 2000 caracteres."
+            )
+            return
+        }
+        groupPostEditState.value = state.copy(isSaving = true, message = null)
+        viewModelScope.launch {
+            val result = repo.editGroupPost(
+                postId = postId,
+                expectedGroupId = groupId,
+                expectedGenerationId = generationId,
+                text = cleanText,
+                userId = uid
+            )
+            if (!isCurrentGroupPostEditScope(uid, postId, groupId, generationId, state.sessionGeneration)) {
+                clearGroupPostEditStateIfCurrent(postId, state.sessionGeneration)
+                return@launch
+            }
+            result.fold(
+                onSuccess = { updatedPost ->
+                    if (updatedPost.id != postId || updatedPost.authorId != uid ||
+                        !updatedPost.belongsToGeneration(groupId, generationId) ||
+                        updatedPost.text != cleanText || updatedPost.createdAt != post.createdAt ||
+                        updatedPost.updatedAt == null
+                    ) {
+                        groupPostEditState.value = groupPostEditState.value.copy(
+                            isSaving = false,
+                            message = "No se pudo confirmar la publicación editada. Vuelve a intentarlo."
+                        )
+                    } else {
+                        replaceGroupFeedPost(updatedPost)
+                        clearGroupPostEditStateIfCurrent(postId, state.sessionGeneration)
+                    }
+                },
+                onFailure = { error ->
+                    Log.w("MainViewModel", "Group post edit error: ${error::class.simpleName ?: "Unknown"}")
+                    groupPostEditState.value = groupPostEditState.value.copy(
+                        isSaving = false,
+                        message = "No se pudo editar la publicación. Comprueba tu acceso y vuelve a intentarlo."
+                    )
+                }
+            )
+        }
+    }
+
+    private fun isCurrentGroupPostEditScope(
+        uid: String,
+        postId: String,
+        groupId: String,
+        generationId: String,
+        sessionGeneration: Long
+    ): Boolean {
+        val state = groupPostEditState.value
+        val group = activeSocialGroup.value ?: return false
+        val post = groupFeedState.value.posts.firstOrNull { it.id == postId } ?: return false
+        return currentUserId.value == uid && socialSyncState.value.origin == DataOrigin.CLOUD_REAL &&
+            state.postId == postId && state.groupId == groupId && state.groupGenerationId == generationId &&
+            state.sessionGeneration == sessionGeneration && groupPostEditSessionGeneration == sessionGeneration &&
+            group.id == groupId && group.generationId == generationId &&
+            groupFeedObservedScope == "$uid::$groupId::$generationId" &&
+            isCurrentGroupFeedScope(uid, groupId, generationId) &&
+            activeGroupMembers.value.any { it.belongsToActiveGroup(uid, group) } &&
+            post.authorId == uid && post.belongsToGeneration(groupId, generationId) &&
+            postId !in groupFeedState.value.deletingPostIds
+    }
+
+    private fun clearGroupPostEditStateIfCurrent(postId: String, sessionGeneration: Long) {
+        val state = groupPostEditState.value
+        if (state.postId == postId && state.sessionGeneration == sessionGeneration) clearGroupPostEditState()
+    }
+
+    private fun clearGroupPostEditState() {
+        groupPostEditSessionGeneration++
+        groupPostEditState.value = GroupPostEditState()
+    }
+
+    private fun invalidateUnavailableGroupPostEdit() {
+        val state = groupPostEditState.value
+        val postId = state.postId ?: return
+        val groupId = state.groupId ?: return
+        val generationId = state.groupGenerationId ?: return
+        if (!isCurrentGroupPostEditScope(
+                currentUserId.value.orEmpty(),
+                postId,
+                groupId,
+                generationId,
+                state.sessionGeneration
+            )
+        ) clearGroupPostEditStateIfCurrent(postId, state.sessionGeneration)
+    }
+
+    private fun replaceGroupFeedPost(updatedPost: GroupPost) {
+        groupFeedRecentPosts = groupFeedRecentPosts.map { if (it.id == updatedPost.id) updatedPost else it }
+        groupFeedOlderPosts = groupFeedOlderPosts.map { if (it.id == updatedPost.id) updatedPost else it }
+        val current = groupFeedState.value
+        groupFeedState.value = current.copy(
+            posts = current.posts.map { if (it.id == updatedPost.id) updatedPost else it }
+        )
+    }
+
     fun retryGroupFeed() {
         val uid = currentUserId.value ?: return
         val groupId = activeSocialGroup.value?.id ?: return
@@ -6281,6 +6450,7 @@ class MainViewModel(
             groupFeedState.value.postLikeStates[postId]?.isSaving == true
         ) return
         val repo = socialRepository ?: return
+        if (groupPostEditState.value.postId == postId) clearGroupPostEditState()
         groupPostLikeJobs.remove(postId)?.cancel()
         groupFeedState.value = groupFeedState.value.copy(
             deletingPostIds = groupFeedState.value.deletingPostIds + postId,

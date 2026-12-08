@@ -513,6 +513,64 @@ class SocialRepository(
         }
     }
 
+    suspend fun editGroupPost(
+        postId: String,
+        expectedGroupId: String,
+        expectedGenerationId: String,
+        text: String,
+        userId: String = requireUserId()
+    ): Result<GroupPost> {
+        return try {
+            val cleanUserId = requireValidSocialDocumentId(userId, "La cuenta no es válida")
+            val cleanPostId = requireValidSocialDocumentId(postId, "La publicación no es válida")
+            val cleanGroupId = requireValidSocialDocumentId(expectedGroupId, "El grupo activo no es válido")
+            val cleanGenerationId = requireCurrentGroupGenerationId(cleanGroupId, expectedGenerationId)
+            check(requireUserId() == cleanUserId) { "La cuenta autenticada cambió; vuelve a intentarlo" }
+            val cleanText = text.trim()
+            require(cleanText.isNotBlank() && cleanText.length <= 2000) {
+                "El texto debe tener entre 1 y 2000 caracteres"
+            }
+            check(resolveGroupGenerationId(cleanGroupId) == cleanGenerationId) {
+                "El grupo cambió de generación; vuelve a cargar el feed"
+            }
+
+            val postRef = db.collection(GROUP_POSTS_COLLECTION).document(cleanPostId)
+            db.runTransaction { transaction ->
+                val snapshot = transaction.get(postRef)
+                val existing = snapshot.toValidGroupPostForEdit(
+                    cleanPostId,
+                    cleanUserId,
+                    cleanGroupId,
+                    cleanGenerationId
+                )
+                transaction.update(
+                    postRef,
+                    existing.toEditUpdateMap(
+                        cleanUserId,
+                        cleanPostId,
+                        cleanGroupId,
+                        cleanGenerationId,
+                        cleanText
+                    )
+                )
+            }.await()
+
+            val updatedPost = postRef.get(Source.SERVER).await().toValidGroupPostForEdit(
+                cleanPostId,
+                cleanUserId,
+                cleanGroupId,
+                cleanGenerationId
+            )
+            check(updatedPost.text == cleanText) { "No se pudo confirmar la publicación editada" }
+            Result.success(updatedPost)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "$GROUP_POSTS_COLLECTION/$postId")
+            Result.failure(e)
+        }
+    }
+
     suspend fun fetchOlderGroupPostsPage(
         groupId: String,
         generationId: String,
@@ -1707,6 +1765,33 @@ class SocialRepository(
             nextCursor = nextCursor,
             hasMore = hasStableServerBoundary && documents.size > pageSize
         )
+    }
+
+    private fun DocumentSnapshot.toValidGroupPostForEdit(
+        postId: String,
+        userId: String,
+        groupId: String,
+        generationId: String
+    ): GroupPost {
+        val storedFields = data ?: throw IllegalStateException("La publicación ya no está disponible")
+        check(storedFields.keys == setOf(
+            "authorId", "authorName", "groupId", "groupGenerationId", "text", "createdAt", "updatedAt"
+        )) { "La publicación no tiene un esquema válido" }
+        val post = toObject(
+            GroupPost::class.java,
+            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+        ) ?: throw IllegalStateException("La publicación no es válida")
+        check(id == postId && post.id == postId && post.authorId == userId) {
+            "Solo puedes editar tus propias publicaciones disponibles"
+        }
+        check(post.belongsToGeneration(groupId, generationId)) {
+            "La publicación no pertenece a la generación actual del grupo"
+        }
+        check(post.authorName.isNotBlank() && post.authorName.length <= 80 &&
+            post.text.isNotBlank() && post.text.trim() == post.text && post.text.length <= 2000 &&
+            post.createdAt != null && post.updatedAt != null
+        ) { "La publicación no tiene datos válidos para editar" }
+        return post
     }
 
     private fun QuerySnapshot.toGroupPostCommentsPage(
