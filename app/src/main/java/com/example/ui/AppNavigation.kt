@@ -200,11 +200,13 @@ fun MainAppScreen(
 
     var currentBibleId by remember { mutableStateOf<String?>(null) }
     var currentChapterId by remember { mutableStateOf<String?>(null) }
+    var bibleReaderReturnTab by remember { mutableStateOf("library") }
 
     BackHandler {
         when {
+            activeTab == "bible_reader" -> viewModel.setWorld2ActiveTab(bibleReaderReturnTab)
             selectedSection != null -> viewModel.selectSection(null)
-            activeTab == "bible_reader" || activeTab == "bible_index" || activeTab == "favorites" -> {
+            activeTab == "bible_index" || activeTab == "favorites" -> {
                 viewModel.setWorld2ActiveTab("library")
             }
             else -> viewModel.switchToWorld1Social()
@@ -357,6 +359,7 @@ fun MainAppScreen(
                             onNavigateToBibleReader = { bId, cId ->
                                 currentBibleId = bId
                                 currentChapterId = cId
+                                bibleReaderReturnTab = "library"
                                 viewModel.setWorld2ActiveTab("bible_reader")
                             },
                             onNavigateToBibleIndex = {
@@ -367,7 +370,7 @@ fun MainAppScreen(
                             bibleId = currentBibleId,
                             chapterId = currentChapterId,
                             viewModel = viewModel,
-                            onBack = { viewModel.setWorld2ActiveTab("library") }
+                            onBack = { viewModel.setWorld2ActiveTab(bibleReaderReturnTab) }
                         )
                         "bible_index" -> BibleIndexScreen(
                             preferredVersion = preferredBibleVersion,
@@ -375,10 +378,19 @@ fun MainAppScreen(
                             onChapterSelected = { bId, _, cId ->
                                 currentBibleId = bId
                                 currentChapterId = cId
+                                bibleReaderReturnTab = "library"
                                 viewModel.setWorld2ActiveTab("bible_reader")
                             }
                         )
-                        "favorites" -> FavoritesScreen(viewModel = viewModel)
+                        "favorites" -> FavoritesScreen(
+                            viewModel = viewModel,
+                            onOpenChapter = { bId, cId ->
+                                currentBibleId = bId
+                                currentChapterId = cId
+                                bibleReaderReturnTab = "favorites"
+                                viewModel.setWorld2ActiveTab("bible_reader")
+                            }
+                        )
                         "chat" -> GeminiChatScreen(viewModel = viewModel)
                         "trivia" -> TriviaAchievementsScreen(
                             viewModel = viewModel,
@@ -2700,7 +2712,10 @@ fun SettingsScreen(
 }
 
 @Composable
-fun FavoritesScreen(viewModel: MainViewModel) {
+fun FavoritesScreen(
+    viewModel: MainViewModel,
+    onOpenChapter: (bibleId: String, chapterId: String) -> Unit
+) {
     val favoriteVerses by viewModel.favoriteVerses.collectAsStateWithLifecycle()
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
@@ -2779,6 +2794,22 @@ fun FavoritesScreen(viewModel: MainViewModel) {
                                 fontStyle = FontStyle.Italic,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
+                            val sourceBibleId = item.bibleId?.takeIf { it.isNotBlank() }
+                            if (sourceBibleId != null && item.sectionId.isNotBlank()) {
+                                TextButton(
+                                    onClick = { onOpenChapter(sourceBibleId, item.sectionId) },
+                                    modifier = Modifier.testTag("open_favorite_chapter_${item.id}")
+                                ) {
+                                    Text("Abrir capítulo")
+                                }
+                            } else {
+                                Text(
+                                    text = "No se puede abrir en la traducción de origen porque no está guardada.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.testTag("favorite_chapter_unavailable_${item.id}")
+                                )
+                            }
                         }
                     }
                 }
